@@ -128,4 +128,50 @@ void ple_int8_rows(const uint16_t *src, int64_t rows, int dim, uint8_t *dst, dou
   if (ref2) *ref2 += r2;
 }
 
+void ple_int4_rows(const uint16_t *src, int64_t rows, int dim, uint8_t *dst, double *err2, double *ref2) {
+  if (dim % kPleInt4Group != 0) throw std::runtime_error("ple_int4_rows: dim is not a multiple of 32");
+  double e2 = 0, r2 = 0;
+  const size_t rb = ple_int4_row_bytes(dim);
+  const int groups = dim / kPleInt4Group;
+  static constexpr float kClip[] = {1.f, .95f, .9f, .85f, .8f};
+  float x[kPleInt4Group];
+  uint8_t c[kPleInt4Group], best_c[kPleInt4Group];
+  for (int64_t r = 0; r < rows; ++r) {
+    const uint16_t *v = src + static_cast<size_t>(r) * dim;
+    uint8_t *o = dst + static_cast<size_t>(r) * rb;
+    std::memset(o, 0, static_cast<size_t>(dim) / 2);
+    for (int g = 0; g < groups; ++g) {
+      float ext = 0.f;
+      for (int i = 0; i < kPleInt4Group; ++i) {
+        x[i] = ar_bf16(v[g * kPleInt4Group + i]);
+        if (std::fabs(x[i]) > std::fabs(ext)) ext = x[i];
+        r2 += static_cast<double>(x[i]) * x[i];
+      }
+      uint16_t best_h = 0;
+      double best_e = -1;
+      for (const float f : kClip) {
+        const uint16_t h = ar_half_bits(ext * f / -8.f);
+        const float d = ar_half(h);
+        double e = 0;
+        for (int i = 0; i < kPleInt4Group; ++i) {
+          const float t = d != 0.f ? std::min(15.f, std::max(0.f, std::nearbyint(x[i] / d) + 8.f)) : 8.f;
+          c[i] = static_cast<uint8_t>(t);
+          const double dd = static_cast<double>(t - 8.f) * d - x[i];
+          e += dd * dd;
+        }
+        if (best_e < 0 || e < best_e) best_e = e, best_h = h, std::memcpy(best_c, c, sizeof c);
+        if (ext == 0.f) break;
+      }
+      e2 += best_e;
+      for (int i = 0; i < kPleInt4Group; ++i) {
+        const int k = g * kPleInt4Group + i;
+        o[k >> 1] |= static_cast<uint8_t>(best_c[i] << ((k & 1) * 4));
+      }
+      std::memcpy(o + dim / 2 + g * 2, &best_h, 2);
+    }
+  }
+  if (err2) *err2 += e2;
+  if (ref2) *ref2 += r2;
+}
+
 }  // namespace xenithium:quant

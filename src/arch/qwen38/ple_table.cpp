@@ -9,6 +9,8 @@
 #include <cstring>
 #include <stdexcept>
 
+#include "xenithium/quant/export.hpp"
+
 namespace xenithium::arch::qwen38 {
 
 namespace {
@@ -67,6 +69,10 @@ PleTable::PleTable(const model::Checkpoint &ck, const Config &cfg, const PleTabl
     if (ck.at(E + "weight_scale").dtype != model::DType::bf16 || sc.size() != 2) throw std::runtime_error("ple: weight_scale is not one bf16");
     std::memcpy(&scale_, sc.data(), 2);
     lut_ = kernels::ple_fp8_lut(scale_);
+  } else if (t0.dtype == model::DType::u8 && t0.shape.size() == 2 && head_dim_ % quant::kPleInt4Group == 0 &&
+             static_cast<size_t>(t0.shape[1]) == quant::ple_int4_row_bytes(head_dim_)) {
+    fmt_ = Format::int4_rows;  // bake ple --bits 4
+    row_bytes_ = quant::ple_int4_row_bytes(head_dim_);
   } else if (t0.dtype == model::DType::u8) {
     fmt_ = Format::int8_rows;
     row_bytes_ = static_cast<size_t>(head_dim_) + 4;
@@ -119,12 +125,53 @@ bool PleTable::ahead_queued(const int64_t *ids, int n) const { return ahead_ && 
 
 PleReadAhead::Stats PleTable::ahead_stats() const { return ahead_ ? ahead_->stats() : PleReadAhead::Stats{}; }
 
+namespace {
+// fp16 bits -> float (the int4 rows' group scales; the model library does not link the quant library)
+float half_to_float(uint16_t h) {
+  const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+  uint32_t e = (h >> 10) & 0x1fu, m = h & 0x3ffu, u;
+  if (e == 0) {
+    if (m == 0) {
+      u = sign;
+    } else {  // subnormal: normalise
+      e = 113;
+      while (!(m & 0x400u)) m <<= 1, --e;
+      u = sign | (e << 23) | ((m & 0x3ffu) << 13);
+    }
+  } else if (e == 31) {
+    u = sign | 0x7f800000u | (m << 13);
+  } else {
+    u = sign | ((e + 112) << 23) | (m << 13);
+  }
+  float f;
+  std::memcpy(&f, &u, 4);
+  return f;
+}
+}  // namespace
+
 void PleTable::dequant(const uint8_t *codes, int n, uint16_t *emb) const {
   const size_t rows = static_cast<size_t>(n) * L_.heads, hd = static_cast<size_t>(head_dim_);
   if (fmt_ == Format::fp8) {
     for (size_t i = 0; i < rows * hd; ++i) emb[i] = lut_[codes[i]];
   } else if (fmt_ == Format::bf16) {
     std::memcpy(emb, codes, rows * hd * 2);
+  } else if (fmt_ == Format::int4_rows) {
+    // int4 rows: bf16((c - 8) * d), d the group's fp16 scale; round to nearest even like the int8 rows
+    for (size_t r = 0; r < rows; ++r) {
+      const uint8_t *row = codes + r * row_bytes_;
+      for (size_t g = 0; g < hd / quant::kPleInt4Group; ++g) {
+        uint16_t h;
+        std::memcpy(&h, row + hd / 2 + g * 2, 2);
+        const float d = half_to_float(h);
+        for (size_t j = 0; j < static_cast<size_t>(quant::kPleInt4Group); ++j) {
+          const size_t i = g * quant::kPleInt4Group + j;
+          const float v = static_cast<float>(static_cast<int>((row[i >> 1] >> ((i & 1) * 4)) & 15u) - 8) * d;
+          uint32_t u;
+          std::memcpy(&u, &v, 4);
+          emb[r * hd + i] = static_cast<uint16_t>((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+        }
+      }
+    }
   } else {
     // int8 rows: bf16(q * s), round to nearest even (the bake's reference rounding)
     for (size_t r = 0; r < rows; ++r) {

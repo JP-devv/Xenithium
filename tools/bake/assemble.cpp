@@ -46,8 +46,13 @@ int cmd_assemble(const Args &a) {
   // the PLE files
   std::vector<std::string> ples;
   for (const auto &f : fs::directory_iterator(ple))
-    if (f.path().filename().string().rfind("ple-int8-", 0) == 0 && f.path().extension() == ".safetensors") ples.push_back(f.path().string());
-  if (ples.empty()) throw std::runtime_error("assemble: no ple-int8-*.safetensors in " + ple);
+    if ((f.path().filename().string().rfind("ple-int8-", 0) == 0 || f.path().filename().string().rfind("ple-int4-", 0) == 0) &&
+        f.path().extension() == ".safetensors")
+      ples.push_back(f.path().string());
+  if (ples.empty()) throw std::runtime_error("assemble: no ple-int8-*.safetensors or ple-int4-*.safetensors in " + ple);
+  const bool ple4 = fs::path(ples.front()).filename().string().rfind("ple-int4-", 0) == 0;
+  for (const auto &p : ples)
+    if ((fs::path(p).filename().string().rfind("ple-int4-", 0) == 0) != ple4) throw std::runtime_error("assemble: " + ple + " mixes int8 and int4 PLE files");
   for (const auto &p : ples) {
     const fs::path dst = fs::path(out) / fs::path(p).filename();
     if (fs::exists(dst)) fs::remove(dst);
@@ -102,10 +107,10 @@ int cmd_assemble(const Args &a) {
     const size_t pd = cfg.find("\"ple_embedding_dtype\"");
     if (pd != std::string::npos) {
       const size_t v0 = cfg.find('"', cfg.find(':', pd) + 1), v1 = cfg.find('"', v0 + 1);
-      cfg.replace(v0, v1 - v0 + 1, "\"int8\"");
+      cfg.replace(v0, v1 - v0 + 1, ple4 ? "\"int4\"" : "\"int8\"");
     } else {
       const size_t brace = cfg.find('{', tc);
-      cfg.insert(brace + 1, "\n    \"ple_embedding_dtype\": \"int8\",");
+      cfg.insert(brace + 1, ple4 ? "\n    \"ple_embedding_dtype\": \"int4\"," : "\n    \"ple_embedding_dtype\": \"int8\",");
     }
   }
   const size_t close2 = cfg.rfind('}');

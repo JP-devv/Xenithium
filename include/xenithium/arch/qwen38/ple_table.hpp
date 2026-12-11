@@ -48,8 +48,9 @@ class PleTable {
   // ids [n][heads] of n consecutive tokens of one sequence; ctx is advanced past them.
   void ids(const int64_t *tokens, int n, kernels::PleContext &ctx, int64_t *ids) const;
   // The table's row format: FP8 E4M3 + one global scale (code table, exact), int8 rows with an fp32
-  // scale each (the bake's: dequant bf16(q * s)), or BF16 rows (a BF16 source, copied).
-  enum class Format : uint8_t { fp8, int8_rows, bf16 };
+  // scale each (the bake's: dequant bf16(q * s)), int4 rows with an fp16 scale per 32 (bake --bits 4: bf16((c - 8) * d)),
+  // or BF16 rows (a BF16 source, copied).
+  enum class Format : uint8_t { fp8, int8_rows, int4_rows, bf16 };
   Format format() const { return fmt_; }
   size_t row_bytes() const { return row_bytes_; }
   // Raw rows of ids [n][heads] -> codes [n][heads][row_bytes] (the step's read). A many-row read (a prompt chunk) reads
