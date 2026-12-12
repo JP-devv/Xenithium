@@ -27,6 +27,7 @@ case ${XEN_DOCKER_SOCKET:-0} in
 esac
 # folders the containers write to: created here, so Docker does not create them owned by root
 mkdir -p .cache build/launch
+chmod 700 build/launch  # launch settings, plans and logs: this account's alone (the containers run as it)
 
 settings=server.env
 [[ -n "${XEN_SETTINGS:-}" ]] && settings=${XEN_SETTINGS/#\/work\//}

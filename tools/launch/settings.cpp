@@ -631,6 +631,22 @@ bool write_text_atomic(const std::string &path, const std::string &text, std::st
   return true;
 }
 
+bool ensure_private_dir(const std::string &path, std::string *err) {
+  constexpr mode_t kPrivateDirMode = 0700;
+  const auto fail = [&](const std::string &why) {
+    if (err) *err = why;
+    return false;
+  };
+  if (::mkdir(path.c_str(), kPrivateDirMode) == 0) return true;
+  if (errno != EEXIST) return fail("cannot make the folder " + path + ": " + std::strerror(errno));
+  struct stat st{};
+  if (::stat(path.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return fail(path + " is not a folder");
+  if (st.st_uid != ::geteuid()) return fail(path + " belongs to another account; the launcher keeps its state in a folder of its own");
+  if ((st.st_mode & 07777) != kPrivateDirMode && ::chmod(path.c_str(), kPrivateDirMode) != 0)
+    return fail("cannot make " + path + " private: " + std::strerror(errno));
+  return true;
+}
+
 bool is_dir(const std::string &p) {
   struct stat st{};
   return stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);

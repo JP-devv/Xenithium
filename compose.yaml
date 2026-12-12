@@ -1,6 +1,7 @@
 # Xenithium with Docker Compose (README.md, "Run with Docker Compose"):
 #
 #   mkdir -p .cache build/launch                # once: folders the containers write to
+#   chmod 700 build/launch                      # the launch settings, plans and logs: yours alone
 #   docker compose build                        # the image (first build ~6 min on 32 cores)
 #   docker compose up -d server                 # the OpenAI-compatible server, settings from ./server.env
 #   docker compose run --rm launch              # the launcher TUI, as on the host

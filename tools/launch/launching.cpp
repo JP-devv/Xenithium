@@ -155,7 +155,7 @@ ModelSettings read_model_settings(const Catalog &cat, const Values &defaults, co
 StartedServer start_server(const ServerStart &s) {
   StartedServer out;
   mkdir(join_path(s.root, "build").c_str(), 0755);
-  mkdir(s.state_dir.c_str(), 0755);
+  if (!ensure_private_dir(s.state_dir, &out.error)) return out;
   const std::string env = join_path(s.state_dir, "launch.env");
   out.log_file = join_path(s.state_dir, "server.log");
   if (!write_text_atomic(env, s.env_text, &out.error)) return out;

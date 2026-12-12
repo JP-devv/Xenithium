@@ -976,6 +976,29 @@ void test_listens_on() {
   expect(!listens_on(getpid(), port), "listener: a closed socket is not seen");
 }
 
+// ensure_private_dir: a new folder is made 0700; an existing one of this account is narrowed to 0700; a folder whose
+// parent is missing is refused naming it.
+void test_private_dir() {
+  namespace fs = std::filesystem;
+  const fs::path root = fs::temp_directory_path() / ("xen-private-dir-" + std::to_string(getpid()));
+  fs::create_directories(root);
+  const auto mode_of = [](const fs::path &p) {
+    struct stat st{};
+    return ::stat(p.c_str(), &st) == 0 ? (st.st_mode & 07777) : 0u;
+  };
+  const fs::path fresh = root / "fresh", open = root / "open";
+  fs::create_directory(open);
+  ::chmod(open.c_str(), 0755);
+  std::string err;
+  const bool made = ensure_private_dir(fresh.string(), &err), narrowed = ensure_private_dir(open.string(), &err);
+  expect(made && mode_of(fresh) == 0700 && narrowed && mode_of(open) == 0700,
+         "state folder: a new one is 0700, an existing 0755 one becomes 0700 (" + err + ")");
+  const fs::path orphan = root / "missing" / "state";
+  expect(!ensure_private_dir(orphan.string(), &err) && err.find(orphan.string()) != std::string::npos,
+         "state folder: a missing parent is refused naming the folder (" + err + ")");
+  fs::remove_all(root);
+}
+
 // A child gets the environment it is given over the parent's (built before fork, so the parent's threads cannot hold
 // a lock the child would wait on); the parent's own environment is left as it was.
 void test_child_environment() {
@@ -1844,6 +1867,7 @@ int main() {
   test_serving_command();
   test_owned_by_this_user();
   test_listens_on();
+  test_private_dir();
   test_child_environment();
   test_cards_summary();
   test_app(root);
