@@ -115,14 +115,18 @@ constexpr Setting kEntries[] = {
          "Gives: + time to first token on every later turn of a conversation. Several requests at once on one document read it once and share it.\n"
          "Takes: - host RAM for the snapshots (`XEN_PREFIX_CACHE_GIB`). - bit-exactness: a reply continued from the cache can differ from one "
          "that read the same prompt from the start.\n"
-         "KV context (27B): its staging buffers take 0.2 GiB of VRAM per card from the auto KV pool, 0.3 with DFlash 2, 0.5 with DSpine.",
+         "KV context (27B): its staging buffers take 0.2 GiB of VRAM per card from the auto KV pool, 0.3 with DFlash 2, 0.5 with DSpine.\n"
+         "Careful: one cache serves every client, API keys too: a request's `cached_tokens` and its time to first token tell whether any client "
+         "sent the same start before. Turn it off where clients must not learn of each other's prompts.",
      .docs = "Remembers finished conversations, so the next turn with the same start (an agent session, a chat history) only reads what is "
         "new.<br><br>`on`  remember<br>`off`  every prompt is read from the start<br><br>Gives: + time to first token on every later turn of a "
         "conversation. Several requests at once on one document read it once and share it.<br>Takes: - host RAM for the snapshots "
         "(`XEN_PREFIX_CACHE_GIB`). - bit-exactness on Flash-Next: a reply continued from the cache can differ from one that read the same prompt "
         "from the start. Qwen3.8-27B: the same reply, bit for bit (a request alone); the cache continues from a multiple of 64 tokens, or of the "
         "prefill chunk while `XEN_ATTN_TAIL` is 1 or 2 or the library prefill GEMMs run (`XEN_PREFILL_GEMM`).<br>KV context (27B): its staging "
-        "buffers take 0.2 GiB of VRAM per card from the auto KV pool, 0.3 with DFlash 2, 0.5 with DSpine."},
+        "buffers take 0.2 GiB of VRAM per card from the auto KV pool, 0.3 with DFlash 2, 0.5 with DSpine.<br>Careful: one cache serves every "
+        "client, API keys too: a request's `cached_tokens` and its time to first token tell whether any client sent the same start before. Turn "
+        "it off where clients must not learn of each other's prompts."},
     {.key = "XEN_PREFIX_CACHE_GIB", .flag = "--prefix-cache-gib", .label = "Prefix cache host memory", .group = Group::prompt, .kind = Kind::real,
      .bounds = {.lo = 0, .choices = kPrefixCacheGibChoices}, .bind = bind<&serve::Options::prefix_cache_gib>(), .unit = "GiB", .value_hint = "F",
      .moves_memory = true,
