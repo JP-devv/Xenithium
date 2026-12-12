@@ -183,7 +183,9 @@ signed in for its session, a week at most. **Sign out of this browser** on the K
 tokens from one address, each further try waits a second longer (up to 30 s).
 
 The console serves 64 connections at once (a browser uses at most six); one address other than this machine gets at
-most half of them. A request must arrive within 30 s plus a second per 16 KiB of it, and its body may be 1 MiB (a
+most half of them. At the limit, a kept-alive connection that has waited longest for its next request is closed to
+make room (the address's own, when its half is full); the browser opens a new one when it needs it. A request must
+arrive within 30 s plus a second per 16 KiB of it, and its body may be 1 MiB (a
 benchmark or preset import, and a chat through the engine proxy with images, 64 MiB, after the sign-in check).
 
 It does not open from another computer?

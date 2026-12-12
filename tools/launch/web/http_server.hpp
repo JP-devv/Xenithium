@@ -103,12 +103,21 @@ class HttpServer {
     Peer peer{};
     std::thread thread{};
     std::atomic<bool> done{false};
+    // Since when a kept-alive connection has waited for its next request (steady clock ticks); 0 while a request is
+    // arriving or being answered. Only such a connection may be ended to make room (make_room).
+    std::atomic<Clock::rep> idle_since{0};
+    std::atomic<bool> evicted{false};  // make_room ended its wait: its thread closes it at its next poll step
   };
   void accept_loop();
   void serve(Connection &c, const Peer &peer);
   void reap_finished();
-  // Why a new connection from `peer` is turned away (503), or nullopt: the cap, or the address's share. Under mu_.
+  // Why a new connection from `peer` is turned away (503), or nullopt: the cap, or the address's share. Connections
+  // make_room ended no longer count. Under mu_.
   [[nodiscard]] std::optional<std::string> busy_for(const Peer &peer) const;
+  // Room for a connection from `peer` at the cap or past its address's share: ends the kept-alive connection that has
+  // waited longest for a next request (the address's own when its share is full), so idle connections cannot hold the
+  // console's threads against new ones. false = every counted connection is busy with a request. Under mu_.
+  bool make_room(const Peer &peer);
   // Runs ServeLimits::head_check on a parsed head and lowers the body limit to what it allows; false = refused and
   // answered (the connection is to close).
   bool admit_body(int fd, http::RequestParser &parser, const Peer &peer);

@@ -247,6 +247,7 @@ void HttpServer::accept_loop() {
     tune_connection(fd);
     const Peer peer = peer_of(sa);
     std::lock_guard<std::mutex> g(mu_);
+    if (busy_for(peer)) make_room(peer);
     if (const std::optional<std::string> busy = busy_for(peer)) {
       Response refused(fd, false, false);
       refused.send(503, "text/plain; charset=utf-8", *busy, {{"Retry-After", "5"}});
@@ -267,12 +268,29 @@ void HttpServer::accept_loop() {
 }
 
 std::optional<std::string> HttpServer::busy_for(const Peer &peer) const {
-  if (connections_.size() >= limits_.max_connections) return "Too many connections to the console. Close a tab and try again.\n";
+  const auto counted = [](const auto &c) { return !c->done && !c->evicted; };
+  if (static_cast<size_t>(std::ranges::count_if(connections_, counted)) >= limits_.max_connections)
+    return "Too many connections to the console. Close a tab and try again.\n";
   if (peer.loopback) return std::nullopt;  // a reverse proxy on this machine brings everyone from loopback
   const size_t share = std::max<size_t>(1, limits_.max_connections / 2);
-  const auto held = std::ranges::count_if(connections_, [&](const auto &c) { return !c->done && c->peer.address == peer.address; });
+  const auto held = std::ranges::count_if(connections_, [&](const auto &c) { return counted(c) && c->peer.address == peer.address; });
   if (static_cast<size_t>(held) >= share) return "This address holds " + std::to_string(held) + " connections to the console, its share. Close one and try again.\n";
   return std::nullopt;
+}
+
+bool HttpServer::make_room(const Peer &peer) {
+  const size_t share = std::max<size_t>(1, limits_.max_connections / 2);
+  const auto own = std::ranges::count_if(connections_, [&](const auto &c) { return !c->done && !c->evicted && c->peer.address == peer.address; });
+  const bool own_share_full = !peer.loopback && static_cast<size_t>(own) >= share;
+  Connection *oldest = nullptr;
+  for (const auto &c : connections_) {
+    const Clock::rep since = c->idle_since.load();
+    if (c->done || c->evicted || since == 0 || (own_share_full && c->peer.address != peer.address)) continue;
+    if (!oldest || since < oldest->idle_since.load()) oldest = c.get();
+  }
+  if (!oldest) return false;
+  oldest->evicted = true;
+  return true;
 }
 
 void HttpServer::serve(Connection &c, const Peer &peer) {
@@ -302,6 +320,8 @@ void HttpServer::serve(Connection &c, const Peer &peer) {
         const std::string_view cont = "HTTP/1.1 100 Continue\r\n\r\n";
         ::send(c.fd, cont.data(), cont.size(), MSG_NOSIGNAL);
       }
+      if (!request_since && c.idle_since == 0) c.idle_since = Clock::now().time_since_epoch().count();
+      if (c.evicted) return;  // make_room gave this idle connection's place to a new one
       pollfd p{.fd = c.fd, .events = POLLIN, .revents = 0};
       const int ready = ::poll(&p, 1, kPollStepMs);
       if (ready < 0 && errno != EINTR) return;
@@ -310,6 +330,8 @@ void HttpServer::serve(Connection &c, const Peer &peer) {
         if (!request_since && idle_ms >= kIdleTimeoutS * 1000) return;
         continue;
       }
+      if (c.evicted) return;  // ended while the next request's first bytes came: the client retries on a new connection
+      c.idle_since = 0;
       char buf[kReadChunkBytes];
       const ssize_t n = ::recv(c.fd, buf, sizeof buf, 0);
       if (n <= 0) return;

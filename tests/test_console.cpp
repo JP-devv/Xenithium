@@ -4,6 +4,7 @@
 // this binary again (--stub-engine PORT): a few of the engine's endpoints, no model.
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
@@ -755,6 +756,29 @@ void test_request_limits() {
     const std::string refused = test::read_within(third, 2000);
     expect(refused.starts_with("HTTP/1.1 503"), "limits: one address other than loopback holds at most half the connections (" + refused.substr(0, 12) + ")");
     close(a), close(b), close(third);
+  }
+  {
+    // Idle kept-alive connections make room: at the cap, the one that has waited longest for a next request ends and
+    // a new connection is served; connections still sending a request are never ended for it (the 503 above).
+    const std::string ask = "GET /api/access HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    std::vector<int> kept;
+    std::string answers;
+    for (size_t i = 0; i < 4; ++i) {
+      kept.push_back(test::connect_ipv4(kLoopback, port));
+      send(kept.back(), ask.data(), ask.size(), MSG_NOSIGNAL);
+      answers += test::read_within(kept.back(), 1000).substr(0, 12) + " ";
+      std::this_thread::sleep_for(std::chrono::milliseconds(150));  // distinct idle times: kept[0] waited longest
+    }
+    const int fresh = test::connect_ipv4(kLoopback, port);
+    send(fresh, ask.data(), ask.size(), MSG_NOSIGNAL);
+    const std::string served = test::read_within(fresh, 2000);
+    char probe = 0;
+    pollfd p{.fd = kept[0], .events = POLLIN, .revents = 0};
+    const bool oldest_ended = ::poll(&p, 1, 2000) == 1 && ::recv(kept[0], &probe, 1, 0) == 0;
+    expect(served.starts_with("HTTP/1.1 ") && !served.starts_with("HTTP/1.1 503") && oldest_ended,
+           "limits: at the cap the longest-idle kept-alive connection ends and a new one is served (" + answers + "then '" + served.substr(0, 12) + "')");
+    for (const int fd : kept) close(fd);
+    close(fresh);
   }
   http.stop();
 }
