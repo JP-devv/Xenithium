@@ -124,6 +124,15 @@ struct Config {
   http::Limits limits;
   size_t max_output_buffer = 64ull * 1024 * 1024;  // per connection; a slower reader is dropped
   int idle_timeout_s = 300;  // close a connection with no traffic and no request; 0 = never
+  // Connections at once; 0 = the process's descriptor limit less what the server keeps for its own files. At the cap
+  // the listening socket is left unread (new clients wait in the kernel's accept queue) until one closes. One address other
+  // than loopback may hold half of them (a reverse proxy on this machine relays everyone from loopback).
+  int max_connections = 0;
+  // How long a request's head and body may take to arrive: request_receive_s, plus a second for each
+  // min_receive_bytes_per_s of it received. A client that trickles bytes gets 408 and the connection closes, so it
+  // cannot hold a connection with a request that never ends. 0 = no limit.
+  int request_receive_s = 30;
+  size_t min_receive_bytes_per_s = 16 * 1024;
   // A streaming response silent this long (a long prefill, a queue wait) gets an SSE comment line
   // (": keep-alive") so a client with a read timeout keeps waiting; 0 = never.
   int sse_keepalive_ms = 5000;

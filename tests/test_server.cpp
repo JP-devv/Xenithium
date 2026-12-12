@@ -43,6 +43,7 @@
 #include <ifaddrs.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -5872,6 +5873,120 @@ uint32_t outside_ipv4() {
   return found;
 }
 
+// Bytes that arrive on fd within `ms`: "" when none came, "closed" when the server closed the connection.
+std::string read_within(int fd, int ms) {
+  pollfd p{fd, POLLIN, 0};
+  if (::poll(&p, 1, ms) <= 0) return "";
+  char b[4096];
+  const ssize_t r = ::recv(fd, b, sizeof b, 0);
+  return r <= 0 ? std::string("closed") : std::string(b, static_cast<size_t>(r));
+}
+
+// Descriptors this process has open now.
+int open_descriptors() {
+  int n = 0;
+  for ([[maybe_unused]] const auto &e : std::filesystem::directory_iterator("/proc/self/fd")) ++n;
+  return n - 1;  // the iterator's own
+}
+
+// Connections: a cap (past it a client waits in the kernel's accept queue until one closes), half of the cap per address
+// other than loopback, an accept that pauses instead of spinning when the process is out of descriptors, and a
+// deadline for a request that trickles in.
+void test_connection_limits(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubConfig sc;
+  sc.model.name = "test-model";
+  sc.model.max_model_len = 4096;
+  sc.script = tok.encode("Fine.");
+  sc.step_ms = 1;
+  sc.slots = 2;
+  const std::string health = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+  {
+    core::StubEngine stub(sc);
+    Running r;
+    start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [](xenithium::server::Config &c) { c.max_connections = 3; });
+    std::vector<int> held;
+    for (int i = 0; i < 3; ++i) held.push_back(raw_connect(r.srv->port()));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const int extra = raw_connect(r.srv->port());
+    raw_send(extra, health);
+    const std::string before = read_within(extra, 500);
+    ::close(held[0]);
+    const std::string after = before.empty() ? read_within(extra, 3000) : before;
+    expect(before.empty() && after.starts_with("HTTP/1.1 200"),
+           "server: past max_connections a client waits until a connection closes (before: '" + before.substr(0, 12) + "', after: '" + after.substr(0, 12) +
+               "')");
+    for (size_t i = 1; i < held.size(); ++i) ::close(held[i]);
+    ::close(extra);
+  }
+  if (const uint32_t outside = outside_ipv4()) {
+    core::StubEngine stub(sc);
+    Running r;
+    start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [](xenithium::server::Config &c) {
+      c.max_connections = 4;
+      c.host = "0.0.0.0";
+    });
+    const int a = raw_connect_to(outside, r.srv->port()), b = raw_connect_to(outside, r.srv->port()), third = raw_connect_to(outside, r.srv->port());
+    const std::string refused = read_within(third, 1000);
+    raw_send(a, health);
+    const std::string kept = read_within(a, 2000);
+    expect(refused == "closed" && kept.starts_with("HTTP/1.1 200"),
+           "server: one address holds at most half of max_connections (third: '" + refused.substr(0, 12) + "', first: '" + kept.substr(0, 12) + "')");
+    ::close(a), ::close(b), ::close(third);
+  }
+  {
+    core::StubEngine stub(sc);
+    Running r;
+    start_server(r, stub, tok, chat.get(), 0, {}, 2);
+    std::vector<int> clients;
+    for (int i = 0; i < 3; ++i) clients.push_back(::socket(AF_INET, SOCK_STREAM, 0));
+    rlimit old{};
+    ::getrlimit(RLIMIT_NOFILE, &old);
+    rlimit none = old;
+    none.rlim_cur = static_cast<rlim_t>(open_descriptors());  // no descriptor left for accept
+    ::setrlimit(RLIMIT_NOFILE, &none);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(static_cast<uint16_t>(r.srv->port()));
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    for (int fd : clients) ::connect(fd, reinterpret_cast<sockaddr *>(&a), sizeof a);  // queued by the kernel, not yet accepted
+    auto cpu_s = [] {
+      rusage u{};
+      ::getrusage(RUSAGE_SELF, &u);
+      return static_cast<double>(u.ru_utime.tv_sec + u.ru_stime.tv_sec) + static_cast<double>(u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e6;
+    };
+    const double cpu0 = cpu_s();
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    const double spent = cpu_s() - cpu0;
+    ::setrlimit(RLIMIT_NOFILE, &old);
+    raw_send(clients[0], health);
+    const std::string answer = read_within(clients[0], 3000);
+    expect(spent < 0.15 && answer.starts_with("HTTP/1.1 200"),
+           "server: out of descriptors, accept waits instead of spinning (" + std::to_string(spent) + " s of CPU in 0.5 s; then '" + answer.substr(0, 12) +
+               "')");
+    for (int fd : clients) ::close(fd);
+  }
+  {
+    core::StubEngine stub(sc);
+    Running r;
+    start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [](xenithium::server::Config &c) { c.request_receive_s = 1; });
+    const int fd = raw_connect(r.srv->port());
+    raw_send(fd, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+    std::string got;
+    const auto t0 = std::chrono::steady_clock::now();
+    while (got.empty() && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(4)) {
+      raw_send(fd, "X-Slow: 1\r\n");
+      got = read_within(fd, 250);
+    }
+    const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    expect(got.starts_with("HTTP/1.1 408"), "server: a request head that trickles in gets 408 (" + got.substr(0, 12) + " after " + std::to_string(took) + " s)");
+    ::close(fd);
+  }
+}
+
 const std::string kChatBody = "{\"messages\":[{\"role\":\"user\",\"content\":\"Tell me about the console and its views.\"}],\"temperature\":0";
 
 core::StubConfig console_stub(const text::Tokenizer &tok, double step_ms, int slots) {
@@ -6521,6 +6636,7 @@ int main() {
   test_api_keys(dir);
   test_trace(dir);
   test_sse_keepalive(dir);
+  test_connection_limits(dir);
   std::filesystem::remove_all(dir);
   std::printf("server: %d checks, %d failed\n", g_checks, g_failures);
   return g_failures ? 1 : 0;

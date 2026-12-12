@@ -7,6 +7,7 @@
 #include <netinet/tcp.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -64,6 +65,12 @@ constexpr int kDrainDefaultS = 120, kDrainMinS = 1, kDrainMaxS = 3600;
 constexpr size_t kClientNameMax = 64;
 constexpr auto kAlertLookEvery = std::chrono::seconds(1);
 constexpr int kLoopWaitMs = 1000;  // the loop's longest sleep (idle sweeps, timers)
+// Descriptors the connection cap leaves to the rest of the server: the model's files while it loads, epoll and the
+// eventfd, a video's memory file and the ffmpeg pipes.
+constexpr rlim_t kReservedDescriptors = 64;
+// How long accept rests after the process ran out of descriptors (EMFILE and friends) before it tries again: the
+// listening socket stays readable meanwhile, and a level-triggered loop would spin on it.
+constexpr auto kAcceptRetry = std::chrono::milliseconds(100);
 constexpr std::string_view kBearer = "Bearer ";
 constexpr std::string_view kConsolePrefix = "/xenithium/v1/";
 
@@ -72,6 +79,17 @@ struct Peer {
   std::string address;
   bool loopback = false;
 };
+
+// Connections the server keeps at once: the configured cap, else what the descriptor limit leaves after
+// kReservedDescriptors (half of a limit too small for that).
+size_t connection_cap_of(int configured) {
+  if (configured > 0) return static_cast<size_t>(configured);
+  rlimit lim{};
+  ::getrlimit(RLIMIT_NOFILE, &lim);
+  constexpr rlim_t kUnlimited = rlim_t{1} << 20;  // RLIM_INFINITY: a cap the kernel's file table bounds anyway
+  const rlim_t n = lim.rlim_cur == RLIM_INFINITY ? kUnlimited : lim.rlim_cur;
+  return static_cast<size_t>(n > 2 * kReservedDescriptors ? n - kReservedDescriptors : n / 2);
+}
 
 Peer peer_of(const sockaddr_storage &ss) {
   char text[INET6_ADDRSTRLEN] = {};
@@ -403,6 +421,9 @@ struct Server::Impl final : core::EventSink {
     EventsClient* events = nullptr;  // the connection carries an events stream (GET /xenithium/v1/events) until it closes
     Peer peer;
     std::chrono::steady_clock::time_point last_activity = std::chrono::steady_clock::now();
+    // Since when the request now arriving has been arriving (its first byte, or the end of the response before it);
+    // nullopt while no request bytes wait. sweep_slow_requests holds it to Config::request_receive_s.
+    std::optional<std::chrono::steady_clock::time_point> request_since;
     explicit Conn(http::Limits lim) : parser(lim) {}
   };
 
@@ -542,6 +563,13 @@ struct Server::Impl final : core::EventSink {
 
   std::chrono::steady_clock::time_point last_ka_sweep = std::chrono::steady_clock::now();
   std::unordered_set<Conn*> conns;
+  // The connection cap (listen: Config::max_connections, or the descriptor limit less kReservedDescriptors), the
+  // connections of each address other than loopback (at most half the cap each), and whether the listening socket is
+  // watched: at the cap it is not until a connection closes; out of descriptors, not until accept_retry_at.
+  size_t connection_cap = 0;
+  std::unordered_map<std::string, size_t> conns_by_address;
+  bool accepting = true;
+  std::optional<clock::time_point> accept_retry_at;
   std::vector<Conn*> dirty;
   std::vector<Conn*> graveyard;
   std::unordered_map<uint64_t, std::unique_ptr<Gen>> gens;  // by group id
@@ -675,6 +703,7 @@ struct Server::Impl final : core::EventSink {
     epoll_ctl(epfd, EPOLL_CTL_ADD, listen_fd, &ev);
     ev.data.ptr = &wake_tag;
     epoll_ctl(epfd, EPOLL_CTL_ADD, wake_fd, &ev);
+    connection_cap = connection_cap_of(cfg.max_connections);
     return true;
   }
 
@@ -745,7 +774,9 @@ struct Server::Impl final : core::EventSink {
       }
       dirty.clear();
       if (cfg.idle_timeout_s > 0) sweep_idle();
+      if (cfg.request_receive_s > 0) sweep_slow_requests();
       if (cfg.sse_keepalive_ms > 0) sweep_keepalive();
+      resume_accepting(clock::now());
       for (Conn* c : graveyard) delete c;
       graveyard.clear();
       live.store(gens.size(), std::memory_order_relaxed);
@@ -854,24 +885,33 @@ struct Server::Impl final : core::EventSink {
     if (p.ok) commit(c, p);
     else send_error(c, p.err, p.ka);
     if (!p.ka && !c->gen) c->close_after_flush = true;
+    restart_request_clock(c);
     mark_dirty(c);
     process_input(c);  // a pipelined request may be waiting
   }
 
   void accept_all() {
     while (true) {
+      if (conns.size() >= connection_cap) return stop_accepting(std::nullopt);  // resumed when one closes
       sockaddr_storage addr{};
       socklen_t addr_len = sizeof addr;
       const int fd = ::accept4(listen_fd, reinterpret_cast<sockaddr*>(&addr), &addr_len, SOCK_NONBLOCK | SOCK_CLOEXEC);
       if (fd < 0) {
         if (errno == EINTR) continue;
-        return;  // EAGAIN, or EMFILE and friends: retried on the next readiness
+        if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) stop_accepting(clock::now() + kAcceptRetry);
+        return;  // EAGAIN: nothing more to accept
+      }
+      Peer peer = peer_of(addr);
+      const auto held = conns_by_address.find(peer.address);
+      if (!peer.loopback && held != conns_by_address.end() && held->second >= std::max<size_t>(1, connection_cap / 2)) {
+        ::close(fd);  // this address holds its share of the cap
+        continue;
       }
       const int one = 1;
       setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
       Conn* c = new Conn(cfg.limits);
       c->fd = fd;
-      c->peer = peer_of(addr);
+      c->peer = std::move(peer);
       epoll_event ev{};
       ev.events = EPOLLIN | EPOLLRDHUP;
       ev.data.ptr = c;
@@ -881,7 +921,27 @@ struct Server::Impl final : core::EventSink {
         continue;
       }
       conns.insert(c);
+      if (!c->peer.loopback) ++conns_by_address[c->peer.address];
     }
+  }
+
+  // Stops watching the listening socket (new clients wait in the kernel's accept queue): until `retry_at`, or with none
+  // (the cap is reached) until a connection closes.
+  void stop_accepting(std::optional<clock::time_point> retry_at) {
+    accept_retry_at = retry_at;
+    if (!accepting) return;
+    epoll_ctl(epfd, EPOLL_CTL_DEL, listen_fd, nullptr);
+    accepting = false;
+  }
+
+  // Loop thread, every turn: watches the listening socket again once there is room and the retry time has come.
+  void resume_accepting(clock::time_point now) {
+    if (accepting || conns.size() >= connection_cap || (accept_retry_at && now < *accept_retry_at)) return;
+    epoll_event ev{};
+    ev.events = EPOLLIN;
+    ev.data.ptr = &listen_tag;
+    epoll_ctl(epfd, EPOLL_CTL_ADD, listen_fd, &ev);
+    accepting = true;
   }
 
   // The loop's longest sleep: kLoopWaitMs, or the keep-alive interval when that is shorter.
@@ -924,6 +984,33 @@ struct Server::Impl final : core::EventSink {
     for (Conn* c : dead) close_conn(c);
   }
 
+  // The connection's next request starts arriving now when bytes of it already wait, else with its first byte.
+  void restart_request_clock(Conn* c) {
+    c->request_since = c->in.empty() ? std::nullopt : std::optional<clock::time_point>(clock::now());
+  }
+
+  // Answers 408 and closes a connection whose request has been arriving for longer than request_receive_s plus a
+  // second per min_receive_bytes_per_s of it: a head or body trickled in byte by byte would hold it forever.
+  void sweep_slow_requests() {
+    const auto now = clock::now();
+    std::vector<Conn*> slow;
+    for (Conn* c : conns) {
+      if (!c->request_since || c->gen || c->preparing || c->events || c->close_after_flush) continue;
+      const double per_byte_s = cfg.min_receive_bytes_per_s ? 1.0 / static_cast<double>(cfg.min_receive_bytes_per_s) : 0.0;
+      const double allowed_s = cfg.request_receive_s + static_cast<double>(c->in.size()) * per_byte_s;
+      if (std::chrono::duration<double>(now - *c->request_since).count() > allowed_s) slow.push_back(c);
+    }
+    for (Conn* c : slow) {
+      send_error(c,
+                 {408, "The request took too long to arrive: " + std::to_string(cfg.request_receive_s) + " s, and a second for each " +
+                           std::to_string(cfg.min_receive_bytes_per_s) + " bytes of it.",
+                  "RequestTimeoutError"},
+                 false);
+      c->close_after_flush = true;
+      c->request_since.reset();
+    }
+  }
+
   void on_readable(Conn* c) {
     c->last_activity = std::chrono::steady_clock::now();
     bool eof = false;
@@ -950,6 +1037,7 @@ struct Server::Impl final : core::EventSink {
       close_conn(c);
       return;
     }
+    if (!c->in.empty() && !c->request_since) c->request_since = c->last_activity;
     if (eof) {
       // A peer that closes (or half-closes) is treated as gone: its request is
       // cancelled so its KV is freed now.
@@ -982,6 +1070,7 @@ struct Server::Impl final : core::EventSink {
       c->continue_sent = false;
       const bool ka = req.keep_alive;
       handle(c, req);
+      restart_request_clock(c);
       // an answer written right away (no generation running) to a Connection: close request
       // closes once it is flushed; a generation closes in response_done, an events stream when its client leaves
       if (!ka && !c->gen && !c->preparing && !c->events) c->close_after_flush = true;
@@ -1046,6 +1135,10 @@ struct Server::Impl final : core::EventSink {
     ::close(c->fd);
     c->fd = -1;
     conns.erase(c);
+    if (!c->peer.loopback) {
+      const auto it = conns_by_address.find(c->peer.address);
+      if (it != conns_by_address.end() && --it->second == 0) conns_by_address.erase(it);
+    }
     if (!c->preparing) graveyard.push_back(c);  // else deleted when its prepare thread is done
   }
 
@@ -1054,6 +1147,7 @@ struct Server::Impl final : core::EventSink {
     c->gen = nullptr;
     c->last_activity = std::chrono::steady_clock::now();
     if (!keep_alive) c->close_after_flush = true;
+    restart_request_clock(c);
     mark_dirty(c);
     process_input(c);  // a pipelined request may be waiting
   }
@@ -1309,9 +1403,12 @@ struct Server::Impl final : core::EventSink {
 
   // The loop's wait: the longest sleep, or until the next events-stream tick is due.
   int loop_wait_ms() const {
-    if (events_clients.empty()) return longest_loop_sleep_ms();
+    const int longest = !accepting && accept_retry_at
+                            ? std::min(longest_loop_sleep_ms(), static_cast<int>(kAcceptRetry.count()))  // the accept retry
+                            : longest_loop_sleep_ms();
+    if (events_clients.empty()) return longest;
     const auto now = clock::now();
-    auto next = now + std::chrono::milliseconds(longest_loop_sleep_ms());
+    auto next = now + std::chrono::milliseconds(longest);
     for (const auto& e : events_clients) next = std::min(next, e->next_tick);
     if (next <= now) return 0;
     return static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(next - now).count()) + 1;  // + 1: never wake before it
