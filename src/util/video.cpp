@@ -94,6 +94,10 @@ std::vector<std::string> tool_environment() {
 // A width or height in ffmpeg's PPM header above this is not a frame it wrote for us (its own limit is far lower).
 constexpr int kPpmMaxSide = 1 << 16;
 
+// The largest frame a video may have: DCI 8K. Frames are scaled down to the image size cap anyway; the tools' data
+// limit above was measured at 7680 x 4320, and a larger frame is a decompression bomb more than a video.
+constexpr int64_t kVideoMaxFramePixels = int64_t{8192} * 4320;
+
 std::string on_path(const std::string &name) {
   if (name.find('/') != std::string::npos) return executable(name) ? name : std::string();
   const auto path = env_text("PATH");
@@ -318,6 +322,8 @@ bool probe_video(const std::string &bytes, const VideoTools &tools, double timeo
       if (const json::Value *rot = e.get("rotation")) out.rotation = ((static_cast<int>(number_of(rot)) % 360) + 360) % 360;
   if (out.width <= 0 || out.height <= 0 || out.fps <= 0 || out.total_frames <= 0)
     return err = "the video's size, frame rate or frame count cannot be read", false;
+  if (int64_t{out.width} * out.height > kVideoMaxFramePixels)
+    return err = "the video's frames are " + std::to_string(out.width) + " x " + std::to_string(out.height) + " pixels; at most 8192 x 4320 (8K)", false;
   return true;
 }
 

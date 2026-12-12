@@ -249,6 +249,10 @@ void tool_sandbox_cases() {
   CHECK(u::probe_video("bytes", fake, 10, vi, err), "sandbox: the stand-in probe runs: %s", err.c_str());
   CHECK(vi.codec == "lists=all token=unset data=4194304 cpu=600", "sandbox: the tool saw: %s", vi.codec.c_str());
   ::unsetenv("XEN_ADMIN_TOKEN");
+  const u::VideoTools past_8k{.ffmpeg = fake.ffmpeg,
+                              .ffprobe = script("ffprobe-big", "printf '{\"streams\":[{\"codec_name\":\"h264\",\"width\":8200,\"height\":4320,"
+                                                               "\"r_frame_rate\":\"4/1\",\"avg_frame_rate\":\"4/1\",\"nb_frames\":\"8\"}]}'\n")};
+  CHECK(!u::probe_video("bytes", past_8k, 10, vi, err) && err.find("8192 x 4320") != std::string::npos, "sandbox: frames past 8K refused: %s", err.c_str());
   size_t got = 0;
   CHECK(!u::decode_video_frames("bytes", fake, {0}, 10, [](size_t, u::Image &&) { return true; }, got, err) &&
             err.find("unexpected frame format") != std::string::npos,
