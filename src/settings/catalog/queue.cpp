@@ -60,7 +60,10 @@ constexpr Setting kEntries[] = {
          "\n"
          "`*`  any origin\n"
          "\n"
-         "Note: a browser front end on another host or port needs it; API clients do not read it."},
+         "Note: a browser front end on another host or port needs it; API clients do not read it.\n"
+         "Note: with `*`, any web page open in a browser that reaches the server can call `/v1/...` and read the answers "
+         "while API keys are off (as any program on the network can); admin rights never follow a page's request. Set "
+         "your front end's origin, or empty, to keep pages of other sites out."},
     {.key = "XEN_ADMIN_TOKEN", .flag = "--admin-token", .label = "Admin token", .group = Group::queue, .kind = Kind::text, .bounds = {.empty_ok = true},
      .bind = bind<&serve::Options::admin_token>(), .value_hint = "TOKEN", .stub_reads = true,
      .brief = "The bearer token of the server's admin endpoints: the finished-requests log and drain. A request that sends "
