@@ -111,6 +111,8 @@ class AccessControl {
   [[nodiscard]] static bool from_this_machine(const http::Request &req, const Peer &peer);
 
   [[nodiscard]] bool token_required() const;
+  // The console listens on an address other computers reach (not 127.0.0.1 / ::1).
+  [[nodiscard]] bool listens_beyond_this_machine() const { return !bind_.loopback; }
   [[nodiscard]] bool signed_in(const http::Request &req) const;
 
   // POST /api/session: the Set-Cookie value for a right token (or when no token is required). ApiError 401 for a

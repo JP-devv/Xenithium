@@ -166,6 +166,12 @@ json::Value set_require(Console &c, KeysStore &store, Call &call) {
   refuse_unless_allowed(c, call);
   const std::optional<bool> require = bool_at(call.body(), "require");
   if (!require) throw ApiError(status::kBadRequest, "invalid", "Send {\"require\": true} or {\"require\": false}.");
+  // The chat and the engine proxy speak to the server with the admin token: while anyone on the network opens this
+  // console without signing in, required keys would hold for every client but that one door.
+  if (*require && !c.access.token_required() && c.access.listens_beyond_this_machine())
+    throw ApiError(status::kConflict, "sign_in_needed",
+                   "This console is open to the network without sign-in, and its chat reaches the server without a key. Set a sign-in "
+                   "token (XEN_CONSOLE_TOKEN, or Access on this screen) first.");
   store.update([&](KeysFile &f) {
     if (*require && !f.any_enabled()) throw ApiError(status::kConflict, "no_keys", "Add a key first, or no client could use the server.");
     f.require = *require;

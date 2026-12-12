@@ -299,6 +299,32 @@ void test_routes(const fs::path &dir) {
   http.stop();
 }
 
+// Keys required on a console that anyone on the network opens without signing in would not hold: its chat and engine
+// proxy speak to the server with the admin token. Requiring them there is refused, naming the fix.
+void test_require_needs_sign_in(const fs::path &dir) {
+  ConsoleOptions o;
+  o.paths = {.root = (dir / "root").string(),
+             .models_dir = (dir / "models").string(),
+             .model_envs_dir = (dir / "envs").string(),
+             .state_dir = (dir / "root/build/launch").string(),
+             .console_dir = (dir / "envs/console").string()};
+  o.bind = Bind{.host = "0.0.0.0", .port = 0, .loopback = false};
+  o.environment = AccessEnvironment{.auth = "off"};
+  fs::create_directories(o.paths.state_dir);
+  fs::create_directories(o.paths.models_dir);
+  Console c(std::move(o));
+  HttpServer http([&c](const http::Request &q, const Peer &p, Response &r) { c.handle(q, p, r); });
+  const int port = free_port();
+  http.start("127.0.0.1", port);
+  const Reply added = fetch(port, "POST", "/api/keys", std::string(R"({"name":"agent-runner","key":")") + kKeyA + "\"}");
+  const Reply required = fetch(port, "PUT", "/api/keys/require", R"({"require":true})");
+  expect(added.status == 200 && required.status == 409 && required.error_code() == "sign_in_needed" &&
+             json::dump(required.body).find("XEN_CONSOLE_TOKEN") != std::string::npos,
+         "routes: keys cannot be required while the console is open to the network without sign-in (" + std::to_string(required.status) + " " +
+             required.error_code() + ")");
+  http.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -312,6 +338,7 @@ int main() {
   test_empty_file_before_first_key(dir / "empty");
   test_hand_written_file(dir / "written");
   test_routes(dir / "routes");
+  test_require_needs_sign_in(dir / "open");
 
   std::error_code ec;
   fs::remove_all(dir, ec);

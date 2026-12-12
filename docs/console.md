@@ -251,8 +251,12 @@ Keys screen or [in their file](#the-api-keys-file); both are the same list.
 - **On / off**: a key switched off is refused until it is switched on again.
 - **Delete**: the key stops working within a second.
 - **Ask every client for a key**: off, keys are optional: requests without a key are served too, and keys only name
-  the client in Power and cost. On, every request to `/v1/...` needs a key that is on (from this machine too);
-  `/health` never needs one. At least one key must exist before it can be turned on.
+  the client in Power and cost. On, every request to `/v1/...` needs a key that is on (from this machine too), and so
+  do `/metrics` and the server's status endpoints, except from this machine; `/health` never needs one. At least one
+  key must exist before it can be turned on.
+- The console's own Chat and engine proxy reach the server with its admin token, without a key: whoever can open the
+  console can chat with the model. So keys cannot be required while the console listens on the network without a
+  sign-in token; on a console for this machine only, anyone with an account on it shares that door.
 - Each key's requests and cost today are listed next to it, and per client on Power and cost.
 
 The server re-reads the keys within a second of every change, from the screen or the file: adding, switching off,
