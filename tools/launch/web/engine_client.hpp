@@ -1,6 +1,8 @@
 // Xenithium · the console's client of the running engine: every request it makes carries the admin token (when one is
 // set) and X-Xenithium-Client, so the engine names it. The endpoint is the server
-// ServerControl watches; with none, every call answers unreachable at once.
+// ServerControl watches; with none, every call answers unreachable at once. The token goes only to the endpoint's own
+// process, once it holds the listening socket on the endpoint's port (proc.hpp listens_on): while a launched server
+// loads, its port is free, and a program that takes it then would receive the token with the console's first call.
 #pragma once
 
 #include <chrono>
@@ -63,10 +65,13 @@ class EngineClient {
 
  private:
   [[nodiscard]] EngineReply call(UpstreamRequest req, std::string_view client_name, std::chrono::milliseconds timeout) const;
+  // Whether `e`'s process listens on its port; a yes is kept until the endpoint changes (a listener stays).
+  [[nodiscard]] bool token_may_go_to(const EngineEndpoint &e) const;
 
   std::function<std::string()> admin_token_;
   mutable std::mutex mu_;
   std::optional<EngineEndpoint> endpoint_;
+  mutable bool listener_confirmed_ = false;  // under mu_: endpoint_'s process was seen listening on its port
 };
 
 }  // namespace xenithium::launch::web

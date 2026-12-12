@@ -1,6 +1,8 @@
 // Xenithium · the console's client of the running engine (engine_client.hpp).
 #include "engine_client.hpp"
 
+#include "proc.hpp"
+
 namespace xenithium::launch::web {
 
 std::string client::chat_from(std::string_view peer_address, bool loopback) {
@@ -16,7 +18,20 @@ EngineClient::EngineClient(std::function<std::string()> admin_token) : admin_tok
 
 void EngineClient::set_endpoint(std::optional<EngineEndpoint> e) {
   std::lock_guard<std::mutex> g(mu_);
+  const bool same = endpoint_ && e && endpoint_->pid == e->pid && endpoint_->port == e->port;
+  if (!same) listener_confirmed_ = false;
   endpoint_ = std::move(e);
+}
+
+bool EngineClient::token_may_go_to(const EngineEndpoint &e) const {
+  {
+    std::lock_guard<std::mutex> g(mu_);
+    if (listener_confirmed_ && endpoint_ && endpoint_->pid == e.pid && endpoint_->port == e.port) return true;
+  }
+  if (!listens_on(e.pid, e.port)) return false;  // outside the lock: a /proc walk
+  std::lock_guard<std::mutex> g(mu_);
+  if (endpoint_ && endpoint_->pid == e.pid && endpoint_->port == e.port) listener_confirmed_ = true;
+  return true;
 }
 
 std::optional<EngineEndpoint> EngineClient::endpoint() const {
@@ -35,7 +50,7 @@ std::unique_ptr<UpstreamCall> EngineClient::open(UpstreamRequest req, std::strin
     error = "no server is running";
     return nullptr;
   }
-  if (const std::string token = admin_token_ ? admin_token_() : std::string(); !token.empty())
+  if (const std::string token = admin_token_ ? admin_token_() : std::string(); !token.empty() && token_may_go_to(*e))
     req.headers.emplace_back("Authorization", "Bearer " + token);
   req.headers.emplace_back("X-Xenithium-Client", std::string(client_name));
   auto c = std::make_unique<UpstreamCall>();

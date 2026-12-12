@@ -790,7 +790,7 @@ void test_static_and_proxy() {
   expect(catalogue.status == status::kOk && catalogue.json().get_array("settings"), "modules: the settings module answers through the module list");
   expect(fetch(port, "GET", "/api/bands").json().get_array("bands"), "modules: /api/bands answers with no bands until benchmarks exist");
 
-  c.engine.set_endpoint(EngineEndpoint{.host = "127.0.0.1", .port = engine.port(), .pid = 1});
+  c.engine.set_endpoint(EngineEndpoint{.host = "127.0.0.1", .port = engine.port(), .pid = getpid()});  // the stub engine listens in this process
   const Reply models = fetch(port, "GET", "/engine/v1/models");
   expect(models.status == status::kOk && models.body.find("w-stub") != std::string::npos, "proxy: GET /engine/v1/models is the engine's answer");
   const Reply chat = fetch(port, "POST", "/engine/v1/chat/completions",
@@ -807,6 +807,19 @@ void test_static_and_proxy() {
   expect(chat.body.find("word2") != std::string::npos && chat.body.ends_with("data: [DONE]\n\n") && chat.header("X-Xenithium-Request-Id") == "req-stub-1" &&
              !chat.header("Set-Cookie"),
          "proxy: the streamed reply arrives whole, with the request id and without the engine's cookies");
+  {
+    // A server still loading does not listen yet: whatever holds its port then (here: this process's stub, while the
+    // endpoint names the parent process) gets the call without the admin token.
+    c.engine.set_endpoint(EngineEndpoint{.host = "127.0.0.1", .port = engine.port(), .pid = getppid()});
+    const Reply squatted = fetch(port, "POST", "/engine/v1/chat/completions", {{"Authorization", "Bearer browser-token"}}, R"({"stream":true})");
+    const size_t at = squatted.body.find("data: ");
+    json::Value seen;
+    const bool read = at != std::string::npos && json::parse(squatted.body.substr(at + 6, squatted.body.find("\n\n", at) - at - 6), seen);
+    const json::Value *headers = read ? seen.get_object("headers") : nullptr;
+    expect(headers && !string_at(*headers, "authorization") && string_at(*headers, "x-xenithium-client") == "chat@local",
+           "proxy: the admin token goes only to the endpoint's own process listening on its port, not to another holder of the port");
+    c.engine.set_endpoint(EngineEndpoint{.host = "127.0.0.1", .port = engine.port(), .pid = getpid()});
+  }
   const int before = stub.requests;
   expect(fetch(port, "GET", "/engine/xenithium/v1/requests/abc/trace").status == status::kNotFound &&
              fetch(port, "GET", "/engine/xenithium/v1/requests/abc/trace/steps/1").status == status::kNotFound &&

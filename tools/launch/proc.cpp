@@ -21,7 +21,9 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <set>
 #include <sstream>
 #include <string_view>
 
@@ -245,6 +247,45 @@ bool pid_alive(pid_t pid) {
 bool owned_by_this_user(pid_t pid) {
   struct stat st {};
   return pid > 0 && stat(("/proc/" + std::to_string(pid)).c_str(), &st) == 0 && st.st_uid == geteuid();
+}
+
+namespace {
+
+// The inodes of the TCP sockets listening on `port` in the process's network namespace. A line of /proc/PID/net/tcp
+// (and tcp6): slot, local address:port (hex), remote, state, tx:rx queues, timer, retransmits, uid, timeout, inode.
+std::set<std::string> listening_inodes(pid_t pid, int port) {
+  constexpr std::string_view kListenState = "0A";  // TCP_LISTEN in the kernel's table
+  constexpr int kHex = 16;
+  std::set<std::string> out;
+  for (const char *table : {"tcp", "tcp6"}) {
+    std::ifstream f("/proc/" + std::to_string(pid) + "/net/" + table);
+    std::string line;
+    std::getline(f, line);  // the column names
+    while (std::getline(f, line)) {
+      std::istringstream in(line);
+      std::string slot, local, remote, state, queues, timer, retransmits, uid, timeout, inode;
+      if (!(in >> slot >> local >> remote >> state >> queues >> timer >> retransmits >> uid >> timeout >> inode)) continue;
+      const size_t colon = local.rfind(':');
+      if (state != kListenState || colon == std::string::npos) continue;
+      if (std::strtol(local.c_str() + colon + 1, nullptr, kHex) == port) out.insert(inode);
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
+bool listens_on(pid_t pid, int port) {
+  if (pid <= 0 || port <= 0) return false;
+  const std::set<std::string> inodes = listening_inodes(pid, port);
+  if (inodes.empty()) return false;
+  std::error_code ec;
+  for (const auto &fd : std::filesystem::directory_iterator("/proc/" + std::to_string(pid) + "/fd", ec)) {
+    const std::string target = std::filesystem::read_symlink(fd.path(), ec).string();  // "socket:[INODE]"
+    if (ec || !target.starts_with("socket:[") || !target.ends_with(']')) continue;
+    if (inodes.contains(target.substr(std::strlen("socket:["), target.size() - std::strlen("socket:[") - 1))) return true;
+  }
+  return false;
 }
 
 double proc_age(pid_t pid) {

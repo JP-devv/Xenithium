@@ -958,6 +958,24 @@ void test_owned_by_this_user() {
   if (geteuid() != 0) expect(!owned_by_this_user(1), "servers: init (root's) is not ours");
 }
 
+// listens_on: this process listening on a port it bound says yes; another port, another process (the parent) and no
+// pid say no; after the socket closes, no.
+void test_listens_on() {
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t len = sizeof a;
+  const bool bound = fd >= 0 && ::bind(fd, reinterpret_cast<sockaddr *>(&a), sizeof a) == 0 && ::listen(fd, 1) == 0 &&
+                     ::getsockname(fd, reinterpret_cast<sockaddr *>(&a), &len) == 0;
+  const int port = ntohs(a.sin_port);
+  expect(bound && listens_on(getpid(), port), "listener: this process listening on its port is seen (" + std::to_string(port) + ")");
+  expect(!listens_on(getppid(), port) && !listens_on(getpid(), port == 1 ? 2 : port - 1) && !listens_on(0, port),
+         "listener: another process, another port, no pid: not seen");
+  if (fd >= 0) ::close(fd);
+  expect(!listens_on(getpid(), port), "listener: a closed socket is not seen");
+}
+
 // A child gets the environment it is given over the parent's (built before fork, so the parent's threads cannot hold
 // a lock the child would wait on); the parent's own environment is left as it was.
 void test_child_environment() {
@@ -1825,6 +1843,7 @@ int main() {
   test_exit_reason();
   test_serving_command();
   test_owned_by_this_user();
+  test_listens_on();
   test_child_environment();
   test_cards_summary();
   test_app(root);

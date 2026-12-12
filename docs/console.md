@@ -315,6 +315,10 @@ launches, and sends it with Chat, benchmarks and Lab. That keeps them working wh
 key (the admin token counts as one), names them in Power and cost, and lets the console drain the server before a
 restart. There is nothing to set, and browsers never see it.
 
+The console sends the token only to the server process it launched or found, once that process listens on the
+server's port. While a server loads its model, its port is still free; a program that takes the port then gets the
+console's calls without the token, and the server itself fails to start on the taken port.
+
 - **Regenerate** (under "What it is, and when to touch it"): a new token, for one that may have leaked. The running
   server keeps the earlier one until its next start; until then the screen says so, and while every client is asked
   for a key, Chat, benchmarks and Lab get 401.
