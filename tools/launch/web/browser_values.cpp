@@ -56,11 +56,35 @@ std::optional<std::string> ffmpeg_refusal(std::string_view value, const BrowserS
          "shows). Set another path in the settings file by hand";
 }
 
+// The repository's folder the server keeps its own files in (the hot-expert rankings under .cache/experts/).
+constexpr std::string_view kCacheDir = ".cache";
+
+bool at_or_inside(const fs::path &path, const fs::path &dir) { return !dir.empty() && (path == dir || inside(path, dir)); }
+
+std::optional<std::string> data_path_refusal(const xenithium::settings::Setting &s, std::string_view value, const BrowserScope &scope) {
+  if (value.empty() || std::ranges::find(s.bounds.words, value) != s.bounds.words.end()) return std::nullopt;
+  const fs::path path = resolved(value, scope.root);
+  if (!scope.keys_file.empty()) {
+    const fs::path keys = resolved(scope.keys_file, scope.root);
+    if (path == keys) return std::nullopt;
+    // The console's own folder holds its admin token: nothing else in it, whatever folder the models share it with.
+    if (inside(path, keys.parent_path())) return "the console's own files are not settings values; leave it empty or name its keys file";
+  }
+  for (const std::string &dir : {scope.model_dir, scope.models_dir, (fs::path(scope.root) / kCacheDir).string()})
+    if (!dir.empty() && at_or_inside(path, resolved(dir, scope.root))) return std::nullopt;
+  const bool writes = s.path == xenithium::settings::PathRole::ranking;
+  return std::string("the server ") + (writes ? "reads and writes" : "reads") + " this path as the console's account, so from the console it must lie in the " +
+         "model's folder, the models folder (" + scope.models_dir + ") or the project's " + std::string(kCacheDir) +
+         "/. Move it there, or set the path in the settings file by hand";
+}
+
 }  // namespace
 
 std::optional<std::string> browser_value_refusal(std::string_view key, std::string_view value, const BrowserScope &scope) {
   if (key == kChatTemplateKey) return chat_template_refusal(value, scope);
   if (key == kFfmpegKey) return ffmpeg_refusal(value, scope);
+  if (const xenithium::settings::Setting *s = xenithium::settings::catalog().find(key); s && s->kind == xenithium::settings::Kind::path)
+    return data_path_refusal(*s, value, scope);
   return std::nullopt;
 }
 

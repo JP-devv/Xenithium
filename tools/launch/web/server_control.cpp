@@ -507,7 +507,7 @@ void ServerControl::begin_launch(const LaunchRequest &r) {
   Values values = ms.values;
   // Overrides come from presets a browser may have imported (a benchmark run, the Lab): held to the places a saved
   // value is (browser_values.hpp).
-  const BrowserScope scope{.root = paths_.root, .model_dir = model->path, .models_dir = shelf_.dir()};
+  const BrowserScope scope{.root = paths_.root, .model_dir = model->path, .models_dir = shelf_.dir(), .keys_file = paths_.api_keys_file};
   for (const auto &[k, v] : r.overrides) {
     if (const std::optional<std::string> why = browser_value_refusal(k, v, scope)) throw ApiError(status::kBadRequest, "invalid", k + " = " + v + ": " + *why + ".");
     values[k] = v;

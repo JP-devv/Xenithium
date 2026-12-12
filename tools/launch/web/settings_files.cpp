@@ -276,7 +276,7 @@ void SettingsFiles::refuse_invalid(const ModelInfo &m, const Values &before, con
     if (!i.error || std::ranges::find(changed, i.key) == changed.end()) continue;
     throw ApiError(status::kBadRequest, "invalid", i.key + " = " + value_of(full, i.key).value_or("") + ": " + i.msg + ". Change it before saving.");
   }
-  const BrowserScope scope{.root = root_, .model_dir = m.path, .models_dir = shelf_.dir()};
+  const BrowserScope scope{.root = root_, .model_dir = m.path, .models_dir = shelf_.dir(), .keys_file = console_keys_file(model_envs_dir_)};
   for (const std::string &key : changed)
     if (const std::optional<std::string> why = browser_value_refusal(key, value_of(full, key).value_or(""), scope))
       throw ApiError(status::kBadRequest, "invalid", key + " = " + value_of(full, key).value_or("") + ": " + *why + ".");

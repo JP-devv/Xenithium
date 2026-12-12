@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "api_error.hpp"
+#include "browser_values.hpp"
 #include "console.hpp"
 #include "http_server.hpp"
 #include "json_out.hpp"
@@ -354,7 +355,42 @@ void test_settings(Console &c, const Rig &rig, int port) {
              std::to_string(climbing.status) + ", " + std::to_string(program.status) + ")");
   const Reply inside = put_value("XEN_CHAT_TEMPLATE", (rig.dir / "models/q38/chat.jinja").string());
   expect(inside.status == status::kOk, "settings: a template in the model's folder is taken (" + std::to_string(inside.status) + " " + inside.error_message() + ")");
+  // The hot-expert ranking the server writes: a file outside the model folders and the project's .cache/ is refused
+  // from a browser; `auto` is taken.
+  saved = fetch(port, "GET", "/api/settings/q38").json();
+  const int64_t ranked_version = int_at(saved, "version").value_or(0);
+  const auto put_rank = [&](const std::string &value) {
+    return fetch(port, "PUT", "/api/settings/q38", json::dump(jobj({{"base_version", jint(ranked_version)}, {"values", with_values(saved, {{"XEN_HOT_RANK", value}})}})));
+  };
+  const Reply rank_outside = put_rank((rig.dir / "outside/ranking.xrc").string());
+  expect(rank_outside.status == status::kBadRequest && rank_outside.error_message().find("XEN_HOT_RANK") != std::string::npos &&
+             rank_outside.error_message().find("reads and writes") != std::string::npos,
+         "settings: a hot-expert ranking outside the model folders is refused from a browser (" + std::to_string(rank_outside.status) + " " +
+             rank_outside.error_message() + ")");
+  const Reply rank_auto = put_rank("auto");
+  expect(rank_auto.status == status::kOk, "settings: the ranking's auto is taken (" + std::to_string(rank_auto.status) + " " + rank_auto.error_message() + ")");
   expect(fetch(port, "GET", "/api/settings/nope").status == status::kNotFound, "settings: an unknown model -> 404");
+}
+
+// browser_value_refusal over the path settings: empty, the setting's words, the console's keys file and paths in the
+// model's folder, the models folder or the project's .cache/ pass; other places, a climb out with `..` and the
+// console's own files do not.
+void test_browser_paths(const Rig &rig) {
+  const ConsoleOptions o = rig.options();
+  const std::string keys = (rig.envs / "console/keys.json").string();
+  const BrowserScope scope{.root = o.paths.root, .model_dir = (rig.dir / "models/q38").string(), .models_dir = o.paths.models_dir, .keys_file = keys};
+  const auto taken = [&](std::string_view key, const std::string &value) { return !browser_value_refusal(key, value, scope); };
+  const std::string outside = (rig.dir / "outside/thing").string();
+  expect(taken("XEN_DRAFTER_MODEL", "") && taken("XEN_MTP", "self") && taken("XEN_HOT_RANK", "auto") &&
+             taken("XEN_DRAFTER_MODEL", (rig.dir / "models/q38-dflash2").string()) && taken("XEN_MODEL", (rig.dir / "models/q38").string()) &&
+             taken("XEN_HOT_RANK", (rig.dir / "root/.cache/experts/q38/hot-rank.xrc").string()) && taken("XEN_API_KEYS_FILE", keys) &&
+             taken("XEN_PLE_DIR", (rig.dir / "models/q38/ple").string()),
+         "browser paths: empty, a setting's word, the keys file, the model folders and .cache/ are taken");
+  expect(!taken("XEN_DRAFTER_MODEL", outside) && !taken("XEN_LORA_ADAPTER", outside) && !taken("XEN_TRAINED_QSA_DELTA_DIR", outside) &&
+             !taken("XEN_MTP", (rig.dir / "models/q38/../../outside").string()) && !taken("XEN_HOT_RANK", "/etc/passwd") &&
+             !taken("XEN_API_KEYS_FILE", (rig.envs / "console/console.json").string()) && !taken("XEN_API_KEYS_FILE", outside),
+         "browser paths: other places, a climb out, a file the server would overwrite and the console's own files are refused");
+  expect(taken("XEN_SLOTS", "/etc/passwd"), "browser paths: a setting that is not a path is not judged here");
 }
 
 void test_plan(int port) {
@@ -605,6 +641,7 @@ int main() {
   unsetenv("XEN_CONSOLE_TOKEN");
   unsetenv("XEN_CONSOLE_AUTH");
   const Rig rig;
+  test_browser_paths(rig);
   {
     Console c(rig.options());
     HttpServer http([&c](const http::Request &q, const Peer &p, Response &r) { c.handle(q, p, r); });

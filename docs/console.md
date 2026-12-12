@@ -231,10 +231,13 @@ address (`#/keys`) still opens it.
 
 The sign-in token is worth the account the console runs as: whoever signs in starts the model server with settings of
 their choice, and the server reads files and runs programs as that account. Treat the token like a password of that
-account, and run the console under an account that holds nothing else. From a browser, two settings are held to the
-usual places: a chat template file (`XEN_CHAT_TEMPLATE`) must lie in the model's folder or the models folder, since its
-text becomes the prompt, and the video decoder (`XEN_VISION_FFMPEG`) must be `ffmpeg` or one found where the server
-looks. Another path set by hand in the settings file stays as written.
+account, and run the console under an account that holds nothing else. From a browser, the settings that name a file,
+a folder or a program are held to the usual places: a chat template file (`XEN_CHAT_TEMPLATE`) must lie in the
+model's folder or the models folder, since its text becomes the prompt; the video decoder (`XEN_VISION_FFMPEG`) must
+be `ffmpeg` or one found where the server looks; every other path (the model, an adapter, a drafter, the PLE folder,
+the hot-expert ranking the server writes, the API keys file) must be empty, a word the setting takes (`auto`,
+`self`), the console's own keys file, or lie in the model's folder, the models folder or the project's `.cache/`.
+Another path set by hand in the settings file stays as written.
 
 ### Who can open this console: the sign-in token
 
