@@ -3,8 +3,11 @@
 // Host only; the screens are in app.cpp.
 #pragma once
 
+#include <sys/types.h>
+
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -214,7 +217,9 @@ std::vector<QsaBank> qsa_banks(const std::vector<std::string> &dirs);
 std::string qsa_bank_detail(const QsaBank &b);
 
 bool read_text(const std::string &path, std::string &out);
-bool write_text_atomic(const std::string &path, const std::string &text, std::string *err);
+// Replaces `path` with `text` through a temporary of its own beside it (renamed over it: readers see the old or the new
+// file, never a part). `mode`: the file's permissions; nullopt = what a new file gets under the umask.
+bool write_text_atomic(const std::string &path, const std::string &text, std::string *err, std::optional<mode_t> mode = std::nullopt);
 bool is_dir(const std::string &p);
 bool is_file(const std::string &p);
 std::string join_path(const std::string &a, const std::string &b);

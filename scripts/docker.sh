@@ -29,13 +29,9 @@ mkdir -p .cache build/launch
 
 settings=server.env
 [[ -n "${XEN_SETTINGS:-}" ]] && settings=${XEN_SETTINGS/#\/work\//}
-# a key's value from env files (later files win), $HOME / ~ expanded
-read_key() {
-  local key=$1; shift
-  env -i HOME="$HOME" bash -c 'k=$1; shift; for f; do [[ -f "$f" ]] && { set -a; source "$f" >/dev/null 2>&1; set +a; }; done
-    v=${!k-}; printf "%s" "${v/#\~/$HOME}"' _ "$key" "$@"
-}
-model_env=$(read_key XEN_MODEL_ENV "$settings")
+# a key's value from settings files (later files win), read and never run
+source scripts/env-file.sh
+model_env=$(env_file_value XEN_MODEL_ENV "$settings")
 files=()
 if [[ -n "$model_env" && "$model_env" != auto ]]; then
   [[ "$model_env" == */* || "$model_env" == *.env ]] || model_env=models/$model_env.env
@@ -44,7 +40,7 @@ fi
 files+=("$settings")
 dirs=()
 for key in XEN_MODELS_DIR XEN_MODEL XEN_DRAFTER_MODEL; do
-  v=${!key:-$(read_key "$key" "${files[@]}")}
+  v=${!key:-$(env_file_value "$key" "${files[@]}")}
   [[ -z "$v" ]] && continue
   [[ $key == XEN_MODELS_DIR ]] || v=$(dirname "$v")
   v=$(readlink -f "$v" 2>/dev/null || echo "$v")

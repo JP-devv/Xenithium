@@ -40,6 +40,7 @@
 #include "proxy.hpp"
 #include "request_lines.hpp"
 #include "router.hpp"
+#include "secrets.hpp"
 #include "socket_probe.hpp"
 #include "sse.hpp"
 #include "store.hpp"
@@ -444,6 +445,47 @@ void test_access_sessions() {
 std::string read_text_file(const fs::path &p) {
   std::ifstream f(p);
   return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+}
+
+// The console's file writers make a temporary of their own for each write: a symlink planted at <file>.tmp is not
+// followed, two writers of one file never share a temporary, none is left behind; private files are 0600.
+void test_file_writes() {
+  const fs::path dir = scratch_dir("writes");
+  write_file(dir / "victim", "keep\n");
+  for (const bool private_file : {false, true}) {
+    const fs::path target = dir / (private_file ? "secret.json" : "plain.env");
+    fs::create_symlink(dir / "victim", fs::path(target.string() + ".tmp"));
+    std::string err;
+    if (private_file) write_private_file(target.string(), "new\n");
+    else (void)write_text_atomic(target.string(), "new\n", &err);
+    expect(read_text_file(dir / "victim") == "keep\n" && !fs::is_symlink(target) && read_text_file(target) == "new\n",
+           std::string("files: a symlink at <file>.tmp is not followed (") + (private_file ? "write_private_file" : "write_text_atomic") + ")");
+  }
+  const fs::perms secret_perms = fs::status(dir / "secret.json").permissions() & fs::perms::all;
+  expect(secret_perms == (fs::perms::owner_read | fs::perms::owner_write), "files: a private file is 0600");
+
+  constexpr int kWrites = 300;
+  constexpr size_t kFileBytes = 4096;
+  const fs::path shared = dir / "shared.env";
+  std::atomic<int> failed{0};
+  const auto writer = [&](char fill) {
+    const std::string text(kFileBytes, fill);
+    for (int i = 0; i < kWrites; ++i) {
+      std::string err;
+      if (!write_text_atomic(shared.string(), text, &err)) ++failed;
+    }
+  };
+  std::thread a(writer, 'a'), b(writer, 'b');
+  a.join();
+  b.join();
+  const std::string last = read_text_file(shared);
+  const bool whole = last.size() == kFileBytes && (last == std::string(kFileBytes, 'a') || last == std::string(kFileBytes, 'b'));
+  const auto leftovers = std::ranges::count_if(fs::directory_iterator(dir), [](const fs::directory_entry &e) {
+    const std::string name = e.path().filename().string();
+    return name.starts_with("shared.env") && name != "shared.env";
+  });
+  expect(failed == 0 && whole && leftovers == 0, "files: two writers of one file: every write lands whole, no temporary left (" +
+                                                     std::to_string(failed.load()) + " failed, " + std::to_string(leftovers) + " left)");
 }
 
 // A reverse proxy on this machine relays every client from loopback. A relayed request is not "this machine": it may
@@ -1014,6 +1056,7 @@ int main(int argc, char **argv) {
   test_router();
   test_access();
   test_access_sessions();
+  test_file_writes();
   test_access_relayed();
   test_access_file();
   test_shipped_console_env();
