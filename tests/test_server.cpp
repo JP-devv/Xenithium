@@ -6420,6 +6420,72 @@ void test_api_keys(const std::string &tokdir) {
          "keys: a rewrite that does not parse keeps the keys read before");
 }
 
+// Refusals that come before the work: with keys required, an OpenAI request without a valid key is answered 401 from
+// its head, before its body is read (a keyless client cannot make the server buffer 64 MiB); a server without media
+// input takes bodies of 16 MiB at most; events streams keep some of their places for admins, so idle streams of anyone
+// cannot take the console's live view.
+void test_early_refusals(const std::string &tokdir) {
+  namespace util = xenithium::util;
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  const std::string admin_token = "admin-secret-for-early-refusals";
+  {
+    const std::filesystem::path file = std::filesystem::path(tokdir) / "keys-early.json";
+    std::ofstream(file) << "{\"format\":\"xenithium.keys/1\",\"require\":true,\"keys\":[{\"id\":\"key:1\",\"name\":\"runner\",\"sha256\":\""
+                        << util::sha256_hex("xen-key-early-one") << "\",\"enabled\":true,\"created_at_ms\":0}]}";
+    core::StubEngine stub(console_stub(tok, 1, 2));
+    Running r;
+    start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [&](xenithium::server::Config &cfg) { cfg.api_keys_file = file.string(); });
+    const std::string head = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 10000000\r\n";
+    const int keyless = raw_connect(r.srv->port());
+    raw_send(keyless, head + "\r\n{\"messages\":");
+    const std::string early = read_within(keyless, 2000);
+    const int keyed = raw_connect(r.srv->port());
+    raw_send(keyed, head + "Authorization: Bearer xen-key-early-one\r\n\r\n{\"messages\":");
+    const std::string waiting = read_within(keyed, 300);
+    expect(early.starts_with("HTTP/1.1 401") && waiting.empty(),
+           "server: with keys required a keyless request is refused from its head, a keyed one waits for its body ('" + early.substr(0, 12) + "', '" +
+               waiting.substr(0, 12) + "')");
+    ::close(keyless), ::close(keyed);
+  }
+  {
+    core::StubEngine stub(console_stub(tok, 1, 2));
+    Running r;
+    start_server(r, stub, tok, chat.get(), 0, {}, 2);  // no media input
+    const int fd = raw_connect(r.srv->port());
+    raw_send(fd, "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 20000000\r\n\r\n{");
+    const std::string answer = read_within(fd, 2000);
+    expect(answer.starts_with("HTTP/1.1 413"), "server: without media input a body past 16 MiB is refused from its head (" + answer.substr(0, 12) + ")");
+    ::close(fd);
+  }
+  {
+    core::StubEngine stub(console_stub(tok, 1, 2));
+    Running r;
+    start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [&](xenithium::server::Config &cfg) {
+      cfg.loopback_admin = false;
+      cfg.admin_token = admin_token;
+    });
+    constexpr int kAnyoneStreams = 28;  // 32 in all, 4 kept for admins
+    std::vector<int> streams;
+    int answered = 0;
+    for (int i = 0; i < kAnyoneStreams; ++i) {
+      streams.push_back(open_events(r.srv->port(), ""));
+      answered += read_within(streams.back(), 2000).starts_with("HTTP/1.1 200");
+    }
+    const int over = open_events(r.srv->port(), "");
+    const std::string refused = read_within(over, 2000);
+    const int admin = open_events(r.srv->port(), "", "Authorization: Bearer " + admin_token + "\r\n");
+    const std::string admitted = read_within(admin, 2000);
+    expect(answered == kAnyoneStreams && refused.starts_with("HTTP/1.1 503") && admitted.starts_with("HTTP/1.1 200"),
+           "server: events streams keep places for admins (" + std::to_string(answered) + " streams, then '" + refused.substr(0, 12) + "', admin '" +
+               admitted.substr(0, 12) + "')");
+    for (int fd : streams) ::close(fd);
+    ::close(over), ::close(admin);
+  }
+}
+
 // The generation trace: "xenithium": {"trace": true} on a chat stream: the drafts and the model's own token of each
 // step in chunks of their own, each with {step, drafted, accepted, source, logprob, t_ms}; the text and usage are the
 // same as without it; a level string or a non-object gets 400; off by default adds nothing.
@@ -6637,6 +6703,7 @@ int main() {
   test_trace(dir);
   test_sse_keepalive(dir);
   test_connection_limits(dir);
+  test_early_refusals(dir);
   std::filesystem::remove_all(dir);
   std::printf("server: %d checks, %d failed\n", g_checks, g_failures);
   return g_failures ? 1 : 0;

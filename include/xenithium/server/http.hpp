@@ -44,6 +44,8 @@ class RequestParser {
   Status feed(std::string_view buf);
   // Headers are complete, the client sent Expect: 100-continue and the body is not.
   bool wants_continue() const { return expect_continue_ && phase_ == Phase::body; }
+  // The head is parsed (request() has the method, path and headers); the body may still be arriving.
+  bool head_done() const { return phase_ != Phase::headers; }
   size_t consumed() const { return consumed_; }  // valid after done
   int error_status() const { return err_status_; }
   const std::string& error_message() const { return err_msg_; }

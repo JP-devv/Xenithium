@@ -61,6 +61,8 @@ constexpr size_t kMaxChoices = 128;  // OpenAI's `n` bound
 constexpr int kTickMinMs = 250, kTickMaxMs = 5000, kTickDefaultMs = 500;
 constexpr auto kHeartbeat = std::chrono::seconds(15);
 constexpr size_t kMaxEventsClients = 32;
+// Of those, the streams only admins may open, so idle streams of anyone cannot take the console's live view.
+constexpr size_t kAdminEventsClients = 4;
 constexpr int kDrainDefaultS = 120, kDrainMinS = 1, kDrainMaxS = 3600;
 constexpr size_t kClientNameMax = 64;
 constexpr auto kAlertLookEvery = std::chrono::seconds(1);
@@ -71,6 +73,13 @@ constexpr rlim_t kReservedDescriptors = 64;
 // How long accept rests after the process ran out of descriptors (EMFILE and friends) before it tries again: the
 // listening socket stays readable meanwhile, and a level-triggered loop would spin on it.
 constexpr auto kAcceptRetry = std::chrono::milliseconds(100);
+// How long a connection closed after an answer keeps reading what its client still sends, so the client gets to read
+// the answer before the socket goes (linger_close).
+constexpr auto kLinger = std::chrono::seconds(2);
+// A request body's limit on a server without media input. The default 64 MiB is for inline images and video; text
+// alone fills a 262144-token context in about 1 MiB (2.4 MiB as JSON \u escapes of CJK), so 16 MiB leaves room for
+// long tool lists and token-id prompts.
+constexpr size_t kTextOnlyBodyBytes = size_t{16} << 20;
 constexpr std::string_view kBearer = "Bearer ";
 constexpr std::string_view kConsolePrefix = "/xenithium/v1/";
 
@@ -412,6 +421,10 @@ struct Server::Impl final : core::EventSink {
     size_t out_off = 0;
     http::RequestParser parser;
     bool continue_sent = false;
+    bool head_checked = false;  // the request now arriving passed refused_from_head (reset per request)
+    // A closing answer was flushed: the write side is shut and what the client still sends is dropped until it closes
+    // or this time passes (linger_close).
+    std::optional<std::chrono::steady_clock::time_point> linger_until;
     bool epollout = false;
     bool close_after_flush = false;
     bool closed = false;
@@ -609,6 +622,7 @@ struct Server::Impl final : core::EventSink {
 
   Impl(Config c, core::Engine& e, const text::Tokenizer& t, const text::ChatFormat* f)
       : cfg(std::move(c)), engine(e), tok(t), chat_fmt(f) {
+    if (!cfg.media) cfg.limits.max_body_bytes = std::min(cfg.limits.max_body_bytes, kTextOnlyBodyBytes);
     fingerprint = "fp_" + random_hex(16);
     think_end = tok.token_id("</think>");
     for (const char* m : {"<think>", "</think>", "<tool_call>", "</tool_call>"})  // special in Qwen4's vocabulary
@@ -775,6 +789,7 @@ struct Server::Impl final : core::EventSink {
       dirty.clear();
       if (cfg.idle_timeout_s > 0) sweep_idle();
       if (cfg.request_receive_s > 0) sweep_slow_requests();
+      sweep_lingering();
       if (cfg.sse_keepalive_ms > 0) sweep_keepalive();
       resume_accepting(clock::now());
       for (Conn* c : graveyard) delete c;
@@ -1011,8 +1026,24 @@ struct Server::Impl final : core::EventSink {
     }
   }
 
+  // A lingering connection's input: read and dropped (budgeted per wake-up as on_readable is); closed at its end.
+  void drop_input(Conn* c) {
+    char scratch[64 * 1024];
+    for (size_t budget = 4u << 20; budget > 0;) {
+      const ssize_t r = ::recv(c->fd, scratch, sizeof scratch, 0);
+      if (r > 0) {
+        budget -= std::min(budget, static_cast<size_t>(r));
+        continue;
+      }
+      if (r < 0 && errno == EINTR) continue;
+      if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+      return close_conn(c);  // end of stream or an error: the client has read the answer and left
+    }
+  }
+
   void on_readable(Conn* c) {
     c->last_activity = std::chrono::steady_clock::now();
+    if (c->linger_until) return drop_input(c);
     bool eof = false;
     size_t budget = 4u << 20;  // per wake-up, so one uploader cannot starve the rest
     while (budget > 0) {
@@ -1051,6 +1082,14 @@ struct Server::Impl final : core::EventSink {
     while (!c->closed && !c->gen && !c->preparing && !c->events && !c->close_after_flush && !c->in.empty()) {
       const auto st = c->parser.feed(c->in);
       if (st == http::RequestParser::Status::need_more) {
+        if (c->parser.head_done() && !c->head_checked) {
+          c->head_checked = true;
+          if (const std::optional<ApiError> refusal = refused_from_head(c->parser.request())) {
+            send_error(c, *refusal, false);  // the body is never read: the connection closes after the answer
+            c->close_after_flush = true;
+            return;
+          }
+        }
         if (c->parser.wants_continue() && !c->continue_sent) {
           c->out += "HTTP/1.1 100 Continue\r\n\r\n";
           c->continue_sent = true;
@@ -1068,6 +1107,7 @@ struct Server::Impl final : core::EventSink {
       c->in.erase(0, c->parser.consumed());
       c->parser.reset();
       c->continue_sent = false;
+      c->head_checked = false;
       const bool ka = req.keep_alive;
       handle(c, req);
       restart_request_clock(c);
@@ -1115,7 +1155,26 @@ struct Server::Impl final : core::EventSink {
     c->out.clear();
     c->out_off = 0;
     set_epollout(c, false);
-    if (c->close_after_flush && !c->gen && !c->preparing) close_conn(c);
+    if (c->close_after_flush && !c->gen && !c->preparing && !c->linger_until) linger_close(c);
+  }
+
+  // After a closing answer is flushed: ends the write side (the client reads the answer, then end of stream) and drops
+  // what the client still sends for up to kLinger. Closing at once with unread input sends a reset, which can destroy
+  // the answer (a 401 or 413 sent from the head, a 408) before the client reads it.
+  void linger_close(Conn* c) {
+    ::shutdown(c->fd, SHUT_WR);
+    c->in.clear();
+    c->in.shrink_to_fit();
+    c->linger_until = clock::now() + kLinger;
+  }
+
+  // Loop thread, every turn: closes the lingering connections whose time is up.
+  void sweep_lingering() {
+    const auto now = clock::now();
+    std::vector<Conn*> done;
+    for (Conn* c : conns)
+      if (c->linger_until && now >= *c->linger_until) done.push_back(c);
+    for (Conn* c : done) close_conn(c);
   }
 
   void close_conn(Conn* c) {
@@ -1186,8 +1245,7 @@ struct Server::Impl final : core::EventSink {
       mark_dirty(c);
       return;
     }
-    if (p.starts_with("/v1/") && !key_admits(req))
-      return send_error(c, {401, "This server needs an API key: send Authorization: Bearer KEY with a key that is on in its keys file.", "AuthenticationError"}, ka);
+    if (p.starts_with("/v1/") && !key_admits(req)) return send_error(c, key_refusal(), ka);
     if (p.starts_with(kConsolePrefix)) return handle_console(c, req);
     if (p == "/v1/chat/completions" || p == "/v1/completions") {
       if (!post) return send_error(c, {405, "Method Not Allowed", "MethodNotAllowed"}, ka);
@@ -1256,6 +1314,16 @@ struct Server::Impl final : core::EventSink {
   bool key_admits(const http::Request& req) {
     if (keys.mode() != KeysMode::required) return true;
     return admin_token_ok(req) || keys.name_of(bearer_of(req)).has_value();
+  }
+  static ApiError key_refusal() {
+    return {401, "This server needs an API key: send Authorization: Bearer KEY with a key that is on in its keys file.", "AuthenticationError"};
+  }
+
+  // The answer to a request that its head alone refuses, before its body is read; nullopt = read on. A keyless
+  // request to the OpenAI endpoints while keys are required: its body could be 64 MiB the server has no use for.
+  std::optional<ApiError> refused_from_head(const http::Request& req) {
+    if (req.path.starts_with("/v1/") && !key_admits(req)) return key_refusal();
+    return std::nullopt;
   }
 
   // Who sent a request (the requests log, the events stream): its API key's name; the name the admin gives it
@@ -1367,13 +1435,20 @@ struct Server::Impl final : core::EventSink {
     bool bad = false;
     const std::optional<long long> asked = query_int(req.query, "interval_ms", bad);
     if (bad) return send_error(c, {400, "interval_ms must be an integer (ms, " + std::to_string(kTickMinMs) + " to " + std::to_string(kTickMaxMs) + ")", "BadRequestError", "interval_ms"}, ka);
-    if (events_clients.size() >= kMaxEventsClients)
-      return send_error(c, {503, "This server feeds at most " + std::to_string(kMaxEventsClients) + " event streams; close one and retry.", "ServiceUnavailableError"}, ka);
+    const bool admin = is_admin(*c, req);
+    if (const size_t places = admin ? kMaxEventsClients : kMaxEventsClients - kAdminEventsClients; events_clients.size() >= places)
+      return send_error(c,
+                        {503,
+                         "This server feeds at most " + std::to_string(places) + " event streams" +
+                             (admin ? "" : " to callers that are not admins (" + std::to_string(kAdminEventsClients) + " more are kept for admins)") +
+                             "; close one and retry.",
+                         "ServiceUnavailableError"},
+                        ka);
     const auto now = clock::now();
     auto e = std::make_unique<EventsClient>();
     e->conn = c;
     e->interval_ms = static_cast<int>(std::clamp<long long>(asked.value_or(kTickDefaultMs), kTickMinMs, kTickMaxMs));
-    e->admin = is_admin(*c, req);
+    e->admin = admin;
     e->last = engine.stats();
     e->last_tick = e->last_write = now;
     e->next_tick = now + std::chrono::milliseconds(e->interval_ms);

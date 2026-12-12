@@ -72,7 +72,7 @@ endpoints ignore `Authorization`. The endpoints under `/xenithium/v1/` (`docs/en
 
 | endpoints | who may call them |
 |---|---|
-| `status`, `config`, `stats`, `events` | anyone who reaches the port, like `/metrics`; in `events`, request ids, client names and the `request` events go to admins only |
+| `status`, `config`, `stats`, `events` | anyone who reaches the port, like `/metrics`; in `events`, request ids, client names and the `request` events go to admins only; of the 32 `events` streams, 4 are kept for admins |
 | `requests`, `drain` | admins: a program on this machine (see below), or a client that sends `Authorization: Bearer` with the value of `XEN_ADMIN_TOKEN`; others get HTTP 401 |
 
 `XEN_ADMIN_TOKEN` empty means only programs on this machine are admins. A program on this machine is a request on a
@@ -103,7 +103,8 @@ The server reads it at start (a file it cannot read or parse stops the start wit
 modification time or size changes, looked at once a second at most; a new version that does not parse keeps the keys
 read before, with one log line. It never writes the file and keeps no key, only the hashes. A request to `/v1/...`
 whose bearer is an enabled key is that key's client in the requests log. With `"require": true`, any other request
-to `/v1/...` gets HTTP 401 (`AuthenticationError`), loopback clients included; the admin token counts as a key.
+to `/v1/...` gets HTTP 401 (`AuthenticationError`), loopback clients included; the admin token counts as a key. The
+401 comes as soon as the request's headers are read, and the connection closes without its body being read.
 Without `require`, an unknown or disabled key is ignored and the client is known by its address. Keys give no admin
 rights.
 
@@ -306,7 +307,7 @@ gets what differs from the model's file and the defaults; keys it already lists 
 | `XEN_QUEUE_POLICY` | `fifo` | `--queue-policy` | Which waiting request gets the next free slot.<br><br>`fifo`  first come, first served<br>`sjf`  the one asking for the fewest tokens first, so short jobs finish sooner |
 | `XEN_QUEUE_AGING` | `10` | `--queue-aging` | With `sjf`: after this many seconds of waiting, the oldest request goes first anyway, so long jobs are never starved. |
 | `XEN_QUEUE_TIMEOUT` | `0` | `--queue-timeout` | Seconds a request may wait for a slot before it is turned away with HTTP 503.<br><br>`0`  wait forever |
-| `XEN_IDLE_TIMEOUT` | `300` | `--idle-timeout` | Seconds before an idle keep-alive connection is closed.<br><br>`0`  never<br><br>Note: a request itself must arrive within 30 s plus a second per 16 KiB of it (HTTP 408 otherwise). The server keeps as many connections as its descriptor limit allows less 64, one address other than this machine at most half of them. |
+| `XEN_IDLE_TIMEOUT` | `300` | `--idle-timeout` | Seconds before an idle keep-alive connection is closed.<br><br>`0`  never<br><br>Note: a request itself must arrive within 30 s plus a second per 16 KiB of it (HTTP 408 otherwise); its body may be 64 MiB, 16 MiB on a server without image or video input (HTTP 413). The server keeps as many connections as its descriptor limit allows less 64, one address other than this machine at most half of them. |
 | `XEN_SSE_KEEPALIVE_MS` | `5000` | `--sse-keepalive-ms` | Milliseconds a streaming response (chat, completions, responses) may stay silent before the server sends an SSE comment line, `: keep-alive`. A long prompt takes tens of seconds to read before the first token; a client with a read timeout would cancel and resend without it. Clients ignore comment lines; the answer is unchanged.<br><br>`0`  off<br><br>Note: only streaming requests get it, and only between whole events. |
 | `XEN_CORS_ORIGIN` | `*` | `--cors-origin` | The `Access-Control-Allow-Origin` the API answers with, for web pages on other origins that call it.<br><br>`*`  any origin<br><br>Note: a browser front end on another host or port needs it; API clients do not read it. |
 | `XEN_ADMIN_TOKEN` | empty | `--admin-token` | The bearer token of the server's admin endpoints: the finished-requests log and drain. A request that sends `Authorization: Bearer TOKEN` is an admin from any address; it may also name its client (`X-Xenithium-Client`), and it counts as an API key when keys are required.<br><br>`empty`  only programs on this machine (loopback) are admins<br><br>Note: a secret: the launch report (`--report-launch`) and the config endpoint hide it; the launcher passes it in the environment, not on the command line.<br>Note: 16 to 256 characters, 6 or more different ones, no spaces (the console's token rule); a weaker one is refused.<br>Note: behind a reverse proxy, set it together with `XEN_LOOPBACK_ADMIN=0`. |
