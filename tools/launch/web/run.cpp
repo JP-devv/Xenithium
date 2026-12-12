@@ -60,7 +60,7 @@ int run_web_console(const WebOptions &o) {
     std::fprintf(stderr, "xenithium-launch: %s\n", refused->c_str());
     return 2;
   }
-  HttpServer http([&console](const http::Request &req, const Peer &peer, Response &res) { console.handle(req, peer, res); });
+  HttpServer http([&console](const http::Request &req, const Peer &peer, Response &res) { console.handle(req, peer, res); }, console.serve_limits());
   try {
     http.start(bind->host, bind->port);
   } catch (const std::runtime_error &e) {

@@ -4,10 +4,13 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
+#include <cstddef>
 #include <functional>
 #include <list>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -64,9 +67,25 @@ class Response {
 
 using Handler = std::function<void(const http::Request &, const Peer &, Response &)>;
 
+// Called once a request's head is in, before its body is read: the most body bytes the request may bring, or nullopt
+// after answering it through the Response (refused: the connection closes without reading the body).
+using HeadCheck = std::function<std::optional<size_t>(const http::Request &head, const Peer &, Response &)>;
+
+// What one client may hold of the server (designated initialisers; the defaults are the console's).
+struct ServeLimits {
+  HeadCheck head_check{};  // none: every body up to the parser's limit
+  // Browsers open at most six connections per origin; a few tabs and a benchmark client stay far below this. Past it
+  // a connection gets 503 at once instead of a thread; an address other than loopback gets at most half of them.
+  size_t max_connections = 64;
+  // A request must arrive within this, plus a second per min_receive_bytes_per_s of it, from its first byte (or from
+  // the connection's start): else 408. A client trickling bytes cannot hold a thread.
+  std::chrono::seconds request_receive{30};
+  size_t min_receive_bytes_per_s = 16 * 1024;
+};
+
 class HttpServer {
  public:
-  explicit HttpServer(Handler handler);
+  explicit HttpServer(Handler handler, ServeLimits limits = {});
   ~HttpServer();
   HttpServer(const HttpServer &) = delete;
   HttpServer &operator=(const HttpServer &) = delete;
@@ -78,16 +97,31 @@ class HttpServer {
   void stop();
 
  private:
+  using Clock = std::chrono::steady_clock;
   struct Connection {
     int fd = -1;
+    Peer peer{};
     std::thread thread{};
     std::atomic<bool> done{false};
   };
   void accept_loop();
   void serve(Connection &c, const Peer &peer);
   void reap_finished();
+  // Why a new connection from `peer` is turned away (503), or nullopt: the cap, or the address's share. Under mu_.
+  [[nodiscard]] std::optional<std::string> busy_for(const Peer &peer) const;
+  // Runs ServeLimits::head_check on a parsed head and lowers the body limit to what it allows; false = refused and
+  // answered (the connection is to close).
+  bool admit_body(int fd, http::RequestParser &parser, const Peer &peer);
+  // The request arriving since `since`, `bytes_in` of it so far, is past ServeLimits::request_receive and its rate.
+  [[nodiscard]] bool late(Clock::time_point since, size_t bytes_in) const;
+  // A closing error answer in plain text, then linger_close.
+  void refuse(int fd, int http_status, const std::string &why);
+  // Ends the write side and drops what the client still sends for a while: closing with unread input would reset the
+  // connection, and the reset can destroy the answer before the client reads it.
+  void linger_close(int fd);
 
   Handler handler_;
+  ServeLimits limits_;
   int listen_fd_ = -1;
   int wake_pipe_[2] = {-1, -1};  // stop() writes a byte: the accept loop's poll returns
   int port_ = 0;

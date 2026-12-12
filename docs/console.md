@@ -182,6 +182,10 @@ and asks for the sign-in token. `start` and `status` print the address other com
 signed in for its session. **Sign out of this browser** on the Keys screen ends it. After 5 wrong tokens from one
 address, each further try waits a second longer (up to 30 s).
 
+The console serves 64 connections at once (a browser uses at most six); one address other than this machine gets at
+most half of them. A request must arrive within 30 s plus a second per 16 KiB of it, and its body may be 1 MiB (a
+benchmark or preset import, and a chat through the engine proxy with images, 64 MiB, after the sign-in check).
+
 It does not open from another computer?
 
 - Check it listens on the network: `scripts/console.sh status` prints "from other computers: ...". If not,

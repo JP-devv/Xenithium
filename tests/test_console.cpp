@@ -40,6 +40,7 @@
 #include "proxy.hpp"
 #include "request_lines.hpp"
 #include "router.hpp"
+#include "socket_probe.hpp"
 #include "sse.hpp"
 #include "store.hpp"
 #include "upstream.hpp"
@@ -621,6 +622,54 @@ ConsoleOptions options_in(const fs::path &dir) {
   return o;
 }
 
+// What one client may hold of the console, served as xenithium-launch serves it (Console::serve_limits): a body past
+// what its path takes is refused from the head (413), a request the session check refuses is answered before its body
+// is read (401), a request that trickles in gets 408, and an address other than loopback gets at most half of the
+// connections (503 past that).
+void test_request_limits() {
+  ConsoleOptions o = options_in(scratch_dir("limits"));
+  o.environment.token = "k3Vq9TzL0pXw7HbN2sRf6YdJ1mCe5UaG8iOt4nBy0Q";
+  Console c(std::move(o));
+  ServeLimits limits = c.serve_limits();
+  limits.request_receive = std::chrono::seconds(1);
+  limits.max_connections = 4;
+  HttpServer http([&c](const http::Request &q, const Peer &p, Response &r) { c.handle(q, p, r); }, std::move(limits));
+  http.start("0.0.0.0", 0);
+  const int port = http.port();
+  constexpr uint32_t kLoopback = INADDR_LOOPBACK;
+  auto first_answer = [&](const std::string &head) {
+    const int fd = test::connect_ipv4(kLoopback, port);
+    send(fd, head.data(), head.size(), MSG_NOSIGNAL);
+    const std::string got = test::read_within(fd, 2000);
+    close(fd);
+    return got.substr(0, 12);
+  };
+  const std::string post = "Host: 127.0.0.1\r\nX-Xenithium-Console: 1\r\nContent-Type: application/json\r\n";
+  const std::string big_session = first_answer("POST /api/session HTTP/1.1\r\n" + post + "Content-Length: 2000000\r\n\r\n{");
+  expect(big_session == "HTTP/1.1 413", "limits: a 2 MB sign-in body is refused from its head (" + big_session + ")");
+  const std::string keyless_import = first_answer("POST /api/bench/import HTTP/1.1\r\n" + post + "Content-Length: 10000000\r\n\r\n{");
+  expect(keyless_import == "HTTP/1.1 401", "limits: an import without a session is refused before its body is read (" + keyless_import + ")");
+
+  const int slow = test::connect_ipv4(kLoopback, port);
+  const std::string start = "GET /api/catalogue HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+  send(slow, start.data(), start.size(), MSG_NOSIGNAL);
+  std::string slow_answer;
+  for (int i = 0; i < 16 && slow_answer.empty(); ++i) {
+    send(slow, "X-Slow: 1\r\n", 11, MSG_NOSIGNAL);
+    slow_answer = test::read_within(slow, 250);
+  }
+  close(slow);
+  expect(slow_answer.starts_with("HTTP/1.1 408"), "limits: a request head that trickles in gets 408 (" + slow_answer.substr(0, 12) + ")");
+
+  if (const uint32_t outside = test::outside_ipv4()) {
+    const int a = test::connect_ipv4(outside, port), b = test::connect_ipv4(outside, port), third = test::connect_ipv4(outside, port);
+    const std::string refused = test::read_within(third, 2000);
+    expect(refused.starts_with("HTTP/1.1 503"), "limits: one address other than loopback holds at most half the connections (" + refused.substr(0, 12) + ")");
+    close(a), close(b), close(third);
+  }
+  http.stop();
+}
+
 void test_static_and_proxy() {
   StubEngine stub;
   HttpServer engine([&stub](const http::Request &q, const Peer &p, Response &r) { stub.handle(q, p, r); });
@@ -924,6 +973,7 @@ int main(int argc, char **argv) {
   test_hub_and_history();
   test_request_lines();
   test_static_and_proxy();
+  test_request_limits();
   test_relay();
   test_lifecycle(self_path);
   test_adopt();

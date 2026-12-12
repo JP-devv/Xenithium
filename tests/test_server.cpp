@@ -26,6 +26,7 @@
 #include <tuple>
 #include <vector>
 
+#include "socket_probe.hpp"
 #include "xenithium/util/image.hpp"
 #include "xenithium/core/batch_engine.hpp"
 #include "xenithium/core/sampler.hpp"
@@ -40,7 +41,6 @@
 #include "xenithium/util/sha256.hpp"
 
 #include <arpa/inet.h>
-#include <ifaddrs.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/resource.h>
@@ -49,6 +49,8 @@
 
 namespace {
 namespace core = xenithium::core;
+using xenithium::test::outside_ipv4;
+using xenithium::test::read_within;
 namespace text = xenithium::text;
 namespace json = xenithium::json;
 
@@ -5857,29 +5859,6 @@ int open_events(int port, const std::string &query, const std::string &headers =
   const int fd = raw_connect_to(addr, port);
   if (fd >= 0) raw_send(fd, "GET /xenithium/v1/events" + query + " HTTP/1.1\r\nHost: 127.0.0.1\r\n" + headers + "\r\n");
   return fd;
-}
-
-// This machine's first IPv4 address that is not loopback (host order); 0 without one (the remote-client checks skip).
-uint32_t outside_ipv4() {
-  ifaddrs *list = nullptr;
-  if (getifaddrs(&list) != 0) return 0;
-  uint32_t found = 0;
-  for (ifaddrs *i = list; i && !found; i = i->ifa_next)
-    if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET) {
-      const uint32_t a = ntohl(reinterpret_cast<const sockaddr_in *>(i->ifa_addr)->sin_addr.s_addr);
-      if ((a >> 24) != 127) found = a;
-    }
-  freeifaddrs(list);
-  return found;
-}
-
-// Bytes that arrive on fd within `ms`: "" when none came, "closed" when the server closed the connection.
-std::string read_within(int fd, int ms) {
-  pollfd p{fd, POLLIN, 0};
-  if (::poll(&p, 1, ms) <= 0) return "";
-  char b[4096];
-  const ssize_t r = ::recv(fd, b, sizeof b, 0);
-  return r <= 0 ? std::string("closed") : std::string(b, static_cast<size_t>(r));
 }
 
 // Descriptors this process has open now.
