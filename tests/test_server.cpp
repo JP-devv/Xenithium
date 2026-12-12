@@ -3777,6 +3777,50 @@ struct HeldMedia final : xenithium::server::MediaHook {
   }
 };
 
+// A client that leaves while its images are prepared stops its media work at the image it is on: the next ones are
+// never fetched, decoded or handed to the vision store.
+void test_media_client_left(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubConfig sc;
+  sc.model.name = "test-model";
+  sc.model.max_model_len = 8192;
+  sc.script = tok.encode("Fine.");
+  sc.eos_ids = {tok.token_id("<|im_end|>")};
+  sc.step_ms = 1;
+  sc.slots = 2;
+  core::StubEngine stub(sc);
+  HeldMedia media;
+  media.pad = tok.token_id("<|image_pad|>");
+  Running r;
+  start_server(r, stub, tok, chat.get(), 0, {}, 2, &media, kVocab);
+  std::ifstream f(std::string(XENITHIUM_SOURCE_DIR) + "/tests/data/vision/c_rgb.png", std::ios::binary);
+  std::stringstream png;
+  png << f.rdbuf();
+  const std::string part = "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64," + xenithium::util::base64_encode(png.str()) + "\"}}";
+  constexpr int kImages = 5;
+  std::string parts;
+  for (int i = 0; i < kImages; ++i) parts += (i ? "," : "") + part;
+  const std::string body = "{\"messages\":[{\"role\":\"user\",\"content\":[" + parts + "]}],\"max_tokens\":4}";
+  const int fd = raw_connect(r.srv->port());
+  raw_send(fd, "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: " +
+                   std::to_string(body.size()) + "\r\n\r\n" + body);
+  const bool in_media = media.wait_entered(1, std::chrono::seconds(5));
+  ::close(fd);
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));  // the server sees the close
+  media.release();
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  int entered = 0;
+  {
+    std::lock_guard<std::mutex> lk(media.mu);
+    entered = media.entered;
+  }
+  expect(in_media && entered == 1, "server: a client that leaves during its first image stops the rest (" + std::to_string(entered) + " of " +
+                                       std::to_string(kImages) + " images reached the vision store)");
+}
+
 // Requests with images or videos run on all prepare threads but one, so slow media work never holds every thread:
 // with two threads and two image requests stuck in their media, a text request is still prepared and answered. A
 // request that hides its media keys behind JSON escapes (so the server cannot tell it from text) is refused.
@@ -6804,6 +6848,7 @@ int main() {
   test_loopback_admin(dir);
   test_bearer_backoff(dir);
   test_queue_auto(dir);
+  test_media_client_left(dir);
   test_api_keys(dir);
   test_trace(dir);
   test_sse_keepalive(dir);

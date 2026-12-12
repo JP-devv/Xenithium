@@ -418,6 +418,7 @@ bool read_trace(const Value& r, bool& trace, ApiError& err) {
 struct Server::Impl final : core::EventSink {
   struct Gen;
   struct EventsClient;
+  struct Prepared;
   using clock = std::chrono::steady_clock;
 
   struct Conn {
@@ -437,6 +438,7 @@ struct Server::Impl final : core::EventSink {
     bool closed = false;
     bool dirty = false;
     bool preparing = false;  // a request is on a prepare thread: input waits, the Conn outlives a close
+    Prepared* prep = nullptr;  // that request's job while preparing (it outlives the Conn's close: prepared())
     Gen* gen = nullptr;  // the request this connection is waiting on
     EventsClient* events = nullptr;  // the connection carries an events stream (GET /xenithium/v1/events) until it closes
     Peer peer;
@@ -563,6 +565,9 @@ struct Server::Impl final : core::EventSink {
     bool trace = false;  // "xenithium": {"trace": true}
     // The body names an image or video part (mentions_media): the job takes a media lane (prepare_loop).
     bool media_lane = false;
+    // The client left while the job waited or ran (close_conn): prepare stops before its next image or video, so a
+    // gone client's media work frees its lane at the part it is on.
+    std::atomic<bool> abandoned{false};
   };
 
   Config cfg;
@@ -895,6 +900,7 @@ struct Server::Impl final : core::EventSink {
       return;
     }
     c->preparing = true;
+    c->prep = p.get();
     {
       std::lock_guard<std::mutex> lk(prep_mu);
       prep_jobs.push_back(std::move(p));
@@ -906,6 +912,7 @@ struct Server::Impl final : core::EventSink {
   void prepared(Prepared& p) {
     Conn* c = p.conn;
     c->preparing = false;
+    c->prep = nullptr;
     if (c->closed) {  // the client left meanwhile; close_conn left the Conn to us
       delete c;
       return;
@@ -1204,6 +1211,7 @@ struct Server::Impl final : core::EventSink {
       std::erase_if(events_clients, [c](const std::unique_ptr<EventsClient>& e) { return e->conn == c; });
       c->events = nullptr;
     }
+    if (c->prep) c->prep->abandoned = true;
     epoll_ctl(epfd, EPOLL_CTL_DEL, c->fd, nullptr);
     ::close(c->fd);
     c->fd = -1;
@@ -2287,7 +2295,11 @@ struct Server::Impl final : core::EventSink {
                              "BadRequestError", "messages"});
         };
         std::vector<server::MediaHook::Tokens> imgs;
+        const auto client_left = [&](const std::string& part) {
+          return send_error({400, part + ": not read, the client closed its connection", "BadRequestError", "messages"});
+        };
         for (size_t k = 0; k < image_urls.size(); ++k) {
+          if (p.abandoned) return client_left("image " + std::to_string(k + 1));
           std::string bytes, ierr;
           util::ImageHostMs host;
           const auto fetch_t0 = std::chrono::steady_clock::now();
@@ -2308,6 +2320,7 @@ struct Server::Impl final : core::EventSink {
         // a video's expansion = per frame: its timestamp's tokens, <|vision_start|>, its ids, <|vision_end|>
         std::vector<std::vector<int32_t>> vids;
         for (size_t k = 0; k < video_urls.size(); ++k) {
+          if (p.abandoned) return client_left("video " + std::to_string(k + 1));
           std::string bytes, verr;
           if (!util::load_media_url(*video_urls[k], cfg.fetch, fetch_budget, bytes, verr)) return send_error({400, "video " + std::to_string(k + 1) + ": " + verr, "BadRequestError", "messages"});
           std::vector<server::MediaHook::Tokens> frames;
