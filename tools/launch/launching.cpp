@@ -51,7 +51,7 @@ std::string launch_env_text(const Catalog &cat, const Values &v, std::string_vie
     if (std::ranges::find(from_environment, std::string_view(s.key)) != from_environment.end()) continue;
     const std::string x = value_of(v, s.key);
     if (s.diag && x.empty()) continue;
-    out += s.key + "=" + env_quote(x) + "\n";
+    out += settings::env_line(s.key, x) + "\n";
   }
   return out;
 }
