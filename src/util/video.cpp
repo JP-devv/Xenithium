@@ -131,6 +131,15 @@ bool memfile(const std::string &bytes, Fd &out, std::string &err) {
   return true;
 }
 
+// argv started through unshare's own user and network namespaces when the tools have it: the protocol list already
+// keeps ffmpeg to files, and without a network no demuxer or protocol a future build adds can reach one.
+std::vector<std::string> isolated(const VideoTools &tools, std::vector<std::string> argv) {
+  if (tools.unshare.empty()) return argv;
+  std::vector<std::string> out = {tools.unshare, "--map-root-user", "--net", "--"};
+  out.insert(out.end(), std::make_move_iterator(argv.begin()), std::make_move_iterator(argv.end()));
+  return out;
+}
+
 // Runs argv (under with_limits, in tool_environment) with the memory file as fd 3, stdout to on_out, stderr collected
 // (its last 4 KiB). exit_ok: exited 0.
 bool run(const std::vector<std::string> &argv, int memfd, Clock::time_point deadline, const std::function<bool(const char *, size_t)> &on_out,
@@ -269,6 +278,28 @@ std::vector<std::string> ffmpeg_install_paths() {
   return out;
 }
 
+std::string network_isolation() {
+  const std::string unshare = on_path("unshare");
+  if (unshare.empty()) return {};
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  for (const int fd : {0, 1, 2}) posix_spawn_file_actions_addopen(&fa, fd, "/dev/null", fd == 0 ? O_RDONLY : O_WRONLY, 0);
+  const std::vector<std::string> argv = {unshare, "--map-root-user", "--net", "true"}, env = tool_environment();
+  std::vector<char *> av, ev;
+  for (const auto &a : argv) av.push_back(const_cast<char *>(a.c_str()));
+  av.push_back(nullptr);
+  for (const auto &e : env) ev.push_back(const_cast<char *>(e.c_str()));
+  ev.push_back(nullptr);
+  pid_t pid = -1;
+  const int rc = ::posix_spawn(&pid, av[0], &fa, nullptr, av.data(), ev.data());
+  posix_spawn_file_actions_destroy(&fa);
+  if (rc != 0) return {};
+  int st = 0;
+  while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+  }
+  return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? unshare : std::string();
+}
+
 bool find_video_tools(const std::string &ffmpeg, VideoTools &out, std::string &why) {
   const std::string name = ffmpeg.empty() ? std::string(kDefaultFfmpeg) : ffmpeg;
   auto ffprobe_for = [](const std::string &ff) {  // beside it, else on PATH
@@ -285,6 +316,7 @@ bool find_video_tools(const std::string &ffmpeg, VideoTools &out, std::string &w
   if (out.ffmpeg.empty()) return why = "no ffmpeg executable (" + name + ") found: video input is off", false;
   out.ffprobe = ffprobe_for(out.ffmpeg);
   if (out.ffprobe.empty()) return why = "no ffprobe beside " + out.ffmpeg + " or on PATH: video input is off", false;
+  out.unshare = network_isolation();
   return true;
 }
 
@@ -299,7 +331,8 @@ bool probe_video(const std::string &bytes, const VideoTools &tools, double timeo
   argv.insert(argv.end(), {"-select_streams", "v:0", "-show_entries",
                            "stream=codec_name,width,height,nb_frames,avg_frame_rate,r_frame_rate,duration:stream_side_data=rotation:format=duration", "-of",
                            "json", "/proc/self/fd/3"});
-  if (!run(argv, mf.fd, deadline, [&](const char *p, size_t n) { text.append(p, n); return text.size() < (1u << 20); }, tail, ok, err)) return false;
+  if (!run(isolated(tools, argv), mf.fd, deadline, [&](const char *p, size_t n) { text.append(p, n); return text.size() < (1u << 20); }, tail, ok, err))
+    return false;
   json::Value v;
   if (!ok || !json::parse(text, v)) return err = "not a readable video" + (tail.empty() ? std::string() : ": " + tool_reason(tail)), false;
   const json::Value *streams = v.get_array("streams");
@@ -375,7 +408,7 @@ bool decode_video_frames(const std::string &bytes, const VideoTools &tools, cons
   };
   std::string tail;
   bool ok = false;
-  if (!run(argv, mf.fd, deadline,
+  if (!run(isolated(tools, argv), mf.fd, deadline,
            [&](const char *p, size_t n) {
              buf.append(p, n);
              parse();

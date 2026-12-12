@@ -249,6 +249,18 @@ void tool_sandbox_cases() {
   CHECK(u::probe_video("bytes", fake, 10, vi, err), "sandbox: the stand-in probe runs: %s", err.c_str());
   CHECK(vi.codec == "lists=all token=unset data=4194304 cpu=600", "sandbox: the tool saw: %s", vi.codec.c_str());
   ::unsetenv("XEN_ADMIN_TOKEN");
+  // With unshare usable here, the tool runs with a network namespace of its own: the stand-in reports its namespace.
+  if (const std::string unshare = u::network_isolation(); unshare.empty()) {
+    std::printf("  sandbox: unshare --map-root-user --net does not run here (the network namespace case skipped)\n");
+  } else {
+    const u::VideoTools apart{.ffmpeg = fake.ffmpeg,
+                              .ffprobe = script("ffprobe-ns", "printf '{\"streams\":[{\"codec_name\":\"%s\",\"width\":16,\"height\":16,\"r_frame_rate\":\"4/1\","
+                                                              "\"avg_frame_rate\":\"4/1\",\"nb_frames\":\"8\"}]}' \"$(readlink /proc/self/ns/net)\"\n"),
+                              .unshare = unshare};
+    const std::string own = std::filesystem::read_symlink("/proc/self/ns/net").string();
+    CHECK(u::probe_video("bytes", apart, 10, vi, err) && vi.codec.starts_with("net:[") && vi.codec != own,
+          "sandbox: the tool runs in a network namespace of its own (%s, the server's %s): %s", vi.codec.c_str(), own.c_str(), err.c_str());
+  }
   const u::VideoTools past_8k{.ffmpeg = fake.ffmpeg,
                               .ffprobe = script("ffprobe-big", "printf '{\"streams\":[{\"codec_name\":\"h264\",\"width\":8200,\"height\":4320,"
                                                                "\"r_frame_rate\":\"4/1\",\"avg_frame_rate\":\"4/1\",\"nb_frames\":\"8\"}]}'\n")};

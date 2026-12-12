@@ -189,6 +189,9 @@ class VisionHook final : public server::MediaHook {
   VisionHook(arch::VisionStore &st, const Options &o) : st_(st), video_max_pixels_(o.video_max_pixels), video_fps_(o.video_fps) {
     if (o.vision_ffmpeg.empty()) why_ = "video input is off on this server (--vision-ffmpeg is empty)";
     else if (util::find_video_tools(o.vision_ffmpeg, tools_, why_)) video_ = true;
+    if (video_ && tools_.unshare.empty())
+      std::fprintf(stderr, "server: video tools run in the server's network namespace (unshare --map-root-user --net does not run here); "
+                           "their protocol list still keeps them to files\n");
   }
   bool video_on(std::string &why) const {
     why = why_;
