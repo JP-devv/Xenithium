@@ -3730,6 +3730,101 @@ void test_images(const std::string &tokdir) {
   }
 }
 
+// A media hook whose images take until the test releases them: stands in for a slow download, decode or video.
+struct HeldMedia final : xenithium::server::MediaHook {
+  int32_t pad = -1;
+  std::mutex mu;
+  std::condition_variable cv;
+  int entered = 0;
+  bool released = false;
+  bool add_image(const xenithium::util::Image &, const xenithium::util::ImageHostMs &, Tokens &out, int &, std::string &) override {
+    std::unique_lock<std::mutex> lk(mu);
+    ++entered;
+    cv.notify_all();
+    cv.wait(lk, [&] { return released; });
+    out.base = 400000, out.count = 4;
+    out.lease = std::make_shared<int>(0);
+    return true;
+  }
+  int32_t image_token() const override { return pad; }
+  int64_t max_pixels() const override { return 1 << 20; }
+  bool wait_entered(int n, std::chrono::milliseconds limit) {
+    std::unique_lock<std::mutex> lk(mu);
+    return cv.wait_for(lk, limit, [&] { return entered >= n; });
+  }
+  void release() {
+    std::lock_guard<std::mutex> lk(mu);
+    released = true;
+    cv.notify_all();
+  }
+};
+
+// Requests with images or videos run on all prepare threads but one, so slow media work never holds every thread:
+// with two threads and two image requests stuck in their media, a text request is still prepared and answered. A
+// request that hides its media keys behind JSON escapes (so the server cannot tell it from text) is refused.
+void test_media_lane(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubConfig sc;
+  sc.model.name = "test-model";
+  sc.model.max_model_len = 8192;
+  sc.script = tok.encode("Fine.");
+  sc.eos_ids = {tok.token_id("<|im_end|>")};
+  sc.step_ms = 1;
+  sc.slots = 4;
+  core::StubEngine stub(sc);
+  HeldMedia media;
+  media.pad = tok.token_id("<|image_pad|>");
+  Running r;
+  start_server(r, stub, tok, chat.get(), 0, {}, 2, &media, kVocab);
+  const std::string png = [] {
+    std::ifstream f(std::string(XENITHIUM_SOURCE_DIR) + "/tests/data/vision/c_rgb.png", std::ios::binary);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+  }();
+  const std::string data = "data:image/png;base64," + xenithium::util::base64_encode(png);
+  const std::string image_body =
+      "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"" + data + "\"}}]}],\"max_tokens\":4}";
+  int image_status[2] = {};
+  std::vector<std::thread> held;
+  for (int i = 0; i < 2; ++i)
+    held.emplace_back([&, i] { image_status[i] = xenithium::http::request("POST", r.base + "/v1/chat/completions", image_body, 30).status; });
+  media.wait_entered(1, std::chrono::seconds(5));
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));  // the second image request is queued (or, unlaned, held too)
+  const auto t0 = std::chrono::steady_clock::now();
+  int text_status = 0;  // 0: no answer within 3 s (every prepare thread held)
+  try {
+    text_status =
+        xenithium::http::request("POST", r.base + "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":4}", 3).status;
+  } catch (const std::exception &) {
+  }
+  const double text_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  int entered_while_held = 0;
+  {
+    std::lock_guard<std::mutex> lk(media.mu);
+    entered_while_held = media.entered;
+  }
+  media.release();
+  for (auto &t : held) t.join();
+  expect(text_status == 200 && entered_while_held == 1,
+         "server: a text request is answered while image requests hold their prepare lane (" + std::to_string(text_status) + " in " +
+             std::to_string(static_cast<int>(text_ms)) + " ms, " + std::to_string(entered_while_held) + " image(s) in their media at once)");
+  expect(image_status[0] == 200 && image_status[1] == 200,
+         "server: the held image requests finish once released (" + std::to_string(image_status[0]) + ", " + std::to_string(image_status[1]) + ")");
+  int escaped = 0;
+  const auto ev = post(r.base + "/v1/chat/completions",
+                       "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"\\u0069mage_url\",\"\\u0069mage_url\":{\"url\":\"" + data +
+                           "\"}}]}],\"max_tokens\":4}",
+                       &escaped);
+  const json::Value *ee = ev.get("error");
+  const std::string *em = ee ? ee->get_string("message") : nullptr;
+  expect(escaped == 400 && em && em->find("escape") != std::string::npos,
+         "server: media keys written with JSON escapes are refused (" + std::to_string(escaped) + ")");
+}
+
 
 // POST /v1/responses (stateless, over the chat path). The input -> messages translation is checked on the
 // rendered prompt (RecEngine), the output items and the streamed events on the stub's scripted reply.
@@ -6409,6 +6504,7 @@ int main() {
   test_prefix_mark(dir);
   test_context_error(dir);
   test_images(dir);
+  test_media_lane(dir);
   test_responses(dir);
   test_responses_tools(dir);
   test_chat_tool_recovery(dir);

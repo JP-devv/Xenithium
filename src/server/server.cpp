@@ -520,6 +520,8 @@ struct Server::Impl final : core::EventSink {
     Value resp_request;  // its original request (echoed in the response object)
     std::string client;  // who sent it (Impl::client_of)
     bool trace = false;  // "xenithium": {"trace": true}
+    // The body names an image or video part (mentions_media): the job takes a media lane (prepare_loop).
+    bool media_lane = false;
   };
 
   Config cfg;
@@ -549,12 +551,16 @@ struct Server::Impl final : core::EventSink {
 
   std::string fingerprint;
 
-  // Prepare threads: jobs in under prep_mu, results back under ev_mu with the engine's wake-up.
+  // Prepare threads: jobs in under prep_mu, results back under ev_mu with the engine's wake-up. Jobs with media (a
+  // download, an image decode, a video through ffmpeg: seconds to minutes) run on at most media_lanes threads at
+  // once, all but one, so a text request always finds a thread while slow media requests hold the others.
   std::vector<std::thread> prep_threads;
   std::mutex prep_mu;
   std::condition_variable prep_cv;
   std::deque<std::unique_ptr<Prepared>> prep_jobs;
   bool prep_stop = false;
+  int media_lanes = 1;  // max(1, prepare_threads - 1)
+  int media_running = 0;  // under prep_mu
   std::vector<std::unique_ptr<Prepared>> prep_done;  // under ev_mu
 
   // Sentinels for epoll_event.data.ptr.
@@ -694,6 +700,7 @@ struct Server::Impl final : core::EventSink {
   // ------------------------------------------------------------------ loop
 
   void run() {
+    media_lanes = std::max(1, cfg.prepare_threads - 1);
     for (int i = 0; i < cfg.prepare_threads; ++i) prep_threads.emplace_back([this] { prepare_loop(); });
     std::vector<epoll_event> events(256);
     std::vector<core::Event> batch;
@@ -776,12 +783,22 @@ struct Server::Impl final : core::EventSink {
       std::unique_ptr<Prepared> p;
       {
         std::unique_lock<std::mutex> lk(prep_mu);
-        prep_cv.wait(lk, [&] { return prep_stop || !prep_jobs.empty(); });
+        auto job = prep_jobs.end();
+        prep_cv.wait(lk, [&] { return prep_stop || (job = next_runnable_job()) != prep_jobs.end(); });
         if (prep_stop) return;
-        p = std::move(prep_jobs.front());
-        prep_jobs.pop_front();
+        p = std::move(*job);
+        prep_jobs.erase(job);
+        if (p->media_lane) ++media_running;
       }
+      const bool media_lane = p->media_lane;
       p->ok = prepare(*p);
+      if (media_lane) {
+        {
+          std::lock_guard<std::mutex> lk(prep_mu);
+          --media_running;
+        }
+        prep_cv.notify_all();  // a media job may have waited for this lane
+      }
       bool signal = false;
       {
         std::lock_guard<std::mutex> lk(ev_mu);
@@ -792,6 +809,17 @@ struct Server::Impl final : core::EventSink {
     }
   }
 
+  // Under prep_mu: the oldest job a thread may take now: any text job, a media job only while a media lane is free.
+  std::deque<std::unique_ptr<Prepared>>::iterator next_runnable_job() {
+    return std::ranges::find_if(prep_jobs, [&](const std::unique_ptr<Prepared>& j) { return !j->media_lane || media_running < media_lanes; });
+  }
+
+  // Whether a request body names an image or video part. Read on the loop thread before the body is parsed, so it
+  // looks for the keys as written; prepare() refuses media whose keys were hidden behind JSON escapes.
+  static bool mentions_media(std::string_view body) {
+    return body.find("image_url") != std::string_view::npos || body.find("video_url") != std::string_view::npos;
+  }
+
   void start_generation(Conn* c, http::Request& req, bool chat, bool responses = false) {
     auto p = std::make_unique<Prepared>();
     p->conn = c;
@@ -799,6 +827,7 @@ struct Server::Impl final : core::EventSink {
     p->responses = responses;
     p->ka = req.keep_alive;
     p->client = client_of(*c, req);
+    p->media_lane = mentions_media(req.body);
     p->body = std::move(req.body);
     if (prep_threads.empty()) {  // prepare_threads 0 (or before run): inline on the loop thread
       p->ok = prepare(*p);
@@ -1978,6 +2007,8 @@ struct Server::Impl final : core::EventSink {
         return send_error({400, std::string(image_urls.empty() ? "video" : "image") +
                                     " input is off on this server: start it with --vision on (XEN_VISION=1) on a model with a vision tower",
                            "BadRequestError", "messages"});
+      if ((!image_urls.empty() || !video_urls.empty()) && !p.media_lane)  // ran as text: it must not hold a text lane with media work
+        return send_error({400, "write the image_url / video_url keys of media parts plainly, not with JSON escapes", "BadRequestError", "messages"});
       opt.images = cfg.media != nullptr;
       std::vector<text::PromptSegment> segments;
       std::string terr;

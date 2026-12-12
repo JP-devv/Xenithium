@@ -140,7 +140,8 @@ struct Config {
   int64_t vocab = 0;
   std::vector<int32_t> eos_ids;
   // Threads that parse, render and tokenize generation requests, so a long prompt or a
-  // first grammar compile does not stall the loop's streams. 0 = on the loop thread.
+  // first grammar compile does not stall the loop's streams. 0 = on the loop thread. Requests with image or video
+  // parts run on all of them but one (at least one), so slow media work leaves a thread to text requests.
   int prepare_threads = 2;
   // Image input (nullptr = text only: image parts answer 400).
   MediaHook* media = nullptr;
