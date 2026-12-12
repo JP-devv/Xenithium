@@ -119,7 +119,9 @@ constexpr Setting kEntries[] = {
          "~/.hermes/tools/*/bin\n"
          "`empty`  videos are refused; so is a program that is not found (the log says why)\n"
          "\n"
-         "Needs: `ffprobe` beside it or on PATH."},
+         "Needs: `ffprobe` beside it or on PATH.\n"
+         "Note: a video is read only from mp4 / mov, webm / mkv, avi, MPEG-TS / PS, flv and ogg files with common codecs. ffmpeg "
+         "gets only PATH and LD_LIBRARY_PATH of the server's environment, at most 4 GiB of data and 600 s of CPU."},
     {.key = "XEN_VIDEO_MAX_PIXELS", .flag = "--video-max-pixels", .label = "Video pixel budget", .group = Group::model_network, .kind = Kind::integer,
      .bounds = {.lo = 65536, .hi = 268435456, .choices = kVideoMaxPixelsChoices}, .bind = bind<&serve::Options::video_max_pixels>(), .unit = "pixels",
      .value_hint = "N", .needs = {Capability::vision}, .file = FileScope::model,

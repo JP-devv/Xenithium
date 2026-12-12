@@ -2,7 +2,9 @@
 // links no video decoder). The file's bytes go to the child through a memory file (memfd, seekable: MP4 files with the
 // index at the end work), ffprobe reads the stream's header facts, ffmpeg decodes only the frames asked for (a select
 // filter) and writes them as binary PPM (8-bit RGB) to a pipe. Rotation metadata is applied by ffmpeg.
-// Everything runs under one deadline; the child is killed when it passes.
+// Everything runs under one deadline; the child is killed when it passes. The tools may open only the containers,
+// decoders and memory file video input is for (allow-lists on their command line), keep only PATH and LD_LIBRARY_PATH
+// of the server's environment, and run under data and CPU-time limits.
 #pragma once
 
 #include <cstdint>
