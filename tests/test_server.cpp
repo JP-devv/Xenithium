@@ -6364,6 +6364,24 @@ void test_bearer_backoff(const std::string &tokdir) {
   }
 }
 
+// XEN_MAX_QUEUE=auto (the shipped default): the server sets the limit at listen to 8 waiting requests per slot of its
+// engine, at least 32; 0 stays unlimited and a number stays itself.
+void test_queue_auto(const std::string &tokdir) {
+  namespace srv = xenithium::server;
+  static_assert(srv::queue_limit_of(srv::kMaxQueueAuto, 16) == 128 && srv::queue_limit_of(srv::kMaxQueueAuto, 2) == 32 &&
+                srv::queue_limit_of(srv::kMaxQueueAuto, 0) == 0 && srv::queue_limit_of(0, 4) == 0 && srv::queue_limit_of(5, 4) == 5);
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubEngine stub(console_stub(tok, 1, 8));
+  Running r;
+  start_server(r, stub, tok, chat.get(), srv::kMaxQueueAuto);
+  const json::Value v = json_of(raw_call(r.srv->port(), "GET", "/xenithium/v1/status"));
+  expect(num_at(v, {"slots"}) == 8 && num_at(v, {"queue", "limit"}) == 8 * srv::kQueuedPerSlot,
+         "queue: auto on 8 slots is 64 waiting requests (" + std::to_string(num_at(v, {"queue", "limit"})) + ")");
+}
+
 // The drain endpoint: 202 with the deadline, new generation requests 503 + Retry-After, the running one finishes, a
 // second call keeps the deadline, the events stream says draining and then idle; bad bodies 400.
 void test_drain(const std::string &tokdir) {
@@ -6785,6 +6803,7 @@ int main() {
   test_drain(dir);
   test_loopback_admin(dir);
   test_bearer_backoff(dir);
+  test_queue_auto(dir);
   test_api_keys(dir);
   test_trace(dir);
   test_sse_keepalive(dir);

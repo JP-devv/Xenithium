@@ -8,17 +8,20 @@ namespace xenithium::settings::entries {
 namespace {
 
 constexpr Choice kMaxQueueNames[] = {{"0", "unlimited"}};
+constexpr std::string_view kMaxQueueWords[] = {"auto"};
 constexpr Choice kQueuePolicyChoices[] = {{"fifo", "fifo (arrival order)"}, {"sjf", "sjf (smallest max_tokens)"}};
 constexpr Choice kQueueTimeoutNames[] = {{"0", "forever"}};
 constexpr Choice kIdleTimeoutNames[] = {{"0", "never"}};
 constexpr Choice kSseKeepaliveNames[] = {{"0", "off"}};
 
 constexpr Setting kEntries[] = {
-    {.key = "XEN_MAX_QUEUE", .flag = "--max-queue", .label = "Max queued requests", .group = Group::queue, .kind = Kind::integer, .bounds = {.lo = 0},
-     .names = kMaxQueueNames, .bind = bind<&serve::Options::max_queue>(), .value_hint = "N", .stub_reads = true,
-     .brief = "How many requests may wait for a free slot. One more gets HTTP 429 (busy).\n"
+    {.key = "XEN_MAX_QUEUE", .flag = "--max-queue", .label = "Max queued requests", .group = Group::queue, .kind = Kind::integer,
+     .bounds = {.lo = 0, .words = kMaxQueueWords}, .names = kMaxQueueNames, .bind = bind_auto<&serve::Options::max_queue, -1>(), .value_hint = "auto|N",
+     .stub_reads = true,
+     .brief = "How many requests may wait for a free slot. One more gets HTTP 429 (busy) with Retry-After.\n"
          "\n"
-         "`0`  no limit"},
+         "`auto`  8 per slot, at least 32 (`XEN_SLOTS` 16: 128 may wait)\n"
+         "`0`  no limit: a flood of requests waits, prepared, in host memory"},
     {.key = "XEN_QUEUE_POLICY", .flag = "--queue-policy", .label = "Queue policy", .group = Group::queue, .kind = Kind::choice,
      .bounds = {.choices = kQueuePolicyChoices}, .bind = bind<&serve::Options::queue_policy>(), .value_hint = "fifo|sjf", .stub_reads = true,
      .brief = "Which waiting request gets the next free slot.\n"

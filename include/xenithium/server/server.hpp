@@ -21,6 +21,7 @@
 // on this loop from the engine's published snapshot), /requests (admin), POST /xenithium/v1/drain (admin).
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -117,6 +118,19 @@ struct DecodeFloor {
 // The floor of `step_bytes` read at `bandwidth_gbs` (GB/s, 1e9 bytes); nullopt unless both are positive.
 [[nodiscard]] std::optional<DecodeFloor> decode_floor_of(double step_bytes, double bandwidth_gbs, BandwidthSource source);
 
+// Config::max_queue's auto (XEN_MAX_QUEUE=auto, the shipped default): this many waiting requests per slot, and never
+// fewer than kMinQueueAuto (a one- or two-slot server still takes a benchmark's 16 streams). Enough for bursts of
+// several clients' requests; a flood past it gets 429 at once instead of holding prepared prompts (their tokens,
+// their media leases) in memory without end.
+inline constexpr int kMaxQueueAuto = -1;
+inline constexpr int kQueuedPerSlot = 8;
+inline constexpr int kMinQueueAuto = 32;
+// The queue limit for `max_queue` (kMaxQueueAuto, 0 = unlimited, or N) on an engine of `slots` slots.
+[[nodiscard]] constexpr int queue_limit_of(int max_queue, int slots) {
+  if (max_queue != kMaxQueueAuto) return max_queue;
+  return slots > 0 ? std::max(kQueuedPerSlot * slots, kMinQueueAuto) : 0;
+}
+
 struct Config {
   std::string host = "0.0.0.0";  // every interface: reachable from the LAN
   int port = 8000;  // 0 = pick a free port (tests)
@@ -138,7 +152,8 @@ struct Config {
   int sse_keepalive_ms = 5000;
   std::string cors_origin = "*";  // Access-Control-Allow-Origin; empty = no CORS headers
   // Requests allowed to wait for a slot (beyond the ones running); one more gets 429 with
-  // Retry-After instead of queueing. 0 = unlimited. Needs an engine that reports its slots.
+  // Retry-After instead of queueing. 0 = unlimited; kMaxQueueAuto = kQueuedPerSlot per slot the engine reports, set
+  // at listen (an engine without slots: unlimited). Needs an engine that reports its slots.
   int max_queue = 0;
   // Whether a chat request that sends neither enable_thinking nor reasoning_effort (absent or null, top level or in
   // chat_template_kwargs) thinks: the launch's default as enable_thinking. nullopt = the chat format's own default. A

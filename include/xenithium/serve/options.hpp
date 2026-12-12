@@ -190,7 +190,7 @@ struct Options {
   // ---- serving loop ----
   bool warmup = true;
   int sample_threads = 4;
-  int max_queue = 0;
+  int max_queue = -1;  // server::kMaxQueueAuto: 8 waiting requests per slot
   std::string queue_policy = "fifo";
   double queue_aging_s = 10, queue_timeout_s = 0;
   int idle_timeout_s = 300;

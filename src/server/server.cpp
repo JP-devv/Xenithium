@@ -726,6 +726,11 @@ struct Server::Impl final : core::EventSink {
     ev.data.ptr = &wake_tag;
     epoll_ctl(epfd, EPOLL_CTL_ADD, wake_fd, &ev);
     connection_cap = connection_cap_of(cfg.max_connections);
+    if (cfg.max_queue == kMaxQueueAuto) {
+      cfg.max_queue = queue_limit_of(cfg.max_queue, engine.stats().slots);
+      std::fprintf(stderr, "server: at most %d requests wait for a slot (--max-queue auto: %d per slot, at least %d)\n", cfg.max_queue, kQueuedPerSlot,
+                   kMinQueueAuto);
+    }
     return true;
   }
 
