@@ -394,6 +394,53 @@ void test_access() {
          "access: the environment's token signs in, the saved one no more");
 }
 
+// Sign-ins the console holds (SessionLimits): with no token required a sign-in keeps nothing; past max_sessions the
+// oldest ends; a session ends max_age after its sign-in; wrong tokens are remembered for failure_memory, for at most
+// max_failing_addresses addresses.
+void test_access_sessions() {
+  const fs::path dir = scratch_dir("sessions");
+  std::string err;
+  const Bind local = *parse_bind("127.0.0.1:8800", err);
+  const Peer here{.address = "127.0.0.1", .loopback = true};
+  const std::string token = "k3Vq9TzL0pXw7HbN2sRf6YdJ1mCe5UaG8iOt4nBy0Q";
+  const auto with_cookie = [](const std::string &set_cookie) { return request("GET", "/api/access", {{.name = "cookie", .value = set_cookie.substr(0, set_cookie.find(';'))}}); };
+  {
+    ConsoleStore store((dir / "open.json").string());
+    AccessControl open(local, {}, store);
+    for (int i = 0; i < 300; ++i) (void)open.sign_in("", here);
+    expect(open.held().sessions == 0, "access sessions: with no token required a sign-in keeps nothing (" + std::to_string(open.held().sessions) + " held)");
+  }
+  {
+    ConsoleStore store((dir / "cap.json").string());
+    AccessControl ac(local, {.token = token}, store, {}, {.max_sessions = 4});
+    const std::string first = ac.sign_in(token, here);
+    for (int i = 0; i < 9; ++i) (void)ac.sign_in(token, here);
+    const std::string last = ac.sign_in(token, here);
+    expect(ac.held().sessions == 4 && !ac.signed_in(with_cookie(first)) && ac.signed_in(with_cookie(last)),
+           "access sessions: past max_sessions the oldest sign-in ends (" + std::to_string(ac.held().sessions) + " held)");
+  }
+  {
+    ConsoleStore store((dir / "age.json").string());
+    AccessControl ac(local, {.token = token}, store, {}, {.max_age = std::chrono::seconds(1), .failure_memory = std::chrono::seconds(1)});
+    const std::string cookie = ac.sign_in(token, here);
+    const bool fresh = ac.signed_in(with_cookie(cookie));
+    for (int i = 0; i < 3; ++i) (void)error_of([&] { (void)ac.sign_in("wrong-token-wrong-token", here); });
+    const size_t failing = ac.held().failing_addresses;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    const bool aged = ac.signed_in(with_cookie(cookie));
+    (void)ac.sign_in(token, {.address = "192.0.2.9", .loopback = false});
+    expect(fresh && failing == 1 && !aged && ac.held().sessions == 1 && ac.held().failing_addresses == 0,
+           "access sessions: a session ends max_age after its sign-in; wrong tokens are forgotten after failure_memory");
+  }
+  {
+    ConsoleStore store((dir / "many.json").string());
+    AccessControl ac(local, {.token = token}, store, {}, {.max_failing_addresses = 8});
+    for (int i = 0; i < 40; ++i) (void)error_of([&] { (void)ac.sign_in("wrong-token-wrong-token", {.address = "192.0.2." + std::to_string(i), .loopback = false}); });
+    expect(ac.held().failing_addresses == 8, "access sessions: wrong tokens from many addresses keep at most max_failing_addresses (" +
+                                                  std::to_string(ac.held().failing_addresses) + ")");
+  }
+}
+
 std::string read_text_file(const fs::path &p) {
   std::ifstream f(p);
   return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
@@ -966,6 +1013,7 @@ int main(int argc, char **argv) {
 
   test_router();
   test_access();
+  test_access_sessions();
   test_access_relayed();
   test_access_file();
   test_shipped_console_env();

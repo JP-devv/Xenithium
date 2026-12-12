@@ -16,6 +16,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <mutex>
@@ -73,6 +74,19 @@ struct AccessRecord {
 // token.
 using util::token_problem;
 
+// How long sign-ins are kept, and how many (designated initialisers; the defaults are the console's).
+struct SessionLimits {
+  // A session ends this long after its sign-in, whatever the browser does meanwhile: a cookie copied off a machine
+  // stops working within a week.
+  std::chrono::seconds max_age{std::chrono::hours(24 * 7)};
+  // Sessions held at once; a sign-in past it ends the oldest (a few browsers each sign in a few times).
+  size_t max_sessions = 256;
+  // Addresses whose wrong tokens are remembered for the backoff, each for `failure_memory` after its last one; past
+  // the count the oldest is forgotten (many addresses, an IPv6 range, cannot grow the table without bound).
+  size_t max_failing_addresses = 4096;
+  std::chrono::seconds failure_memory{std::chrono::minutes(10)};
+};
+
 class AccessControl {
  public:
   static constexpr std::string_view kCookieName = "xen_console_session";
@@ -80,7 +94,7 @@ class AccessControl {
   static constexpr std::chrono::seconds kMaxBackoff{30};
 
   // console_env: console.env's path ("" = no file: a token set on the screen goes to console.json as a hash).
-  AccessControl(Bind bind, AccessEnvironment env, ConsoleStore &store, std::string console_env = {});
+  AccessControl(Bind bind, AccessEnvironment env, ConsoleStore &store, std::string console_env = {}, SessionLimits limits = {});
 
   // Why the console must not start with these settings; nullopt = it may.
   [[nodiscard]] std::optional<std::string> refusal() const;
@@ -104,6 +118,12 @@ class AccessControl {
   [[nodiscard]] std::string sign_in(std::string_view token, const Peer &peer);
   // DELETE /api/session: the Set-Cookie value that removes the cookie.
   [[nodiscard]] std::string sign_out(const http::Request &req);
+  // What the access tables hold now: sessions, and addresses with wrong tokens remembered.
+  struct Held {
+    size_t sessions = 0;
+    size_t failing_addresses = 0;
+  };
+  [[nodiscard]] Held held() const;
   // GET /api/access.
   [[nodiscard]] json::Value describe(const http::Request &req) const;
   // PUT /api/access: the new access; `cookie` gets a session for this browser when a token was set.
@@ -119,6 +139,10 @@ class AccessControl {
   [[nodiscard]] bool token_matches(std::string_view token) const;
   [[nodiscard]] std::optional<std::string> session_of(const http::Request &req) const;
   [[nodiscard]] std::string new_session_locked();
+  // Under mu_: forgets sessions past their age and failures past their memory.
+  void expire_locked(std::chrono::steady_clock::time_point now);
+  // Under mu_: one more wrong token from `address`; a new address past max_failing_addresses forgets the oldest.
+  void note_failure_locked(const std::string &address, std::chrono::steady_clock::time_point now);
   [[nodiscard]] bool host_allowed(std::string_view host) const;
   [[nodiscard]] std::optional<std::string> file_refusal() const;
   // A change from the Keys screen (`token`: the new one; nullopt: no sign-in) into console.env, the token's one home
@@ -128,6 +152,7 @@ class AccessControl {
 
   Bind bind_;
   AccessEnvironment env_;
+  SessionLimits limits_;
   ConsoleStore &store_;
   std::string file_path_;
   // A token held in memory (the environment's, the file's) is compared through a hash too: constant time, one code path.
@@ -144,7 +169,7 @@ class AccessControl {
     std::chrono::steady_clock::time_point last{};
   };
   mutable std::mutex mu_;
-  std::set<std::string> sessions_;
+  std::map<std::string, std::chrono::steady_clock::time_point> sessions_;  // session id -> its sign-in
   std::map<std::string, Failures> failures_;  // by peer address
 };
 

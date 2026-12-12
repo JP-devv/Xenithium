@@ -179,8 +179,8 @@ reason the `server` service does not get it, in `compose.yaml`).
 With the `config/console.env` the first start makes, the console listens on every network interface (`0.0.0.0:8800`)
 and asks for the sign-in token. `start` and `status` print the address other computers open
 (`http://192.168.0.120:8800/`, say). Open it, paste the token (`scripts/console.sh token`), and that browser stays
-signed in for its session. **Sign out of this browser** on the Keys screen ends it. After 5 wrong tokens from one
-address, each further try waits a second longer (up to 30 s).
+signed in for its session, a week at most. **Sign out of this browser** on the Keys screen ends it. After 5 wrong
+tokens from one address, each further try waits a second longer (up to 30 s).
 
 The console serves 64 connections at once (a browser uses at most six); one address other than this machine gets at
 most half of them. A request must arrive within 30 s plus a second per 16 KiB of it, and its body may be 1 MiB (a

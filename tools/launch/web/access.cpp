@@ -154,9 +154,10 @@ json::Value AccessRecord::to_json() const {
   return jobj({{"auth", jstr_or_null(auth)}, {"salt", jstr(salt)}, {"sha256", jstr(sha256)}, {"changed_at_ms", jint_or_null(changed_at_ms)}});
 }
 
-AccessControl::AccessControl(Bind bind, AccessEnvironment env, ConsoleStore &store, std::string console_env)
+AccessControl::AccessControl(Bind bind, AccessEnvironment env, ConsoleStore &store, std::string console_env, SessionLimits limits)
     : bind_(std::move(bind)),
       env_(std::move(env)),
+      limits_(limits),
       store_(store),
       file_path_(std::move(console_env)),
       held_salt_(random_hex(kSaltBytes)),
@@ -279,7 +280,8 @@ bool AccessControl::signed_in(const http::Request &req) const {
   const std::optional<std::string> s = session_of(req);
   if (!s) return false;
   std::lock_guard<std::mutex> g(mu_);
-  return sessions_.contains(*s);
+  const auto it = sessions_.find(*s);
+  return it != sessions_.end() && std::chrono::steady_clock::now() - it->second < limits_.max_age;
 }
 
 void AccessControl::check_session(const http::Request &req) const {
@@ -287,34 +289,50 @@ void AccessControl::check_session(const http::Request &req) const {
 }
 
 std::string AccessControl::new_session_locked() {
+  if (!sessions_.empty() && sessions_.size() >= limits_.max_sessions)
+    sessions_.erase(std::ranges::min_element(sessions_, {}, [](const auto &s) { return s.second; }));  // the oldest
   const std::string s = random_hex(kSessionBytes);
-  sessions_.insert(s);
+  sessions_.emplace(s, std::chrono::steady_clock::now());
   return cookie_for(s);
+}
+
+AccessControl::Held AccessControl::held() const {
+  std::lock_guard<std::mutex> g(mu_);
+  return {.sessions = sessions_.size(), .failing_addresses = failures_.size()};
+}
+
+void AccessControl::expire_locked(std::chrono::steady_clock::time_point now) {
+  std::erase_if(sessions_, [&](const auto &s) { return now - s.second >= limits_.max_age; });
+  std::erase_if(failures_, [&](const auto &f) { return now - f.second.last >= limits_.failure_memory; });
 }
 
 std::string AccessControl::sign_in(std::string_view token, const Peer &peer) {
   const auto now = std::chrono::steady_clock::now();
-  {
-    std::lock_guard<std::mutex> g(mu_);
-    if (const auto it = failures_.find(peer.address); it != failures_.end() && it->second.count >= kFreeAttempts) {
-      const auto wait = std::min<std::chrono::seconds>(kMaxBackoff, std::chrono::seconds(it->second.count - kFreeAttempts + 1));
-      if (const auto left = it->second.last + wait - now; left > std::chrono::steady_clock::duration::zero()) {
-        const auto left_s = std::chrono::duration_cast<std::chrono::seconds>(left).count() + 1;
-        throw ApiError(status::kTooManyRequests, "too_many_attempts",
-                       "Too many wrong tokens from this address. Wait " + std::to_string(left_s) + " s, then try again.");
-      }
+  // One critical section from the backoff check to the count: parallel tries from one address all see each other.
+  std::lock_guard<std::mutex> g(mu_);
+  expire_locked(now);
+  if (const auto it = failures_.find(peer.address); it != failures_.end() && it->second.count >= kFreeAttempts) {
+    const auto wait = std::min<std::chrono::seconds>(kMaxBackoff, std::chrono::seconds(it->second.count - kFreeAttempts + 1));
+    if (const auto left = it->second.last + wait - now; left > std::chrono::steady_clock::duration::zero()) {
+      const auto left_s = std::chrono::duration_cast<std::chrono::seconds>(left).count() + 1;
+      throw ApiError(status::kTooManyRequests, "too_many_attempts", "Too many wrong tokens from this address. Wait " + std::to_string(left_s) + " s, then try again.");
     }
   }
-  const bool ok = !token_required() || token_matches(token);
-  std::lock_guard<std::mutex> g(mu_);
-  if (!ok) {
-    Failures &f = failures_[peer.address];
-    ++f.count;
-    f.last = now;
+  if (!token_required()) return cookie_for(random_hex(kSessionBytes));  // nothing to check later: nothing kept
+  if (!token_matches(token)) {
+    note_failure_locked(peer.address, now);
     throw ApiError(status::kUnauthorized, "unauthorized", "That is not the console sign-in token. Check it and try again.");
   }
   failures_.erase(peer.address);
   return new_session_locked();
+}
+
+void AccessControl::note_failure_locked(const std::string &address, std::chrono::steady_clock::time_point now) {
+  if (!failures_.contains(address) && failures_.size() >= limits_.max_failing_addresses)
+    failures_.erase(std::ranges::min_element(failures_, {}, [](const auto &f) { return f.second.last; }));
+  Failures &f = failures_[address];
+  ++f.count;
+  f.last = now;
 }
 
 std::string AccessControl::sign_out(const http::Request &req) {
