@@ -103,11 +103,12 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_MEDIA_DOMAINS", .flag = "--media-domains", .label = "Image link hosts", .group = Group::model_network, .kind = Kind::text,
      .bounds = {.empty_ok = true}, .names = kMediaDomainsNames, .bind = bind<&serve::Options::media_domains>(), .value_hint = "LIST",
      .needs = {Capability::vision}, .file = FileScope::model,
-     .brief = "Host names the server may download images from, comma-separated: `upload.wikimedia.org,example.com`. Checked on every redirect too.\n"
+     .brief = "Host names the server may download images from, comma-separated: `upload.wikimedia.org,example.com`. Checked on every redirect too. "
+         "A listed host may be on this machine or the private network (`192.168.0.5`, `camera.lan`).\n"
          "\n"
-         "`empty`  any host\n"
+         "`empty`  any host on the public internet: addresses of this machine, the private network, link-local and multicast are refused\n"
          "\n"
-         "Careful: with any host, anyone who can reach the server can make it fetch any URL."},
+         "Careful: with any host, anyone who can reach the server can make it fetch any public URL."},
     {.key = "XEN_VISION_FFMPEG", .flag = "--vision-ffmpeg", .label = "Video decoder (ffmpeg)", .group = Group::model_network, .kind = Kind::path,
      .bounds = {.empty_ok = true}, .names = kVisionFfmpegNames, .bind = bind<&serve::Options::vision_ffmpeg>(), .value_hint = "PATH",
      .needs = {Capability::vision}, .file = FileScope::model, .path = PathRole::program,
@@ -138,7 +139,9 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_MEDIA_TIMEOUT", .flag = "--media-timeout", .label = "Image download timeout", .group = Group::model_network, .kind = Kind::real,
      .bounds = {.lo = 0, .hi = 600, .choices = kMediaTimeoutChoices, .lo_open = true}, .bind = bind<&serve::Options::media_timeout_s>(), .unit = "s",
      .value_hint = "S", .needs = {Capability::vision}, .file = FileScope::model,
-     .brief = "Seconds one image download may take: connect, redirects and body. A slower link gets HTTP 400."},
+     .brief = "Seconds all of a request's downloads may take together: connect, redirects and bodies. A slower link gets HTTP 400.\n"
+         "\n"
+         "Note: a request's downloads also share one size cap of 256 MiB."},
 };
 
 }  // namespace

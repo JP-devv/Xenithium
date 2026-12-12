@@ -1992,12 +1992,13 @@ struct Server::Impl final : core::EventSink {
         data_segments |= !seg.special;
       }
       if (!image_urls.empty() || !video_urls.empty()) {  // each placeholder token -> the image's / the video frames' tokens
+        util::FetchBudget fetch_budget = util::fetch_budget(cfg.fetch);  // all of this request's downloads together
         std::vector<server::MediaHook::Tokens> imgs;
         for (size_t k = 0; k < image_urls.size(); ++k) {
           std::string bytes, ierr;
           util::ImageHostMs host;
           const auto fetch_t0 = std::chrono::steady_clock::now();
-          if (!util::load_media_url(*image_urls[k], cfg.fetch, bytes, ierr)) return send_error({400, "image " + std::to_string(k + 1) + ": " + ierr, "BadRequestError", "messages"});
+          if (!util::load_media_url(*image_urls[k], cfg.fetch, fetch_budget, bytes, ierr)) return send_error({400, "image " + std::to_string(k + 1) + ": " + ierr, "BadRequestError", "messages"});
           const auto decode_t0 = std::chrono::steady_clock::now();
           util::Image im;
           if (!util::decode_image(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), im, ierr))
@@ -2014,7 +2015,7 @@ struct Server::Impl final : core::EventSink {
         std::vector<std::vector<int32_t>> vids;
         for (size_t k = 0; k < video_urls.size(); ++k) {
           std::string bytes, verr;
-          if (!util::load_media_url(*video_urls[k], cfg.fetch, bytes, verr)) return send_error({400, "video " + std::to_string(k + 1) + ": " + verr, "BadRequestError", "messages"});
+          if (!util::load_media_url(*video_urls[k], cfg.fetch, fetch_budget, bytes, verr)) return send_error({400, "video " + std::to_string(k + 1) + ": " + verr, "BadRequestError", "messages"});
           std::vector<server::MediaHook::Tokens> frames;
           std::vector<std::string> stamps;
           int status = 400;

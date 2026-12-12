@@ -3583,7 +3583,10 @@ void test_images(const std::string &tokdir) {
   media.pad = tok.token_id("<|image_pad|>");
   const int32_t vs = tok.token_id("<|vision_start|>"), ve = tok.token_id("<|vision_end|>");
   Running r;
-  start_server(r, rec, tok, chat.get(), 0, {}, 2, &media, kVocab);
+  xenithium::util::FetchOptions local;  // the file server below is on loopback: listed, and a cap of one image and a half per request
+  local.allowed_domains = {"127.0.0.1"};
+  local.max_bytes = png.size() * 3 / 2;
+  start_server(r, rec, tok, chat.get(), 0, {}, 2, &media, kVocab, &local);
   int st = 0;
   const auto v2 = post(r.base + "/v1/chat/completions", body("{\"type\":\"text\",\"text\":\"Compare\"}," + img_obj + "," + img_in), &st);
   if (st != 200) std::printf("  two images: %s\n", json::dump(v2).c_str());
@@ -3690,6 +3693,28 @@ void test_images(const std::string &tokdir) {
   const std::string *em = ee ? ee->get_string("message") : nullptr;
   expect(u1 == 200 && same, "server: an http image URL is fetched and decoded like its data: URL (" + std::to_string(u1) + ")");
   expect(u2 == 400 && em && em->find("HTTP 404") != std::string::npos, "server: a missing http image gets 400 with the status (" + std::to_string(u2) + ")");
+  {  // a request's links share one download cap: the second copy goes past it
+    int u4 = 0;
+    const std::string link = "{\"type\":\"image_url\",\"image_url\":{\"url\":\"" + url + "/c.png\"}}";
+    const auto e4 = post(r.base + "/v1/chat/completions", body(link + "," + link), &u4);
+    const json::Value *e4e = e4.get("error");
+    const std::string *e4m = e4e ? e4e->get_string("message") : nullptr;
+    expect(u4 == 400 && e4m && e4m->find("image 2:") != std::string::npos && e4m->find("together") != std::string::npos,
+           "server: two links past the request's download cap get 400 on the second (" + std::to_string(u4) + ")");
+  }
+  {  // without XEN_MEDIA_DOMAINS a link to this machine is refused before any connect
+    core::StubEngine stub3(sc);
+    FakeMedia media3;
+    media3.pad = media.pad;
+    Running r3;
+    start_server(r3, stub3, tok, chat.get(), 0, {}, 2, &media3, kVocab);
+    int u5 = 0;
+    const auto e5 = post(r3.base + "/v1/chat/completions", body("{\"type\":\"image_url\",\"image_url\":{\"url\":\"" + url + "/c.png\"}}"), &u5);
+    const json::Value *e5e = e5.get("error");
+    const std::string *e5m = e5e ? e5e->get_string("message") : nullptr;
+    expect(u5 == 400 && e5m && e5m->find("XEN_MEDIA_DOMAINS") != std::string::npos && media3.sizes.empty(),
+           "server: a loopback image link without an allow-list gets 400 naming XEN_MEDIA_DOMAINS (" + std::to_string(u5) + ")");
+  }
   {
     core::StubEngine stub2(sc);
     FakeMedia media2;
