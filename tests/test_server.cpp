@@ -38,6 +38,7 @@
 #include "xenithium/util/http.hpp"
 #include "xenithium/util/json.hpp"
 #include "xenithium/util/env.hpp"
+#include "xenithium/util/failure_backoff.hpp"
 #include "xenithium/util/sha256.hpp"
 
 #include <arpa/inet.h>
@@ -6291,6 +6292,64 @@ void test_loopback_admin(const std::string &tokdir) {
   }
 }
 
+// Wrong bearer tokens: past five from one address, its next tries get 429 with Retry-After and are not judged (the
+// right admin token or key included), so neither can be guessed at line rate; the wait ends with time and a right token
+// starts the address over. A wrong token that costs nothing (a program of this machine, an admin anyway) is not
+// counted. A request waiting out its address is refused from its head, before a body.
+void test_bearer_backoff(const std::string &tokdir) {
+  namespace util = xenithium::util;
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  const std::string admin_token = "admin-secret-for-the-backoff";
+  const std::string right = "Authorization: Bearer " + admin_token + "\r\n", wrong = "Authorization: Bearer not-the-admin-token\r\n";
+  constexpr int kFree = util::BackoffLimits{}.free_attempts;
+  {
+    core::StubEngine stub(console_stub(tok, 1, 2));
+    Running r;
+    start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [&](xenithium::server::Config &cfg) {
+      cfg.admin_token = admin_token;
+      cfg.loopback_admin = false;  // the loopback caller is a client like any other: only the token makes an admin
+    });
+    const int port = r.srv->port();
+    std::string seen;
+    for (int i = 0; i < kFree; ++i) seen += std::to_string(raw_call(port, "GET", "/xenithium/v1/requests", wrong).status) + " ";
+    const RawReply held = raw_call(port, "GET", "/xenithium/v1/requests", right);
+    expect(seen == "401 401 401 401 401 " && held.status == 429 && held.head.find("Retry-After: ") != std::string::npos,
+           "bearer backoff: five wrong admin tokens are refused, then even the right one waits (" + seen + "then " + std::to_string(held.status) + ")");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    const int after = raw_call(port, "GET", "/xenithium/v1/requests", right).status;
+    const int fresh = raw_call(port, "GET", "/xenithium/v1/requests", wrong).status;
+    expect(after == 200 && fresh == 401, "bearer backoff: the wait ends with time; a right token starts the address over (" + std::to_string(after) + ", " +
+                                             std::to_string(fresh) + ")");
+  }
+  {
+    const std::filesystem::path file = std::filesystem::path(tokdir) / "keys-backoff.json";
+    std::ofstream(file) << "{\"format\":\"xenithium.keys/1\",\"require\":true,\"keys\":[{\"id\":\"key:1\",\"name\":\"runner\",\"sha256\":\""
+                        << util::sha256_hex("xen-key-backoff-one") << "\",\"enabled\":true,\"created_at_ms\":0}]}";
+    core::StubEngine stub(console_stub(tok, 1, 2));
+    Running r;
+    start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [&](xenithium::server::Config &cfg) { cfg.api_keys_file = file.string(); });
+    const int port = r.srv->port();
+    for (int i = 0; i < 2 * kFree; ++i) raw_call(port, "GET", "/xenithium/v1/requests", wrong);
+    const int local_admin = raw_call(port, "GET", "/xenithium/v1/requests", wrong).status;
+    expect(local_admin == 200, "bearer backoff: a program of this machine sending a stale token to an admin route is an admin anyway, not counted (" +
+                                   std::to_string(local_admin) + ")");
+    const std::string body = kChatBody + ",\"max_tokens\":3}";
+    std::string seen;
+    for (int i = 0; i < kFree; ++i) seen += std::to_string(raw_call(port, "POST", "/v1/chat/completions", wrong, body).status) + " ";
+    const int fd = raw_connect(port);
+    raw_send(fd, "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer xen-key-backoff-one\r\nContent-Type: application/json\r\n"
+                 "Content-Length: 10000000\r\n\r\n{\"messages\":");
+    const std::string early = read_within(fd, 2000);
+    ::close(fd);
+    expect(seen == "401 401 401 401 401 " && early.starts_with("HTTP/1.1 429") && early.find("Retry-After: ") != std::string::npos,
+           "bearer backoff: with keys required five wrong keys, then the right key waits, refused from its head (" + seen + "then '" +
+               early.substr(0, 12) + "')");
+  }
+}
+
 // The drain endpoint: 202 with the deadline, new generation requests 503 + Retry-After, the running one finishes, a
 // second call keeps the deadline, the events stream says draining and then idle; bad bodies 400.
 void test_drain(const std::string &tokdir) {
@@ -6711,6 +6770,7 @@ int main() {
   test_events_stream(dir);
   test_drain(dir);
   test_loopback_admin(dir);
+  test_bearer_backoff(dir);
   test_api_keys(dir);
   test_trace(dir);
   test_sse_keepalive(dir);

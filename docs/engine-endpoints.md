@@ -17,8 +17,9 @@ Common rules:
   no proxy forwarding header and no `Origin`, with an address or `localhost` as its `Host`; off with
   `XEN_LOOPBACK_ADMIN=0`), or a client that sends `Authorization: Bearer` with the value of `XEN_ADMIN_TOKEN`; any
   other gets 401 (`AuthenticationError`). In
-  `events`, request ids, client names and `request` events also go to admins only. See `docs/server-env.md` for the
-  admin token and the API keys file.
+  `events`, request ids, client names and `request` events also go to admins only. After 5 wrong tokens from one
+  address, its tries wait (429 with `Retry-After`, up to 30 s). See `docs/server-env.md` for the admin token, the API
+  keys file and the wait.
 
 The server starts to listen once the model is loaded and warmed up, so it always reports `serving` or `draining`
 (never `loading` or `warming`: until it listens, nothing answers).

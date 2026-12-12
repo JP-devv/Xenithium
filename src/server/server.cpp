@@ -45,6 +45,7 @@
 #include "xenithium/server/responses.hpp"
 #include "xenithium/text/json_constraint.hpp"
 #include "xenithium/util/env.hpp"
+#include "xenithium/util/failure_backoff.hpp"
 #include "xenithium/util/host_mem.hpp"
 #include "xenithium/util/json.hpp"
 #include "xenithium/util/sha256.hpp"
@@ -181,6 +182,7 @@ struct ApiError {
   std::string message;
   std::string type;
   std::string param;
+  std::optional<long long> retry_after_s{};  // sent as Retry-After (a 429 or 503 that says when to come back)
   ApiError(int s = 400, std::string m = {}, std::string t = "BadRequestError", std::string p = {})
       : status(s), message(std::move(m)), type(std::move(t)), param(std::move(p)) {}
 };
@@ -426,6 +428,7 @@ struct Server::Impl final : core::EventSink {
     http::RequestParser parser;
     bool continue_sent = false;
     bool head_checked = false;  // the request now arriving passed refused_from_head (reset per request)
+    bool bearer_judged = false;  // its bearer went through bearer_backoff (reset per request)
     // A closing answer was flushed: the write side is shut and what the client still sends is dropped until it closes
     // or this time passes (linger_close).
     std::optional<std::chrono::steady_clock::time_point> linger_until;
@@ -614,6 +617,7 @@ struct Server::Impl final : core::EventSink {
   // The console's endpoints (loop thread only): API keys, the finished-requests log, the events streams and their
   // alerts, the drain, and the xenithium object of the traced chunk being written (empty: none).
   ApiKeys keys;
+  util::FailureBackoff bearer_failures;  // wrong admin tokens and API keys by peer address (bearer_backoff)
   RequestLog request_log;
   std::vector<std::unique_ptr<EventsClient>> events_clients;
   Alerts alerts;
@@ -1114,6 +1118,7 @@ struct Server::Impl final : core::EventSink {
       c->head_checked = false;
       const bool ka = req.keep_alive;
       handle(c, req);
+      c->bearer_judged = false;
       restart_request_clock(c);
       // an answer written right away (no generation running) to a Connection: close request
       // closes once it is flushed; a generation closes in response_done, an events stream when its client leaves
@@ -1234,7 +1239,13 @@ struct Server::Impl final : core::EventSink {
     mark_dirty(c);
   }
 
-  void send_error(Conn* c, const ApiError& e, bool keep_alive) { send_json(c, e.status, error_body(e), keep_alive); }
+  void send_error(Conn* c, const ApiError& e, bool keep_alive) {
+    if (!e.retry_after_s) return send_json(c, e.status, error_body(e), keep_alive);
+    const std::string body = error_body(e);
+    http::write_head(c->out, e.status, "application/json", body.size(), keep_alive, cors() + "Retry-After: " + std::to_string(*e.retry_after_s) + "\r\n");
+    c->out += body;
+    mark_dirty(c);
+  }
 
   // ------------------------------------------------------------------ routes
 
@@ -1249,6 +1260,8 @@ struct Server::Impl final : core::EventSink {
       mark_dirty(c);
       return;
     }
+    if (!c->bearer_judged)
+      if (std::optional<ApiError> wait = bearer_backoff(*c, req)) return send_error(c, *wait, ka);
     if (!keys_admit(*c, req)) return send_error(c, key_refusal(), ka);
     if (p.starts_with(kConsolePrefix)) return handle_console(c, req);
     if (p == "/v1/chat/completions" || p == "/v1/completions") {
@@ -1339,10 +1352,50 @@ struct Server::Impl final : core::EventSink {
   }
 
   // The answer to a request that its head alone refuses, before its body is read; nullopt = read on. A keyless
-  // request while keys are required: its body could be 64 MiB the server has no use for.
-  std::optional<ApiError> refused_from_head(const Conn& c, const http::Request& req) {
+  // request while keys are required: its body could be 64 MiB the server has no use for. An address waiting out
+  // its wrong tokens: the same.
+  std::optional<ApiError> refused_from_head(Conn& c, const http::Request& req) {
+    c.bearer_judged = true;
+    if (std::optional<ApiError> wait = bearer_backoff(c, req)) return wait;
     if (!keys_admit(c, req)) return key_refusal();
     return std::nullopt;
+  }
+
+  // Wrong bearer tokens where a bearer decides what a request may do: past the backoff's free tries, an address's
+  // next tries wait (429 with Retry-After) and are not judged, so the admin token and the API keys cannot be guessed
+  // at line rate (util/failure_backoff.hpp). A right token starts the address over. Once per request, from its head.
+  std::optional<ApiError> bearer_backoff(const Conn& c, const http::Request& req) {
+    const std::string_view bearer = bearer_of(req);
+    if (bearer.empty() || !bearer_decides(req)) return std::nullopt;
+    const auto now = clock::now();
+    if (bearer_failures.clients() > 0) bearer_failures.expire(now);
+    if (const std::optional<clock::duration> left = bearer_failures.wait_left(c.peer.address, now)) {
+      const long long wait_s = util::wait_seconds(*left);
+      ApiError e{429, "Too many wrong tokens from this address. Wait " + std::to_string(wait_s) + " s, then try again.", "TooManyRequestsError"};
+      e.retry_after_s = wait_s;
+      return e;
+    }
+    if (admin_token_ok(req) || keys.name_of(bearer).has_value()) bearer_failures.forget(c.peer.address);
+    else if (wrong_bearer_counts(c, req)) bearer_failures.note_failure(c.peer.address, now);
+    return std::nullopt;
+  }
+  // Whether a wrong bearer cost the request something: a key path with keys required refuses it (loopback callers
+  // too); elsewhere only a caller that is not an admin without it. A program of this machine that sends a stale token
+  // to the requests log still gets it, and its address must not start waiting for that.
+  bool wrong_bearer_counts(const Conn& c, const http::Request& req) {
+    if (keys.mode() == KeysMode::required && req.path.starts_with("/v1/")) return true;
+    return !is_admin(c, req);
+  }
+  // Where a request's bearer decides: with keys required, every path keys_admit guards; always, the routes whose
+  // answer depends on being an admin (requests, drain, events).
+  bool bearer_decides(const http::Request& req) {
+    if (keys.mode() == KeysMode::required && (req.path.starts_with("/v1/") || is_status_path(req.path))) return true;
+    return is_admin_route(req.path);
+  }
+  static bool is_admin_route(std::string_view p) {
+    if (!p.starts_with(kConsolePrefix)) return false;
+    const std::string_view route = p.substr(kConsolePrefix.size());
+    return route == "requests" || route == "drain" || route == "events";
   }
 
   // Who sent a request (the requests log, the events stream): its API key's name; the name the admin gives it

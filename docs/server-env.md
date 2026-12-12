@@ -110,6 +110,13 @@ machine; `/health`, `/ping` and `/version` stay open for probes.
 Without `require`, an unknown or disabled key is ignored and the client is known by its address. Keys give no admin
 rights.
 
+Wrong tokens slow their sender down. A wrong admin token on `requests`, `drain` or `events` from a client that is not
+an admin without it, or (with keys required) a wrong key on a path that needs one, counts against the client's address.
+After 5, each next try waits one second more than the last, up to 30 s: meanwhile a request that carries a bearer gets
+HTTP 429 with `Retry-After`, the right token or key included, as soon as its headers are read. A right token starts the
+address over; an address is forgotten 10 minutes after its last wrong token. Behind a reverse proxy every client has
+the proxy's address, so one client sending wrong tokens makes the others wait too.
+
 ## Per-model settings files
 
 Each served checkpoint keeps its own settings in a file named `<id>.env`. A file names its checkpoint with `XEN_MODEL`.
