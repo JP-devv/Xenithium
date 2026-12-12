@@ -2268,6 +2268,19 @@ struct Server::Impl final : core::EventSink {
       }
       if (!image_urls.empty() || !video_urls.empty()) {  // each placeholder token -> the image's / the video frames' tokens
         util::FetchBudget fetch_budget = util::fetch_budget(cfg.fetch);  // all of this request's downloads together
+        // Each image and video frame puts its tokens in the prompt. Once they pass the context no output fits, so the
+        // request is refused before the next part is fetched and decoded: copies of one image share their image rows,
+        // so only this bounds how many a body can carry.
+        long long media_tokens = 0;
+        const auto past_context = [&](long long more) {
+          media_tokens += more;
+          return static_cast<long long>(prompt.size()) + media_tokens >= model.max_model_len;
+        };
+        const auto context_refusal = [&](const std::string& part) {
+          return send_error({400, part + ": the prompt with its images and video frames needs more than this model's maximum context length (" +
+                                      std::to_string(model.max_model_len) + " tokens); send fewer or smaller images",
+                             "BadRequestError", "messages"});
+        };
         std::vector<server::MediaHook::Tokens> imgs;
         for (size_t k = 0; k < image_urls.size(); ++k) {
           std::string bytes, ierr;
@@ -2284,6 +2297,7 @@ struct Server::Impl final : core::EventSink {
           int status = 400;
           if (!cfg.media->add_image(im, host, t, status, ierr))
             return send_error({status, "image " + std::to_string(k + 1) + ": " + ierr, status == 503 ? "ServiceUnavailableError" : "BadRequestError", "messages"});
+          if (past_context(t.count)) return context_refusal("image " + std::to_string(k + 1));
           imgs.push_back(std::move(t));
         }
         // a video's expansion = per frame: its timestamp's tokens, <|vision_start|>, its ids, <|vision_end|>
@@ -2296,6 +2310,9 @@ struct Server::Impl final : core::EventSink {
           int status = 400;
           if (!cfg.media->add_video(bytes, frames, stamps, status, verr))
             return send_error({status, "video " + std::to_string(k + 1) + ": " + verr, status == 503 ? "ServiceUnavailableError" : "BadRequestError", "messages"});
+          long long frame_tokens = 0;
+          for (const server::MediaHook::Tokens& f : frames) frame_tokens += f.count;
+          if (past_context(frame_tokens)) return context_refusal("video " + std::to_string(k + 1));
           std::vector<int32_t> ids;
           for (size_t f = 0; f < frames.size(); ++f) {
             if (f < stamps.size())

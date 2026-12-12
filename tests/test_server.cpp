@@ -3685,6 +3685,20 @@ void test_images(const std::string &tokdir) {
     expect(st3 == 400, "server: a video the hook refuses gets 400 (" + std::to_string(st3) + ")");
   }
   test_placeholder_literals(r.base, rec, media, tok, *chat, img_obj, body);
+  {  // copies of one small image past the context: refused at the image that passes it, the rest never decoded
+    constexpr int kCopies = 2000;  // the fake hook's images take 6, 7, 8... tokens: about 120 fill the 8192 context
+    std::string parts;
+    for (int i = 0; i < kCopies; ++i) parts += (i ? "," : "") + img_obj;
+    const size_t decoded_before = media.sizes.size();
+    int st3 = 0;
+    const auto v = post(r.base + "/v1/chat/completions", body(parts), &st3);
+    const json::Value *e = v.get("error");
+    const std::string *msg = e ? e->get_string("message") : nullptr;
+    const size_t decoded = media.sizes.size() - decoded_before;
+    expect(st3 == 400 && msg && msg->find("maximum context length") != std::string::npos && decoded < kCopies / 10,
+           "server: images past the context are refused at the one that passes it, the rest not decoded (" + std::to_string(st3) + ", " +
+               std::to_string(decoded) + " of " + std::to_string(kCopies) + " decoded)");
+  }
   // http(s) image URLs, fetched by the server (a local file server; the fetcher's own gate is test-fetch)
   FileServer files({{"/c.png", png}});
   const std::string url = "http://127.0.0.1:" + std::to_string(files.port());
