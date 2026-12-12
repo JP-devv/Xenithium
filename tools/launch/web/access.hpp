@@ -28,6 +28,7 @@
 
 #include "http_server.hpp"
 #include "store.hpp"
+#include "xenithium/util/failure_backoff.hpp"
 #include "xenithium/util/json.hpp"
 #include "xenithium/util/token_rules.hpp"
 
@@ -90,8 +91,9 @@ struct SessionLimits {
 class AccessControl {
  public:
   static constexpr std::string_view kCookieName = "xen_console_session";
-  static constexpr int kFreeAttempts = 5;
-  static constexpr std::chrono::seconds kMaxBackoff{30};
+  // The backoff's own defaults: 5 free wrong tokens, then up to 30 s (util/failure_backoff.hpp).
+  static constexpr int kFreeAttempts = util::BackoffLimits{}.free_attempts;
+  static constexpr std::chrono::seconds kMaxBackoff = util::BackoffLimits{}.max_wait;
 
   // console_env: console.env's path ("" = no file: a token set on the screen goes to console.json as a hash).
   AccessControl(Bind bind, AccessEnvironment env, ConsoleStore &store, std::string console_env = {}, SessionLimits limits = {});
@@ -143,8 +145,6 @@ class AccessControl {
   [[nodiscard]] std::string new_session_locked();
   // Under mu_: forgets sessions past their age and failures past their memory.
   void expire_locked(std::chrono::steady_clock::time_point now);
-  // Under mu_: one more wrong token from `address`; a new address past max_failing_addresses forgets the oldest.
-  void note_failure_locked(const std::string &address, std::chrono::steady_clock::time_point now);
   [[nodiscard]] bool host_allowed(std::string_view host) const;
   [[nodiscard]] std::optional<std::string> file_refusal() const;
   // A change from the Keys screen (`token`: the new one; nullopt: no sign-in) into console.env, the token's one home
@@ -166,13 +166,9 @@ class AccessControl {
   SignInLines file_;
   std::string file_hash_;
 
-  struct Failures {
-    int count = 0;
-    std::chrono::steady_clock::time_point last{};
-  };
   mutable std::mutex mu_;
   std::map<std::string, std::chrono::steady_clock::time_point> sessions_;  // session id -> its sign-in
-  std::map<std::string, Failures> failures_;  // by peer address
+  util::FailureBackoff failures_;  // wrong tokens by peer address
 };
 
 }  // namespace xenithium::launch::web

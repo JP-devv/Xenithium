@@ -161,7 +161,8 @@ AccessControl::AccessControl(Bind bind, AccessEnvironment env, ConsoleStore &sto
       store_(store),
       file_path_(std::move(console_env)),
       held_salt_(random_hex(kSaltBytes)),
-      file_(SignInLines::read(file_path_)) {
+      file_(SignInLines::read(file_path_)),
+      failures_({.free_attempts = kFreeAttempts, .max_wait = kMaxBackoff, .memory = limits.failure_memory, .max_clients = limits.max_failing_addresses}) {
   if (env_.token) env_hash_ = hash_of(held_salt_, *env_.token);
   if (file_.token) file_hash_ = hash_of(held_salt_, *file_.token);
   if (is_wildcard(bind_.host)) local_addresses_ = machine_addresses();
@@ -298,12 +299,12 @@ std::string AccessControl::new_session_locked() {
 
 AccessControl::Held AccessControl::held() const {
   std::lock_guard<std::mutex> g(mu_);
-  return {.sessions = sessions_.size(), .failing_addresses = failures_.size()};
+  return {.sessions = sessions_.size(), .failing_addresses = failures_.clients()};
 }
 
 void AccessControl::expire_locked(std::chrono::steady_clock::time_point now) {
   std::erase_if(sessions_, [&](const auto &s) { return now - s.second >= limits_.max_age; });
-  std::erase_if(failures_, [&](const auto &f) { return now - f.second.last >= limits_.failure_memory; });
+  failures_.expire(now);
 }
 
 std::string AccessControl::sign_in(std::string_view token, const Peer &peer) {
@@ -311,28 +312,16 @@ std::string AccessControl::sign_in(std::string_view token, const Peer &peer) {
   // One critical section from the backoff check to the count: parallel tries from one address all see each other.
   std::lock_guard<std::mutex> g(mu_);
   expire_locked(now);
-  if (const auto it = failures_.find(peer.address); it != failures_.end() && it->second.count >= kFreeAttempts) {
-    const auto wait = std::min<std::chrono::seconds>(kMaxBackoff, std::chrono::seconds(it->second.count - kFreeAttempts + 1));
-    if (const auto left = it->second.last + wait - now; left > std::chrono::steady_clock::duration::zero()) {
-      const auto left_s = std::chrono::duration_cast<std::chrono::seconds>(left).count() + 1;
-      throw ApiError(status::kTooManyRequests, "too_many_attempts", "Too many wrong tokens from this address. Wait " + std::to_string(left_s) + " s, then try again.");
-    }
-  }
+  if (const auto left = failures_.wait_left(peer.address, now))
+    throw ApiError(status::kTooManyRequests, "too_many_attempts",
+                   "Too many wrong tokens from this address. Wait " + std::to_string(util::wait_seconds(*left)) + " s, then try again.");
   if (!token_required()) return cookie_for(random_hex(kSessionBytes));  // nothing to check later: nothing kept
   if (!token_matches(token)) {
-    note_failure_locked(peer.address, now);
+    failures_.note_failure(peer.address, now);
     throw ApiError(status::kUnauthorized, "unauthorized", "That is not the console sign-in token. Check it and try again.");
   }
-  failures_.erase(peer.address);
+  failures_.forget(peer.address);
   return new_session_locked();
-}
-
-void AccessControl::note_failure_locked(const std::string &address, std::chrono::steady_clock::time_point now) {
-  if (!failures_.contains(address) && failures_.size() >= limits_.max_failing_addresses)
-    failures_.erase(std::ranges::min_element(failures_, {}, [](const auto &f) { return f.second.last; }));
-  Failures &f = failures_[address];
-  ++f.count;
-  f.last = now;
 }
 
 std::string AccessControl::sign_out(const http::Request &req) {
