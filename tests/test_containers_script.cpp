@@ -215,8 +215,20 @@ int main() {
   r = script(s, {"scripts/docker.sh", "ps"}, "", {{"XEN_SETTINGS", settings_name}});
   std::ifstream mounts_file(s.root / ".cache" / "compose.mounts.yaml");
   const std::string mounts((std::istreambuf_iterator<char>(mounts_file)), std::istreambuf_iterator<char>());
-  expect(r.status == 0 && !fs::exists(ran) && has(mounts, "\"" + t.string() + ":" + t.string() + "\""),
-         "docker.sh: the checkpoint folder read from the settings file is mounted, nothing in it run (got: " + r.out.substr(0, 200) + ")");
+  expect(r.status == 0 && !fs::exists(ran) && has(mounts, "\"" + t.string() + ":" + t.string() + ":ro\"") && has(mounts, "\"" + t.string() + ":" + t.string() + "\""),
+         "docker.sh: the checkpoint folder read from the settings file is mounted (read only for the server), nothing in it run (got: " +
+             r.out.substr(0, 200) + ")");
+  // XEN_CHECKPOINTS narrows the server's home mount: a model elsewhere in the home folder gets a mount of its own for
+  // the server alone, read only (the other services see it through the home folder).
+  fs::create_directories(s.home / "checkpoints");
+  fs::create_directories(s.home / "elsewhere" / "m2");
+  std::ofstream(s.root / settings_name) << "XEN_MODEL=" << (s.home / "elsewhere" / "m2").string() << "\n";
+  r = script(s, {"scripts/docker.sh", "ps"}, "", {{"XEN_SETTINGS", settings_name}, {"XEN_CHECKPOINTS", (s.home / "checkpoints").string()}});
+  std::ifstream narrowed_file(s.root / ".cache" / "compose.mounts.yaml");
+  const std::string narrowed((std::istreambuf_iterator<char>(narrowed_file)), std::istreambuf_iterator<char>());
+  const std::string elsewhere = (s.home / "elsewhere").string();
+  expect(r.status == 0 && has(narrowed, "  server:\n    volumes:\n      - \"" + elsewhere + ":" + elsewhere + ":ro\"") && !has(narrowed, "console:"),
+         "docker.sh: a model outside XEN_CHECKPOINTS is mounted read only for the server alone (got: " + narrowed + ")");
 
   // env_file_value unquotes as the server's own reader does (EnvFile): quotes, `export`, comments, ~ and $HOME (both
   // with this process's HOME).
