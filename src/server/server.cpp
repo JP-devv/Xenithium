@@ -7,6 +7,7 @@
 #include <netinet/tcp.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -27,7 +28,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <random>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -152,16 +153,19 @@ std::optional<long long> query_int(std::string_view query, std::string_view key,
   return std::nullopt;
 }
 
+// `n` random hex digits from the kernel (getrandom). The ids name requests and tool calls; a seeded mt19937_64 can be
+// reconstructed from 312 of its outputs, so ids drawn from one would let a client predict the next ones.
 std::string random_hex(size_t n) {
-  thread_local std::mt19937_64 rng{std::random_device{}()};
-  static const char* hex = "0123456789abcdef";
-  std::string s(n, '0');
-  uint64_t bits = 0;
-  for (size_t i = 0; i < n; ++i) {
-    if (i % 16 == 0) bits = rng();
-    s[i] = hex[bits & 15];
-    bits >>= 4;
+  static constexpr std::string_view kHex = "0123456789abcdef";
+  std::string bytes((n + 1) / 2, '\0');
+  for (size_t got = 0; got < bytes.size();) {
+    const ssize_t r = ::getrandom(bytes.data() + got, bytes.size() - got, 0);
+    if (r < 0 && errno == EINTR) continue;
+    if (r < 0) throw std::runtime_error(std::string("getrandom failed: ") + std::strerror(errno));
+    got += static_cast<size_t>(r);
   }
+  std::string s(n, '0');
+  for (size_t i = 0; i < n; ++i) s[i] = kHex[(static_cast<unsigned char>(bytes[i / 2]) >> (i % 2 ? 4 : 0)) & 15];
   return s;
 }
 
