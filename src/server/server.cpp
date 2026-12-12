@@ -1088,7 +1088,7 @@ struct Server::Impl final : core::EventSink {
       if (st == http::RequestParser::Status::need_more) {
         if (c->parser.head_done() && !c->head_checked) {
           c->head_checked = true;
-          if (const std::optional<ApiError> refusal = refused_from_head(c->parser.request())) {
+          if (const std::optional<ApiError> refusal = refused_from_head(*c, c->parser.request())) {
             send_error(c, *refusal, false);  // the body is never read: the connection closes after the answer
             c->close_after_flush = true;
             return;
@@ -1249,7 +1249,7 @@ struct Server::Impl final : core::EventSink {
       mark_dirty(c);
       return;
     }
-    if (p.starts_with("/v1/") && !key_admits(req)) return send_error(c, key_refusal(), ka);
+    if (!keys_admit(*c, req)) return send_error(c, key_refusal(), ka);
     if (p.starts_with(kConsolePrefix)) return handle_console(c, req);
     if (p == "/v1/chat/completions" || p == "/v1/completions") {
       if (!post) return send_error(c, {405, "Method Not Allowed", "MethodNotAllowed"}, ka);
@@ -1319,14 +1319,29 @@ struct Server::Impl final : core::EventSink {
     if (keys.mode() != KeysMode::required) return true;
     return admin_token_ok(req) || keys.name_of(bearer_of(req)).has_value();
   }
+  // With keys required: the OpenAI endpoints take an enabled key or the admin token; /metrics and the status
+  // endpoints (they show every setting, the model's folder and each slot's work) also take an admin, which a program
+  // on this machine is. /health, /ping and /version stay open for probes.
+  bool keys_admit(const Conn& c, const http::Request& req) {
+    if (keys.mode() != KeysMode::required) return true;
+    if (req.path.starts_with("/v1/")) return key_admits(req);
+    if (is_status_path(req.path)) return key_admits(req) || is_admin(c, req);
+    return true;
+  }
+  static bool is_status_path(std::string_view p) {
+    if (p == "/metrics") return true;
+    if (!p.starts_with(kConsolePrefix)) return false;
+    const std::string_view route = p.substr(kConsolePrefix.size());
+    return route == "status" || route == "config" || route == "stats" || route == "events";
+  }
   static ApiError key_refusal() {
     return {401, "This server needs an API key: send Authorization: Bearer KEY with a key that is on in its keys file.", "AuthenticationError"};
   }
 
   // The answer to a request that its head alone refuses, before its body is read; nullopt = read on. A keyless
-  // request to the OpenAI endpoints while keys are required: its body could be 64 MiB the server has no use for.
-  std::optional<ApiError> refused_from_head(const http::Request& req) {
-    if (req.path.starts_with("/v1/") && !key_admits(req)) return key_refusal();
+  // request while keys are required: its body could be 64 MiB the server has no use for.
+  std::optional<ApiError> refused_from_head(const Conn& c, const http::Request& req) {
+    if (!keys_admit(c, req)) return key_refusal();
     return std::nullopt;
   }
 

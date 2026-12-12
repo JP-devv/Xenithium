@@ -6429,6 +6429,39 @@ void test_early_refusals(const std::string &tokdir) {
                waiting.substr(0, 12) + "')");
     ::close(keyless), ::close(keyed);
   }
+  if (const uint32_t outside = outside_ipv4()) {
+    // With keys required, /metrics and the status endpoints take a key, the admin token or a program on this machine;
+    // /health stays open for probes.
+    const std::filesystem::path file = std::filesystem::path(tokdir) / "keys-status.json";
+    std::ofstream(file) << "{\"format\":\"xenithium.keys/1\",\"require\":true,\"keys\":[{\"id\":\"key:1\",\"name\":\"runner\",\"sha256\":\""
+                        << util::sha256_hex("xen-key-status-one") << "\",\"enabled\":true,\"created_at_ms\":0}]}";
+    core::StubEngine stub(console_stub(tok, 1, 2));
+    Running r;
+    start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [&](xenithium::server::Config &cfg) {
+      cfg.api_keys_file = file.string();
+      cfg.host = "0.0.0.0";
+    });
+    auto status_of = [&](uint32_t from, const std::string &path, const std::string &auth) {
+      const int fd = raw_connect_to(from, r.srv->port());
+      raw_send(fd, "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth + "Connection: close\r\n\r\n");
+      const std::string got = read_within(fd, 2000);
+      ::close(fd);
+      return got.substr(0, 12);
+    };
+    const std::string key = "Authorization: Bearer xen-key-status-one\r\n";
+    std::string seen;
+    bool keyless_refused = true, keyed_ok = true;
+    for (const char *path : {"/metrics", "/xenithium/v1/status", "/xenithium/v1/config", "/xenithium/v1/stats"}) {
+      const std::string keyless = status_of(outside, path, ""), keyed = status_of(outside, path, key);
+      keyless_refused = keyless_refused && keyless == "HTTP/1.1 401";
+      keyed_ok = keyed_ok && keyed == "HTTP/1.1 200";
+      seen += std::string(path) + " " + keyless + " / " + keyed + "; ";
+    }
+    const std::string local = status_of(INADDR_LOOPBACK, "/xenithium/v1/config", ""), health = status_of(outside, "/health", "");
+    expect(keyless_refused && keyed_ok && local == "HTTP/1.1 200" && health == "HTTP/1.1 200",
+           "server: with keys required the status endpoints need a key, the token or this machine; /health stays open (" + seen + "local " + local +
+               ", health " + health + ")");
+  }
   {
     core::StubEngine stub(console_stub(tok, 1, 2));
     Running r;

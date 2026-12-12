@@ -72,7 +72,7 @@ endpoints ignore `Authorization`. The endpoints under `/xenithium/v1/` (`docs/en
 
 | endpoints | who may call them |
 |---|---|
-| `status`, `config`, `stats`, `events` | anyone who reaches the port, like `/metrics`; in `events`, request ids, client names and the `request` events go to admins only; of the 32 `events` streams, 4 are kept for admins |
+| `status`, `config`, `stats`, `events` | anyone who reaches the port, like `/metrics` (with keys required, see below: a key, the admin token or a program on this machine); in `events`, request ids, client names and the `request` events go to admins only; of the 32 `events` streams, 4 are kept for admins |
 | `requests`, `drain` | admins: a program on this machine (see below), or a client that sends `Authorization: Bearer` with the value of `XEN_ADMIN_TOKEN`; others get HTTP 401 |
 
 `XEN_ADMIN_TOKEN` empty means only programs on this machine are admins. A program on this machine is a request on a
@@ -105,6 +105,8 @@ read before, with one log line. It never writes the file and keeps no key, only 
 whose bearer is an enabled key is that key's client in the requests log. With `"require": true`, any other request
 to `/v1/...` gets HTTP 401 (`AuthenticationError`), loopback clients included; the admin token counts as a key. The
 401 comes as soon as the request's headers are read, and the connection closes without its body being read.
+`/metrics` and `status`, `config`, `stats`, `events` then need a key too, or the admin token, or a program on this
+machine; `/health`, `/ping` and `/version` stay open for probes.
 Without `require`, an unknown or disabled key is ignored and the client is known by its address. Keys give no admin
 rights.
 
