@@ -333,6 +333,27 @@ void test_settings(Console &c, const Rig &rig, int port) {
   expect(int_at(edited, "version") == before + 1 && value_in(edited, "XEN_PREFILL_CHUNK") == "2048" && saw_settings_event(),
          "settings: a file changed on disk is a new version, announced");
   c.events.unsubscribe(events);
+
+  // What a browser may not pick, since the console reads files and starts programs as its account: a chat template
+  // file outside the model's folder and the models folder, an ffmpeg other than the default name or one found where
+  // the server looks. A template in the model's folder is taken.
+  write_file(rig.dir / "outside/secret.jinja", "{{ 'not for the browser' }}");
+  write_file(rig.dir / "models/q38/chat.jinja", "{{ messages }}");
+  saved = fetch(port, "GET", "/api/settings/q38").json();
+  const int64_t version = int_at(saved, "version").value_or(0);
+  const auto put_value = [&](const std::string &key, const std::string &value) {
+    return fetch(port, "PUT", "/api/settings/q38", json::dump(jobj({{"base_version", jint(version)}, {"values", with_values(saved, {{key, value}})}})));
+  };
+  const Reply outside = put_value("XEN_CHAT_TEMPLATE", (rig.dir / "outside/secret.jinja").string());
+  const Reply climbing = put_value("XEN_CHAT_TEMPLATE", (rig.dir / "models/q38/../../outside/secret.jinja").string());
+  const Reply program = put_value("XEN_VISION_FFMPEG", "/bin/sh");
+  expect(outside.status == status::kBadRequest && outside.error_message().find("XEN_CHAT_TEMPLATE") != std::string::npos &&
+             climbing.status == status::kBadRequest && program.status == status::kBadRequest &&
+             program.error_message().find("XEN_VISION_FFMPEG") != std::string::npos && int_at(fetch(port, "GET", "/api/settings/q38").json(), "version") == version,
+         "settings: a template outside the model folders and a program as ffmpeg are refused from a browser (" + std::to_string(outside.status) + ", " +
+             std::to_string(climbing.status) + ", " + std::to_string(program.status) + ")");
+  const Reply inside = put_value("XEN_CHAT_TEMPLATE", (rig.dir / "models/q38/chat.jinja").string());
+  expect(inside.status == status::kOk, "settings: a template in the model's folder is taken (" + std::to_string(inside.status) + " " + inside.error_message() + ")");
   expect(fetch(port, "GET", "/api/settings/nope").status == status::kNotFound, "settings: an unknown model -> 404");
 }
 
