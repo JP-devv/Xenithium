@@ -307,20 +307,21 @@ void AccessControl::expire_locked(std::chrono::steady_clock::time_point now) {
   failures_.expire(now);
 }
 
-std::string AccessControl::sign_in(std::string_view token, const Peer &peer) {
+std::string AccessControl::sign_in(std::string_view token, const http::Request &req, const Peer &peer) {
   const auto now = std::chrono::steady_clock::now();
+  const std::string client = server::backoff_client(peer.address, peer.loopback, req);
   // One critical section from the backoff check to the count: parallel tries from one address all see each other.
   std::lock_guard<std::mutex> g(mu_);
   expire_locked(now);
-  if (const auto left = failures_.wait_left(peer.address, now))
+  if (const auto left = failures_.wait_left(client, now))
     throw ApiError(status::kTooManyRequests, "too_many_attempts",
                    "Too many wrong tokens from this address. Wait " + std::to_string(util::wait_seconds(*left)) + " s, then try again.");
   if (!token_required()) return cookie_for(random_hex(kSessionBytes));  // nothing to check later: nothing kept
   if (!token_matches(token)) {
-    failures_.note_failure(peer.address, now);
+    failures_.note_failure(client, now);
     throw ApiError(status::kUnauthorized, "unauthorized", "That is not the console sign-in token. Check it and try again.");
   }
-  failures_.forget(peer.address);
+  failures_.forget(client);
   return new_session_locked();
 }
 

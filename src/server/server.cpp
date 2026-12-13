@@ -622,7 +622,7 @@ struct Server::Impl final : core::EventSink {
   // The console's endpoints (loop thread only): API keys, the finished-requests log, the events streams and their
   // alerts, the drain, and the xenithium object of the traced chunk being written (empty: none).
   ApiKeys keys;
-  util::FailureBackoff bearer_failures;  // wrong admin tokens and API keys by peer address (bearer_backoff)
+  util::FailureBackoff bearer_failures;  // wrong admin tokens and API keys by backoff_client (bearer_backoff)
   RequestLog request_log;
   std::vector<std::unique_ptr<EventsClient>> events_clients;
   Alerts alerts;
@@ -1382,14 +1382,15 @@ struct Server::Impl final : core::EventSink {
     if (bearer.empty() || !bearer_decides(req)) return std::nullopt;
     const auto now = clock::now();
     if (bearer_failures.clients() > 0) bearer_failures.expire(now);
-    if (const std::optional<clock::duration> left = bearer_failures.wait_left(c.peer.address, now)) {
+    const std::string client = backoff_client(c.peer.address, c.peer.loopback, req);
+    if (const std::optional<clock::duration> left = bearer_failures.wait_left(client, now)) {
       const long long wait_s = util::wait_seconds(*left);
       ApiError e{429, "Too many wrong tokens from this address. Wait " + std::to_string(wait_s) + " s, then try again.", "TooManyRequestsError"};
       e.retry_after_s = wait_s;
       return e;
     }
-    if (admin_token_ok(req) || keys.name_of(bearer).has_value()) bearer_failures.forget(c.peer.address);
-    else if (wrong_bearer_counts(c, req)) bearer_failures.note_failure(c.peer.address, now);
+    if (admin_token_ok(req) || keys.name_of(bearer).has_value()) bearer_failures.forget(client);
+    else if (wrong_bearer_counts(c, req)) bearer_failures.note_failure(client, now);
     return std::nullopt;
   }
   // Whether a wrong bearer cost the request something: a key path with keys required refuses it (loopback callers

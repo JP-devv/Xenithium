@@ -6381,6 +6381,13 @@ void test_bearer_backoff(const std::string &tokdir) {
     const int fresh = raw_call(port, "GET", "/xenithium/v1/requests", wrong).status;
     expect(after == 200 && fresh == 401, "bearer backoff: the wait ends with time; a right token starts the address over (" + std::to_string(after) + ", " +
                                              std::to_string(fresh) + ")");
+    // A proxy on this machine relays its clients from loopback: their wrong tokens wait apart from direct callers.
+    const std::string via = "X-Forwarded-For: 192.0.2.7\r\n";
+    for (int i = 0; i < kFree; ++i) raw_call(port, "GET", "/xenithium/v1/requests", wrong + via);
+    const int relayed = raw_call(port, "GET", "/xenithium/v1/requests", right + via).status;
+    const int direct = raw_call(port, "GET", "/xenithium/v1/requests", right).status;
+    expect(relayed == 429 && direct == 200, "bearer backoff: wrong tokens a proxy on this machine relayed make its clients wait, not direct callers (" +
+                                                std::to_string(relayed) + ", " + std::to_string(direct) + ")");
   }
   {
     const std::filesystem::path file = std::filesystem::path(tokdir) / "keys-backoff.json";

@@ -311,6 +311,9 @@ http::Request request(std::string method, std::string path, std::vector<http::He
   return r;
 }
 
+// The request a browser signs in with (POST /api/session), direct: no proxy relayed it.
+http::Request session_post() { return request("POST", "/api/session"); }
+
 template <class F>
 std::optional<ApiError> error_of(F &&f) {
   try {
@@ -379,20 +382,25 @@ void test_access() {
   expect(!error_of([&] { ac.check_session(request("GET", "/api/server", {{.name = "cookie", .value = "a=b; " + session}})); }), "access: the session cookie passes");
 
   for (int i = 0; i < AccessControl::kFreeAttempts; ++i) {
-    const auto e = error_of([&] { (void)ac.sign_in("wrong-token-wrong-token", far); });
+    const auto e = error_of([&] { (void)ac.sign_in("wrong-token-wrong-token", session_post(), far); });
     if (!e || e->http_status() != status::kUnauthorized) expect(false, "access: a wrong token -> 401");
   }
-  const auto blocked = error_of([&] { (void)ac.sign_in(token, far); });
+  const auto blocked = error_of([&] { (void)ac.sign_in(token, session_post(), far); });
   expect(blocked && blocked->http_status() == status::kTooManyRequests && blocked->code() == "too_many_attempts",
          "access: after 5 wrong tokens the next try waits, even with the right one");
-  expect(!error_of([&] { (void)ac.sign_in(token, here); }), "access: the backoff is per address");
+  expect(!error_of([&] { (void)ac.sign_in(token, session_post(), here); }), "access: the backoff is per address");
   std::this_thread::sleep_for(std::chrono::milliseconds(1100));
-  expect(!error_of([&] { (void)ac.sign_in(token, far); }), "access: after the wait the right token signs in");
+  expect(!error_of([&] { (void)ac.sign_in(token, session_post(), far); }), "access: after the wait the right token signs in");
+  const http::Request relayed = request("POST", "/api/session", {{.name = "x-forwarded-for", .value = "192.0.2.7"}});
+  for (int i = 0; i < AccessControl::kFreeAttempts; ++i) (void)error_of([&] { (void)ac.sign_in("wrong-token-wrong-token", relayed, here); });
+  const auto relayed_waits = error_of([&] { (void)ac.sign_in(token, relayed, here); });
+  expect(relayed_waits && relayed_waits->http_status() == status::kTooManyRequests && !error_of([&] { (void)ac.sign_in(token, session_post(), here); }),
+         "access: wrong tokens a proxy on this machine relayed make its clients wait, not this machine's direct callers");
 
   AccessControl env(local, {.token = "an-environment-token-42", .auth = std::nullopt, .hosts = {}}, store);
   const json::Value described = env.describe(request("GET", "/api/access"));
   expect(string_at(described, "source") == "environment" && bool_at(described, "can_change") == false, "access: XEN_CONSOLE_TOKEN wins over console.json and cannot be changed here");
-  expect(!error_of([&] { (void)env.sign_in("an-environment-token-42", here); }) && error_of([&] { (void)env.sign_in(token, here); }),
+  expect(!error_of([&] { (void)env.sign_in("an-environment-token-42", session_post(), here); }) && error_of([&] { (void)env.sign_in(token, session_post(), here); }),
          "access: the environment's token signs in, the saved one no more");
 }
 
@@ -409,35 +417,35 @@ void test_access_sessions() {
   {
     ConsoleStore store((dir / "open.json").string());
     AccessControl open(local, {}, store);
-    for (int i = 0; i < 300; ++i) (void)open.sign_in("", here);
+    for (int i = 0; i < 300; ++i) (void)open.sign_in("", session_post(), here);
     expect(open.held().sessions == 0, "access sessions: with no token required a sign-in keeps nothing (" + std::to_string(open.held().sessions) + " held)");
   }
   {
     ConsoleStore store((dir / "cap.json").string());
     AccessControl ac(local, {.token = token}, store, {}, {.max_sessions = 4});
-    const std::string first = ac.sign_in(token, here);
-    for (int i = 0; i < 9; ++i) (void)ac.sign_in(token, here);
-    const std::string last = ac.sign_in(token, here);
+    const std::string first = ac.sign_in(token, session_post(), here);
+    for (int i = 0; i < 9; ++i) (void)ac.sign_in(token, session_post(), here);
+    const std::string last = ac.sign_in(token, session_post(), here);
     expect(ac.held().sessions == 4 && !ac.signed_in(with_cookie(first)) && ac.signed_in(with_cookie(last)),
            "access sessions: past max_sessions the oldest sign-in ends (" + std::to_string(ac.held().sessions) + " held)");
   }
   {
     ConsoleStore store((dir / "age.json").string());
     AccessControl ac(local, {.token = token}, store, {}, {.max_age = std::chrono::seconds(1), .failure_memory = std::chrono::seconds(1)});
-    const std::string cookie = ac.sign_in(token, here);
+    const std::string cookie = ac.sign_in(token, session_post(), here);
     const bool fresh = ac.signed_in(with_cookie(cookie));
-    for (int i = 0; i < 3; ++i) (void)error_of([&] { (void)ac.sign_in("wrong-token-wrong-token", here); });
+    for (int i = 0; i < 3; ++i) (void)error_of([&] { (void)ac.sign_in("wrong-token-wrong-token", session_post(), here); });
     const size_t failing = ac.held().failing_addresses;
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     const bool aged = ac.signed_in(with_cookie(cookie));
-    (void)ac.sign_in(token, {.address = "192.0.2.9", .loopback = false});
+    (void)ac.sign_in(token, session_post(), {.address = "192.0.2.9", .loopback = false});
     expect(fresh && failing == 1 && !aged && ac.held().sessions == 1 && ac.held().failing_addresses == 0,
            "access sessions: a session ends max_age after its sign-in; wrong tokens are forgotten after failure_memory");
   }
   {
     ConsoleStore store((dir / "many.json").string());
     AccessControl ac(local, {.token = token}, store, {}, {.max_failing_addresses = 8});
-    for (int i = 0; i < 40; ++i) (void)error_of([&] { (void)ac.sign_in("wrong-token-wrong-token", {.address = "192.0.2." + std::to_string(i), .loopback = false}); });
+    for (int i = 0; i < 40; ++i) (void)error_of([&] { (void)ac.sign_in("wrong-token-wrong-token", session_post(), {.address = "192.0.2." + std::to_string(i), .loopback = false}); });
     expect(ac.held().failing_addresses == 8, "access sessions: wrong tokens from many addresses keep at most max_failing_addresses (" +
                                                   std::to_string(ac.held().failing_addresses) + ")");
   }
@@ -537,7 +545,7 @@ void test_access_file() {
   expect(!ac.refusal() && ac.token_required() && string_at(d, "source") == "file" && bool_at(d, "can_change") == true &&
              string_at(d, "token_file").value_or("").ends_with("config/console.env"),
          "access file: the file's token decides, on the network too, and the screen may change it");
-  expect(!error_of([&] { (void)ac.sign_in(first, here); }), "access file: the file's token signs in");
+  expect(!error_of([&] { (void)ac.sign_in(first, session_post(), here); }), "access file: the file's token signs in");
 
   std::optional<std::string> cookie;
   const std::string second = "a-new-token-from-screen-7";
@@ -550,7 +558,7 @@ void test_access_file() {
              text.find(first) == std::string::npos && text.find("# where it listens\nXEN_CONSOLE_ADDR=0.0.0.0:8800\n") == 0 &&
              stat(file.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600,
          "access file: a new token is written over the old line, the other lines kept, the file 0600");
-  expect(!error_of([&] { (void)ac.sign_in(second, here); }) && error_of([&] { (void)ac.sign_in(first, here); }) &&
+  expect(!error_of([&] { (void)ac.sign_in(second, session_post(), here); }) && error_of([&] { (void)ac.sign_in(first, session_post(), here); }) &&
              SignInLines::read(file.string()).token == second && read_text_file(store.path()).find("sha256") == std::string::npos,
          "access file: the new token signs in, the old one no more, and nothing went to console.json");
   const std::optional<ApiError> quoted = error_of([&] {

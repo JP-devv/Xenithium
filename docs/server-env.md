@@ -115,7 +115,9 @@ an admin without it, or (with keys required) a wrong key on a path that needs on
 After 5, each next try waits one second more than the last, up to 30 s: meanwhile a request that carries a bearer gets
 HTTP 429 with `Retry-After`, the right token or key included, as soon as its headers are read. A right token starts the
 address over; an address is forgotten 10 minutes after its last wrong token. Behind a reverse proxy every client has
-the proxy's address, so one client sending wrong tokens makes the others wait too.
+the proxy's address, so one client sending wrong tokens makes the others wait too. A proxy on this machine that adds a
+forwarding header (`X-Forwarded-For`, `Forwarded`, `Via`...) has its clients counted apart from the programs that call
+the server directly over loopback, so they cannot make the console wait.
 
 ## Per-model settings files
 

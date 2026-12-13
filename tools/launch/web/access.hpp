@@ -118,8 +118,8 @@ class AccessControl {
   [[nodiscard]] bool signed_in(const http::Request &req) const;
 
   // POST /api/session: the Set-Cookie value for a right token (or when no token is required). ApiError 401 for a
-  // wrong one, 429 while the address must wait.
-  [[nodiscard]] std::string sign_in(std::string_view token, const Peer &peer);
+  // wrong one, 429 while its sender must wait (server::backoff_client: the peer's address, relayed apart on loopback).
+  [[nodiscard]] std::string sign_in(std::string_view token, const http::Request &req, const Peer &peer);
   // DELETE /api/session: the Set-Cookie value that removes the cookie.
   [[nodiscard]] std::string sign_out(const http::Request &req);
   // What the access tables hold now: sessions, and addresses with wrong tokens remembered.
@@ -168,7 +168,7 @@ class AccessControl {
 
   mutable std::mutex mu_;
   std::map<std::string, std::chrono::steady_clock::time_point> sessions_;  // session id -> its sign-in
-  util::FailureBackoff failures_;  // wrong tokens by peer address
+  util::FailureBackoff failures_;  // wrong tokens by server::backoff_client
 };
 
 }  // namespace xenithium::launch::web
