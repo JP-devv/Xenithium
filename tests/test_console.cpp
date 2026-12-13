@@ -868,6 +868,42 @@ void test_static_and_proxy() {
   engine.stop();
 }
 
+// A server started with another admin token, then adopted, answers the console's token with 401. The console then
+// calls it without the token (each one more would count against this machine's address in the server's backoff and
+// make its local clients wait) until another server runs. A streamed call (the event relay, the proxy) reports its
+// 401 the same way as a plain one.
+void test_refused_admin_token() {
+  std::atomic<int> with_token{0}, without_token{0};
+  const auto refusing = [&](const http::Request &q, const Peer &, Response &r) {
+    if (q.header("authorization")) {
+      ++with_token;
+      r.send(status::kUnauthorized, "application/json", R"({"error":{"message":"not this server's admin token"}})");
+    } else {
+      ++without_token;
+      r.send(status::kOk, "application/json", R"({"state":"serving"})");
+    }
+  };
+  HttpServer first(refusing), second(refusing);
+  first.start("127.0.0.1", 0);
+  second.start("127.0.0.1", 0);
+  EngineClient client([] { return std::string(kAdminToken); });
+  client.set_endpoint(EngineEndpoint{.host = "127.0.0.1", .port = first.port(), .pid = getpid()});  // both listen in this process
+  std::string error;
+  const std::unique_ptr<UpstreamCall> stream =
+      client.open({.method = "GET", .target = "/xenithium/v1/events", .headers = {}, .body = {}}, client::kConsole, error);
+  const bool stream_refused = stream && stream->read_head(std::chrono::seconds(2)) && stream->status() == status::kUnauthorized;
+  int served = 0;
+  for (int i = 0; i < 3; ++i) served += client.get("/xenithium/v1/status").status == status::kOk;
+  expect(stream_refused && served == 3 && with_token == 1 && without_token == 3,
+         "engine client: after a 401 to its admin token the console calls that server without it (" + std::to_string(with_token) + " with, " +
+             std::to_string(without_token) + " without)");
+  client.set_endpoint(EngineEndpoint{.host = "127.0.0.1", .port = second.port(), .pid = getpid()});
+  (void)client.get("/xenithium/v1/status");
+  expect(with_token == 2, "engine client: another server gets the admin token again (" + std::to_string(with_token) + " calls carried it)");
+  first.stop();
+  second.stop();
+}
+
 void test_relay() {
   StubEngine stub;
   HttpServer engine([&stub](const http::Request &q, const Peer &p, Response &r) { stub.handle(q, p, r); });
@@ -1109,6 +1145,7 @@ int main(int argc, char **argv) {
   test_hub_and_history();
   test_request_lines();
   test_static_and_proxy();
+  test_refused_admin_token();
   test_request_limits();
   test_relay();
   test_lifecycle(self_path);

@@ -324,6 +324,10 @@ The console sends the token only to the server process it launched or found, onc
 server's port. While a server loads its model, its port is still free; a program that takes the port then gets the
 console's calls without the token, and the server itself fails to start on the taken port.
 
+A server started with another token (by hand, then found by the console) answers the console's token with 401. The
+console then calls that server without it until another server runs, so its calls do not pile up as wrong tokens that
+make every client on this machine wait; `console.log` says so once.
+
 - **Regenerate** (under "What it is, and when to touch it"): a new token, for one that may have leaked. The running
   server keeps the earlier one until its next start; until then the screen says so, and while every client is asked
   for a key, Chat, benchmarks and Lab get 401.
