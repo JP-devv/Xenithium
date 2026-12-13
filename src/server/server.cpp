@@ -1274,7 +1274,7 @@ struct Server::Impl final : core::EventSink {
       return;
     }
     if (!c->bearer_judged)
-      if (std::optional<ApiError> wait = bearer_backoff(*c, req)) return send_error(c, *wait, ka);
+      if (std::optional<ApiError> refused = bearer_backoff(*c, req)) return send_error(c, *refused, ka);
     if (!keys_admit(*c, req)) return send_error(c, key_refusal(), ka);
     if (p.starts_with(kConsolePrefix)) return handle_console(c, req);
     if (p == "/v1/chat/completions" || p == "/v1/completions") {
@@ -1365,18 +1365,19 @@ struct Server::Impl final : core::EventSink {
   }
 
   // The answer to a request that its head alone refuses, before its body is read; nullopt = read on. A keyless
-  // request while keys are required: its body could be 64 MiB the server has no use for. An address waiting out
-  // its wrong tokens: the same.
+  // request while keys are required: its body could be 64 MiB the server has no use for. A wrong token, or an address
+  // waiting out its wrong tokens: the same.
   std::optional<ApiError> refused_from_head(Conn& c, const http::Request& req) {
     c.bearer_judged = true;
-    if (std::optional<ApiError> wait = bearer_backoff(c, req)) return wait;
+    if (std::optional<ApiError> refused = bearer_backoff(c, req)) return refused;
     if (!keys_admit(c, req)) return key_refusal();
     return std::nullopt;
   }
 
   // Wrong bearer tokens where a bearer decides what a request may do: past the backoff's free tries, an address's
   // next tries wait (429 with Retry-After) and are not judged, so the admin token and the API keys cannot be guessed
-  // at line rate (util/failure_backoff.hpp). A right token starts the address over. Once per request, from its head.
+  // at line rate (util/failure_backoff.hpp). A right token starts the address over; a wrong one that counts is
+  // refused (401). Once per request, from its head.
   std::optional<ApiError> bearer_backoff(const Conn& c, const http::Request& req) {
     const std::string_view bearer = bearer_of(req);
     if (bearer.empty() || !bearer_decides(req)) return std::nullopt;
@@ -1390,8 +1391,18 @@ struct Server::Impl final : core::EventSink {
       return e;
     }
     if (admin_token_ok(req) || keys.name_of(bearer).has_value()) bearer_failures.forget(client);
-    else if (wrong_bearer_counts(c, req)) bearer_failures.note_failure(client, now);
+    else if (wrong_bearer_counts(c, req)) {
+      bearer_failures.note_failure(client, now);
+      return wrong_bearer_refusal();
+    }
     return std::nullopt;
+  }
+  // A wrong bearer that counted is refused wherever it was sent. The events stream would otherwise serve it as a
+  // caller without a token, and a client holding a stale token (a console that adopted a server started with another
+  // one) would never learn it and keep adding wrong tokens against its address.
+  static ApiError wrong_bearer_refusal() {
+    return {401, "The bearer token is neither this server's admin token (XEN_ADMIN_TOKEN) nor an API key that is on. Send the right one, or no Authorization header where none is needed.",
+            "AuthenticationError"};
   }
   // Whether a wrong bearer cost the request something: a key path with keys required refuses it (loopback callers
   // too); elsewhere only a caller that is not an admin without it. A program of this machine that sends a stale token

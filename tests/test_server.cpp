@@ -6388,6 +6388,20 @@ void test_bearer_backoff(const std::string &tokdir) {
     const int direct = raw_call(port, "GET", "/xenithium/v1/requests", right).status;
     expect(relayed == 429 && direct == 200, "bearer backoff: wrong tokens a proxy on this machine relayed make its clients wait, not direct callers (" +
                                                 std::to_string(relayed) + ", " + std::to_string(direct) + ")");
+    // The events stream refuses a wrong token instead of serving it as a caller without one, so a client holding a
+    // stale token learns it at once rather than adding wrong tokens against its address with every reconnect. Only
+    // the head is read: a stream that is served keeps ticking.
+    const auto events_status = [&](const std::string &headers) {
+      const int fd = raw_connect(port);
+      raw_send(fd, "GET /xenithium/v1/events HTTP/1.1\r\nHost: 127.0.0.1\r\n" + headers + "\r\n");
+      const std::string head = read_within(fd, 2000);
+      ::close(fd);
+      return head.starts_with("HTTP/1.1 ") ? std::atoi(head.c_str() + 9) : 0;
+    };
+    const int events_wrong = events_status(wrong);
+    const int events_none = events_status({});
+    expect(events_wrong == 401 && events_none == 200, "bearer backoff: a wrong token on the events stream gets 401, no token the stream (" +
+                                                          std::to_string(events_wrong) + ", " + std::to_string(events_none) + ")");
   }
   {
     const std::filesystem::path file = std::filesystem::path(tokdir) / "keys-backoff.json";

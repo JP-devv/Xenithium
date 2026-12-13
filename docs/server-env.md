@@ -111,7 +111,8 @@ Without `require`, an unknown or disabled key is ignored and the client is known
 rights.
 
 Wrong tokens slow their sender down. A wrong admin token on `requests`, `drain` or `events` from a client that is not
-an admin without it, or (with keys required) a wrong key on a path that needs one, counts against the client's address.
+an admin without it, or (with keys required) a wrong key on a path that needs one, gets 401 (on `events` too, which
+serves a client without a token) and counts against the client's address.
 After 5, each next try waits one second more than the last, up to 30 s: meanwhile a request that carries a bearer gets
 HTTP 429 with `Retry-After`, the right token or key included, as soon as its headers are read. A right token starts the
 address over; an address is forgotten 10 minutes after its last wrong token. Behind a reverse proxy every client has
