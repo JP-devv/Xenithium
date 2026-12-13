@@ -2310,8 +2310,17 @@ struct Server::Impl final : core::EventSink {
         const auto client_left = [&](const std::string& part) {
           return send_error({400, part + ": not read, the client closed its connection", "BadRequestError", "messages"});
         };
+        // One deadline for all of the request's media work (Config::media_work): checked before each part, and the
+        // video tools stop at it.
+        const auto media_deadline = std::chrono::steady_clock::now() + cfg.media_work;
+        const auto out_of_time = [&](const std::string& part) {
+          return send_error({400, part + ": not read, the request's images and videos took longer than the " + std::to_string(cfg.media_work.count()) +
+                                      " s the server gives one request's media; send fewer or smaller ones",
+                             "BadRequestError", "messages"});
+        };
         for (size_t k = 0; k < image_urls.size(); ++k) {
           if (p.abandoned) return client_left("image " + std::to_string(k + 1));
+          if (std::chrono::steady_clock::now() >= media_deadline) return out_of_time("image " + std::to_string(k + 1));
           std::string bytes, ierr;
           util::ImageHostMs host;
           const auto fetch_t0 = std::chrono::steady_clock::now();
@@ -2333,12 +2342,13 @@ struct Server::Impl final : core::EventSink {
         std::vector<std::vector<int32_t>> vids;
         for (size_t k = 0; k < video_urls.size(); ++k) {
           if (p.abandoned) return client_left("video " + std::to_string(k + 1));
+          if (std::chrono::steady_clock::now() >= media_deadline) return out_of_time("video " + std::to_string(k + 1));
           std::string bytes, verr;
           if (!util::load_media_url(*video_urls[k], cfg.fetch, fetch_budget, bytes, verr)) return send_error({400, "video " + std::to_string(k + 1) + ": " + verr, "BadRequestError", "messages"});
           std::vector<server::MediaHook::Tokens> frames;
           std::vector<std::string> stamps;
           int status = 400;
-          if (!cfg.media->add_video(bytes, frames, stamps, status, verr))
+          if (!cfg.media->add_video(bytes, media_deadline, frames, stamps, status, verr))
             return send_error({status, "video " + std::to_string(k + 1) + ": " + verr, status == 503 ? "ServiceUnavailableError" : "BadRequestError", "messages"});
           long long frame_tokens = 0;
           for (const server::MediaHook::Tokens& f : frames) frame_tokens += f.count;

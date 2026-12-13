@@ -3481,12 +3481,15 @@ struct FakeMedia final : xenithium::server::MediaHook {
   // a video = 2 frames of 3 ids each, with their timestamps
   int32_t vpad = -1, vs = -1, ve = -1;
   size_t video_bytes = 0;
-  bool add_video(const std::string &bytes, std::vector<Tokens> &frames, std::vector<std::string> &stamps, int &status, std::string &err) override {
+  std::chrono::steady_clock::time_point video_deadline{};  // the deadline the server gave the last video
+  bool add_video(const std::string &bytes, std::chrono::steady_clock::time_point deadline, std::vector<Tokens> &frames, std::vector<std::string> &stamps,
+                 int &status, std::string &err) override {
     if (bytes.size() < 4) {
       status = 400, err = "not a video";
       return false;
     }
     video_bytes = bytes.size();
+    video_deadline = deadline;
     for (int f = 0; f < 2; ++f) {
       Tokens t;
       t.base = next, t.count = 3;
@@ -3680,6 +3683,9 @@ void test_images(const std::string &tokdir) {
     const bool has = std::search(g.begin(), g.end(), want.begin(), want.end()) != g.end();
     expect(st2 == 200 && has && media.video_bytes == 16 && std::count(g.begin(), g.end(), media.vpad) == 0,
            "server: a video_url part -> the frames' timestamps and ids between the template's vision markers (" + std::to_string(st2) + ")");
+    const auto video_time_left = media.video_deadline - std::chrono::steady_clock::now();
+    expect(video_time_left > std::chrono::seconds(0) && video_time_left <= xenithium::server::Config{}.media_work,
+           "server: the video hook gets the request's media deadline, within media_work of the request");
     int st3 = 0;
     post(r.base + "/v1/chat/completions", body("{\"type\":\"video_url\",\"video_url\":{\"url\":\"data:video/mp4;base64,AAAA\"}}"), &st3);
     expect(st3 == 400, "server: a video the hook refuses gets 400 (" + std::to_string(st3) + ")");
@@ -3777,13 +3783,8 @@ struct HeldMedia final : xenithium::server::MediaHook {
   }
 };
 
-// A client that leaves while its images are prepared stops its media work at the image it is on: the next ones are
-// never fetched, decoded or handed to the vision store.
-void test_media_client_left(const std::string &tokdir) {
-  text::Tokenizer tok;
-  std::string err;
-  if (!tok.load(tokdir, err)) return;
-  const auto chat = text::open_chat_format("qwen38");
+// A stub engine for the media tests: a short scripted answer, two slots.
+core::StubConfig media_stub_config(const text::Tokenizer &tok) {
   core::StubConfig sc;
   sc.model.name = "test-model";
   sc.model.max_model_len = 8192;
@@ -3791,34 +3792,78 @@ void test_media_client_left(const std::string &tokdir) {
   sc.eos_ids = {tok.token_id("<|im_end|>")};
   sc.step_ms = 1;
   sc.slots = 2;
-  core::StubEngine stub(sc);
-  HeldMedia media;
-  media.pad = tok.token_id("<|image_pad|>");
-  Running r;
-  start_server(r, stub, tok, chat.get(), 0, {}, 2, &media, kVocab);
+  return sc;
+}
+
+// A chat request whose user message is `images` copies of one small PNG, as data: URLs, sent raw on a new connection
+// (the caller reads or closes it).
+int send_png_request(int port, int images) {
   std::ifstream f(std::string(XENITHIUM_SOURCE_DIR) + "/tests/data/vision/c_rgb.png", std::ios::binary);
   std::stringstream png;
   png << f.rdbuf();
   const std::string part = "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64," + xenithium::util::base64_encode(png.str()) + "\"}}";
-  constexpr int kImages = 5;
   std::string parts;
-  for (int i = 0; i < kImages; ++i) parts += (i ? "," : "") + part;
+  for (int i = 0; i < images; ++i) parts += (i ? "," : "") + part;
   const std::string body = "{\"messages\":[{\"role\":\"user\",\"content\":[" + parts + "]}],\"max_tokens\":4}";
-  const int fd = raw_connect(r.srv->port());
+  const int fd = raw_connect(port);
   raw_send(fd, "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: " +
                    std::to_string(body.size()) + "\r\n\r\n" + body);
+  return fd;
+}
+
+int entered_count(HeldMedia &media) {
+  std::lock_guard<std::mutex> lk(media.mu);
+  return media.entered;
+}
+
+// A client that leaves while its images are prepared stops its media work at the image it is on: the next ones are
+// never fetched, decoded or handed to the vision store.
+void test_media_client_left(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubEngine stub(media_stub_config(tok));
+  HeldMedia media;
+  media.pad = tok.token_id("<|image_pad|>");
+  Running r;
+  start_server(r, stub, tok, chat.get(), 0, {}, 2, &media, kVocab);
+  constexpr int kImages = 5;
+  const int fd = send_png_request(r.srv->port(), kImages);
   const bool in_media = media.wait_entered(1, std::chrono::seconds(5));
   ::close(fd);
   std::this_thread::sleep_for(std::chrono::milliseconds(300));  // the server sees the close
   media.release();
   std::this_thread::sleep_for(std::chrono::milliseconds(500));
-  int entered = 0;
-  {
-    std::lock_guard<std::mutex> lk(media.mu);
-    entered = media.entered;
-  }
+  const int entered = entered_count(media);
   expect(in_media && entered == 1, "server: a client that leaves during its first image stops the rest (" + std::to_string(entered) + " of " +
                                        std::to_string(kImages) + " images reached the vision store)");
+}
+
+// One request's media work has one deadline (Config::media_work): a request whose first image outlasts it gets 400
+// naming the limit before its next image is decoded, so many parts cannot hold a media lane for hours.
+void test_media_deadline(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubEngine stub(media_stub_config(tok));
+  HeldMedia media;
+  media.pad = tok.token_id("<|image_pad|>");
+  Running r;
+  constexpr std::chrono::seconds kMediaWork{1};
+  start_server(r, stub, tok, chat.get(), 0, {}, 2, &media, kVocab, nullptr, [&](xenithium::server::Config &cfg) { cfg.media_work = kMediaWork; });
+  constexpr int kImages = 5;
+  const int fd = send_png_request(r.srv->port(), kImages);
+  const bool in_media = media.wait_entered(1, std::chrono::seconds(5));
+  std::this_thread::sleep_for(kMediaWork + std::chrono::milliseconds(200));  // the first image outlasts the request's media time
+  media.release();
+  const std::string answer = read_within(fd, 3000);  // a short answer: one read
+  ::close(fd);
+  const int entered = entered_count(media);
+  expect(in_media && answer.starts_with("HTTP/1.1 400") && answer.find("took longer than the 1 s") != std::string::npos && entered == 1,
+         "server: a request's media work past its deadline gets 400 before the next image (" + std::to_string(entered) + " of " +
+             std::to_string(kImages) + " images reached the vision store; '" + answer.substr(0, 12) + "')");
 }
 
 // Requests with images or videos run on all prepare threads but one, so slow media work never holds every thread:
@@ -6870,6 +6915,7 @@ int main() {
   test_bearer_backoff(dir);
   test_queue_auto(dir);
   test_media_client_left(dir);
+  test_media_deadline(dir);
   test_api_keys(dir);
   test_trace(dir);
   test_sse_keepalive(dir);

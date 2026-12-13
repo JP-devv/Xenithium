@@ -203,12 +203,17 @@ class VisionHook final : public server::MediaHook {
   // at the server's image size (frames larger than XEN_VISION_MAX_PIXELS would not fit the tower's scratch): the budget
   // is min(XEN_VIDEO_MAX_PIXELS, frames x the image cap), the video processor's own sizing whenever a frame stays under
   // the image cap.
-  bool add_video(const std::string &bytes, std::vector<Tokens> &frames, std::vector<std::string> &stamps, int &status, std::string &err) override {
+  bool add_video(const std::string &bytes, std::chrono::steady_clock::time_point deadline, std::vector<Tokens> &frames, std::vector<std::string> &stamps,
+                 int &status, std::string &err) override {
     status = 400;
     if (!video_) return err = why_, false;
     const model::VisionConfig &vc = st_.config();
+    // What is left of the request's media work, for the next tool run; none left: the video is not read.
+    const auto seconds_left = [&] { return std::chrono::duration<double>(deadline - std::chrono::steady_clock::now()).count(); };
+    const auto out_of_time = [&] { return err = "not read: the request's media work reached its time limit", false; };
     util::VideoInfo vi;
-    if (!util::probe_video(bytes, tools_, kVideoTimeoutS, vi, err)) return false;
+    if (seconds_left() <= 0) return out_of_time();
+    if (!util::probe_video(bytes, tools_, seconds_left(), vi, err)) return false;
     int H = vi.height, W = vi.width;
     if (vi.rotation % 180 == 90) std::swap(H, W);
     std::vector<int64_t> idx = model::video_frame_indices(vi.total_frames, vi.fps, video_fps_, vc.video_min_frames, vc.video_max_frames);
@@ -224,7 +229,8 @@ class VisionHook final : public server::MediaHook {
       rs.clear();
       size_t got = 0;
       bool size_bad = false;
-      if (!util::decode_video_frames(bytes, tools_, idx, kVideoTimeoutS,
+      if (seconds_left() <= 0) return out_of_time();
+      if (!util::decode_video_frames(bytes, tools_, idx, seconds_left(),
                                      [&](size_t, util::Image &&im) {
                                        if (im.w != W || im.h != H) return !(size_bad = true);
                                        rs.emplace_back();
@@ -298,7 +304,6 @@ class VisionHook final : public server::MediaHook {
   }
 
  private:
-  static constexpr double kVideoTimeoutS = 300;  // probe or decode of one video
   arch::VisionStore &st_;
   int64_t video_max_pixels_ = 0;
   double video_fps_ = 2;

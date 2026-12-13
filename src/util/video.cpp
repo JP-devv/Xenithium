@@ -66,7 +66,8 @@ std::vector<std::string> input_allow_lists() {
 
 // What one tool run may use besides the wall-clock deadline. Data: a 7680 x 4320 HEVC clip decodes at 2.1 GB peak
 // resident on 32 threads and passes under a 3 GiB data limit (measured, ffmpeg 9.0.1); 4 GiB leaves headroom. CPU: two
-// cores over a whole 300 s video deadline, far past a full download's decode (4K h264 costs ~15 ms of CPU a frame).
+// cores over the five minutes the server gives a request's media work, far past a full download's decode (4K h264 costs
+// ~15 ms of CPU a frame).
 constexpr long long kToolDataKiB = 4ll << 20;
 constexpr long long kToolCpuS = 600;
 // The limits are set by /bin/sh's ulimit, which then execs the tool: set in the child before the tool runs (a limit
@@ -415,7 +416,7 @@ bool decode_video_frames(const std::string &bytes, const VideoTools &tools, cons
              return !bad && !stop;
            },
            tail, ok, err)) {
-    if (err.find("deadline") != std::string::npos) err = "decoding the video took longer than " + std::to_string(static_cast<int>(timeout_s)) + " s";
+    if (err.find("deadline") != std::string::npos) err = "decoding the video did not finish in the " + std::to_string(static_cast<int>(timeout_s)) + " s it was given";
     return false;
   }
   if (bad) return err = "the video decoder wrote an unexpected frame format", false;

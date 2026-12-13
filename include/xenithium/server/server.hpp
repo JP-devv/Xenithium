@@ -22,6 +22,7 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -61,11 +62,12 @@ class MediaHook {
   virtual int64_t max_pixels() const = 0;  // the cap a larger image is scaled down to
   // Video input. A video file's bytes -> one Tokens per temporal patch (two frames) and the text shown before
   // each ("<1.5 seconds>"); the template prints one video placeholder token (video_token) per video, which the server
-  // replaces by, per frame, the timestamp's tokens, <|vision_start|>, the frame's ids, <|vision_end|>.
+  // replaces by, per frame, the timestamp's tokens, <|vision_start|>, the frame's ids, <|vision_end|>. `deadline`: the
+  // end of the request's media work (Config::media_work); the hook's tools stop there.
   // false + err as add_image; a hook without video support answers 400 with its reason.
-  virtual bool add_video(const std::string &bytes, std::vector<Tokens> &frames, std::vector<std::string> &stamps, int &status,
-                         std::string &err) {
-    (void)bytes, (void)frames, (void)stamps;
+  virtual bool add_video(const std::string &bytes, std::chrono::steady_clock::time_point deadline, std::vector<Tokens> &frames,
+                         std::vector<std::string> &stamps, int &status, std::string &err) {
+    (void)bytes, (void)deadline, (void)frames, (void)stamps;
     status = 400;
     err = "video input is not supported by this server";
     return false;
@@ -169,6 +171,11 @@ struct Config {
   int prepare_threads = 2;
   // Image input (nullptr = text only: image parts answer 400).
   MediaHook* media = nullptr;
+  // How long one request's media work may take together: every image's decode and the video tools' runs (downloads
+  // draw on their own budget, fetch.timeout_s). Each part bounds its own work, but a body may carry many parts; past
+  // this the request gets 400 before its next part and the video tools stop, so one request cannot hold a media lane
+  // for hours. Five minutes: the deadline one video's probe or frame decode had on its own.
+  std::chrono::seconds media_work{std::chrono::minutes(5)};
   // How media URLs are loaded (data: always; http(s) fetched unless fetch.enabled is false).
   util::FetchOptions fetch;
   // The cards the model runs on, in rank order, and its tensor-parallel width (GET /v1/models; empty / 0 = not
