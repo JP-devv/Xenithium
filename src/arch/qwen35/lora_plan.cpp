@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -63,7 +64,13 @@ LoraPlacement place(const Config &cfg, LoraSlot slot, int cards) {
 }
 
 bool attention_slot(LoraSlot s) { return s == LoraSlot::q || s == LoraSlot::k || s == LoraSlot::v || s == LoraSlot::o; }
-bool gdn_slot(LoraSlot s) { return s >= LoraSlot::gdn_q; }
+constexpr std::array kGdnSlots = {LoraSlot::gdn_q, LoraSlot::gdn_k, LoraSlot::gdn_v, LoraSlot::gdn_out, LoraSlot::gdn_a, LoraSlot::gdn_b};
+bool gdn_slot(LoraSlot s) { return std::ranges::find(kGdnSlots, s) != kGdnSlots.end(); }
+
+// The slots one adapter target is placed as: in_proj_qkv (named by gdn_q in kSlots) as its q | k | v sections, any other
+// module as its own slot.
+constexpr std::array kQkvSections = {LoraSlot::gdn_q, LoraSlot::gdn_k, LoraSlot::gdn_v};
+std::span<const LoraSlot> placed_slots(const LoraSlot &named) { return named == LoraSlot::gdn_q ? std::span<const LoraSlot>(kQkvSections) : std::span(&named, 1); }
 
 }  // namespace
 
@@ -112,11 +119,11 @@ LoraPlan lora_plan(const Config &cfg, const model::Adapter &adapter, int cards) 
     if (gdn_slot(name->slot) && (full || cfg.lin_v_heads < 1))
       fail(*t.a, "layer " + std::to_string(t.layer) + " is not a Gated DeltaNet layer (it has no " + t.module + ")");
     // in_proj_qkv: one A / B pair, placed as its q | k | v sections (B holds all three: 2 key widths + the value width)
-    const bool qkv = name->slot == LoraSlot::gdn_q;
-    const int in = place(cfg, name->slot, cards).in, b_out = qkv ? cfg.lin_qkv() : place(cfg, name->slot, cards).out;
-    if (t.a->dim(1) != in) fail(*t.a, "has " + std::to_string(t.a->dim(1)) + " input columns, the base " + t.module + " has " + std::to_string(in));
+    const LoraPlacement named = place(cfg, name->slot, cards);
+    const int b_out = name->slot == LoraSlot::gdn_q ? cfg.lin_qkv() : named.out;
+    if (t.a->dim(1) != named.in) fail(*t.a, "has " + std::to_string(t.a->dim(1)) + " input columns, the base " + t.module + " has " + std::to_string(named.in));
     if (t.b->dim(0) != b_out) fail(*t.b, "has " + std::to_string(t.b->dim(0)) + " output rows, the base " + t.module + " has " + std::to_string(b_out));
-    for (const LoraSlot slot : qkv ? std::vector<LoraSlot>{LoraSlot::gdn_q, LoraSlot::gdn_k, LoraSlot::gdn_v} : std::vector<LoraSlot>{name->slot}) {
+    for (const LoraSlot slot : placed_slots(name->slot)) {
       LoraPlacement p = place(cfg, slot, cards);
       p.layer = t.layer, p.a = t.a, p.b = t.b;
       // a merged slot splits by value head (no GEMM tile); an applied one in whole 16-column tiles
