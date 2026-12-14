@@ -82,8 +82,9 @@ Example: a projection the qwen35 runtime refuses today.
    `include/xenithium/arch/qwen35/lora_plan.hpp`. No fp32 output before the consumer (a fused epilogue, a
    quantized-only path) means the unfused path of rule 6, or the module cannot be supported yet: say so, do not
    approximate. A small matrix a kernel reads raw as bf16 (the GDN's `in_proj_a` / `in_proj_b`) can take its delta
-   merged into a per-layer copy at load (`LoraPlacement::merged`, `LoraSet::merge_gdn_ab`): exact up to the copy's one
-   bf16 rounding, and its bytes are the copy's.
+   merged into a per-layer copy at load (`LoraPlacement::merged`, `LoraSet::merge_gdn_ab`); its bytes are the copy's.
+   The copy's one bf16 rounding is half a unit of the weight, not of the delta, so a small delta loses part of itself
+   (8 % of it on a measured adapter, `docs/lora.md`): measure that on a real adapter before choosing a merge.
 2. **Give the owner its deltas.** Add a `LoraModule` to the owner's struct beside its weights (`GqaLora`,
    `GdnLora`, `MlpLora`), or a new struct of the same form (modules + `LoraScratch *scratch`) for a new owner, reached through
    a `const ...Lora *lora = nullptr` on the weights struct.
