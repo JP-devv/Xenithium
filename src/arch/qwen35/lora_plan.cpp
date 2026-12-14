@@ -19,13 +19,18 @@ struct SlotName {
   std::string_view module;
   LoraSlot slot;
 };
-constexpr std::array<SlotName, 7> kSlots = {{{"self_attn.q_proj", LoraSlot::q},
-                                             {"self_attn.k_proj", LoraSlot::k},
-                                             {"self_attn.v_proj", LoraSlot::v},
-                                             {"self_attn.o_proj", LoraSlot::o},
-                                             {"mlp.gate_proj", LoraSlot::gate},
-                                             {"mlp.up_proj", LoraSlot::up},
-                                             {"mlp.down_proj", LoraSlot::down}}};
+// (in_proj_qkv names its first section's slot: the target is placed as gdn_q, gdn_k and gdn_v)
+constexpr std::array<SlotName, 11> kSlots = {{{"self_attn.q_proj", LoraSlot::q},
+                                              {"self_attn.k_proj", LoraSlot::k},
+                                              {"self_attn.v_proj", LoraSlot::v},
+                                              {"self_attn.o_proj", LoraSlot::o},
+                                              {"mlp.gate_proj", LoraSlot::gate},
+                                              {"mlp.up_proj", LoraSlot::up},
+                                              {"mlp.down_proj", LoraSlot::down},
+                                              {"linear_attn.in_proj_qkv", LoraSlot::gdn_q},
+                                              {"linear_attn.out_proj", LoraSlot::gdn_out},
+                                              {"linear_attn.in_proj_a", LoraSlot::gdn_a},
+                                              {"linear_attn.in_proj_b", LoraSlot::gdn_b}}};
 
 [[noreturn]] void fail(const model::TensorInfo &t, const std::string &what) { throw std::runtime_error("lora adapter: " + t.name + ": " + what); }
 
@@ -33,6 +38,7 @@ constexpr std::array<SlotName, 7> kSlots = {{{"self_attn.q_proj", LoraSlot::q},
 LoraPlacement place(const Config &cfg, LoraSlot slot, int cards) {
   const int q_n = cfg.q_heads * (cfg.attn_output_gate ? 2 : 1) * cfg.head_dim;  // query | gate of every head
   const int kv_n = cfg.kv_heads * cfg.head_dim;
+  const int lk = cfg.lin_k_heads * cfg.lin_k_dim, lv = cfg.lin_v_heads * cfg.lin_v_dim;  // the GDN's q / k and v sections
   LoraPlacement p;
   p.slot = slot;
   switch (slot) {
@@ -43,6 +49,13 @@ LoraPlacement place(const Config &cfg, LoraSlot slot, int cards) {
     case LoraSlot::gate: p.by_rows = true, p.in = cfg.hidden, p.out = cfg.inter, p.out_off = 0; break;
     case LoraSlot::up: p.by_rows = true, p.in = cfg.hidden, p.out = cfg.inter, p.out_off = cfg.inter / cards; break;
     case LoraSlot::down: p.by_rows = false, p.in = cfg.inter, p.out = cfg.hidden, p.out_off = 0; break;
+    // the card's GDN projection row is [q | k | v | z] of its heads: each section starts at its share of the ones before
+    case LoraSlot::gdn_q: p.by_rows = true, p.in = cfg.hidden, p.out = lk, p.out_off = 0, p.b_row0 = 0; break;
+    case LoraSlot::gdn_k: p.by_rows = true, p.in = cfg.hidden, p.out = lk, p.out_off = lk / cards, p.b_row0 = lk; break;
+    case LoraSlot::gdn_v: p.by_rows = true, p.in = cfg.hidden, p.out = lv, p.out_off = 2 * (lk / cards), p.b_row0 = 2 * lk; break;
+    case LoraSlot::gdn_out: p.by_rows = false, p.in = lv, p.out = cfg.hidden, p.out_off = 0; break;
+    case LoraSlot::gdn_a:
+    case LoraSlot::gdn_b: p.by_rows = true, p.in = cfg.hidden, p.out = cfg.lin_v_heads, p.out_off = 0, p.merged = true; break;
   }
   p.k = p.by_rows ? p.in : p.in / cards;
   p.n = p.by_rows ? p.out / cards : p.out;
@@ -50,18 +63,25 @@ LoraPlacement place(const Config &cfg, LoraSlot slot, int cards) {
 }
 
 bool attention_slot(LoraSlot s) { return s == LoraSlot::q || s == LoraSlot::k || s == LoraSlot::v || s == LoraSlot::o; }
+bool gdn_slot(LoraSlot s) { return s >= LoraSlot::gdn_q; }
 
 }  // namespace
 
+size_t LoraPlan::targets() const {
+  return static_cast<size_t>(std::count_if(at.begin(), at.end(), [](const LoraPlacement &p) { return p.slot != LoraSlot::gdn_k && p.slot != LoraSlot::gdn_v; }));
+}
+
 int LoraPlan::n_max() const {
   int n = 0;
-  for (const LoraPlacement &p : at) n = std::max(n, p.n);
+  for (const LoraPlacement &p : at)
+    if (!p.merged) n = std::max(n, p.n);
   return n;
 }
 
 size_t LoraPlan::weight_bytes() const {
   size_t bytes = 0;
-  for (const LoraPlacement &p : at) bytes += (static_cast<size_t>(rank16) * p.k + static_cast<size_t>(p.n) * rank16) * 2;
+  for (const LoraPlacement &p : at)  // the packed A and B, or the merged copy of the card's base rows (bf16)
+    bytes += (p.merged ? static_cast<size_t>(p.n) * p.k : static_cast<size_t>(rank16) * p.k + static_cast<size_t>(p.n) * rank16) * 2;
   return bytes;
 }
 
@@ -83,17 +103,27 @@ LoraPlan lora_plan(const Config &cfg, const model::Adapter &adapter, int cards) 
   for (const model::LoraTarget &t : adapter.targets()) {
     const auto name = std::find_if(kSlots.begin(), kSlots.end(), [&](const SlotName &s) { return s.module == t.module; });
     if (name == kSlots.end())
-      fail(*t.a, "module " + t.module + " has no adapter path in this runtime (self_attn.{q,k,v,o}_proj and mlp.{gate,up,down}_proj do)");
+      fail(*t.a, "module " + t.module +
+                     " has no adapter path in this runtime (self_attn.{q,k,v,o}_proj, mlp.{gate,up,down}_proj and linear_attn.{in_proj_qkv,out_proj,in_proj_a,in_proj_b} do)");
     if (t.layer >= cfg.layers) fail(*t.a, "layer " + std::to_string(t.layer) + " is past the model's " + std::to_string(cfg.layers) + " layers");
-    if (attention_slot(name->slot) && !cfg.full_attention[static_cast<size_t>(t.layer)])
+    const bool full = cfg.full_attention[static_cast<size_t>(t.layer)];
+    if (attention_slot(name->slot) && !full)
       fail(*t.a, "layer " + std::to_string(t.layer) + " is not a full-attention layer (it has no " + t.module + ")");
-    LoraPlacement p = place(cfg, name->slot, cards);
-    p.layer = t.layer, p.a = t.a, p.b = t.b;
-    if (t.a->dim(1) != p.in) fail(*t.a, "has " + std::to_string(t.a->dim(1)) + " input columns, the base " + t.module + " has " + std::to_string(p.in));
-    if (t.b->dim(0) != p.out) fail(*t.b, "has " + std::to_string(t.b->dim(0)) + " output rows, the base " + t.module + " has " + std::to_string(p.out));
-    if ((p.by_rows ? p.out : p.in) % cards || p.k % kTile || p.n % kTile)
-      fail(*t.a, "its slice on " + std::to_string(cards) + " card(s) is not a whole number of 16-column tiles");
-    plan.at.push_back(p);
+    if (gdn_slot(name->slot) && (full || cfg.lin_v_heads < 1))
+      fail(*t.a, "layer " + std::to_string(t.layer) + " is not a Gated DeltaNet layer (it has no " + t.module + ")");
+    // in_proj_qkv: one A / B pair, placed as its q | k | v sections (B holds all three: 2 key widths + the value width)
+    const bool qkv = name->slot == LoraSlot::gdn_q;
+    const int in = place(cfg, name->slot, cards).in, b_out = qkv ? cfg.lin_qkv() : place(cfg, name->slot, cards).out;
+    if (t.a->dim(1) != in) fail(*t.a, "has " + std::to_string(t.a->dim(1)) + " input columns, the base " + t.module + " has " + std::to_string(in));
+    if (t.b->dim(0) != b_out) fail(*t.b, "has " + std::to_string(t.b->dim(0)) + " output rows, the base " + t.module + " has " + std::to_string(b_out));
+    for (const LoraSlot slot : qkv ? std::vector<LoraSlot>{LoraSlot::gdn_q, LoraSlot::gdn_k, LoraSlot::gdn_v} : std::vector<LoraSlot>{name->slot}) {
+      LoraPlacement p = place(cfg, slot, cards);
+      p.layer = t.layer, p.a = t.a, p.b = t.b;
+      // a merged slot splits by value head (no GEMM tile); an applied one in whole 16-column tiles
+      if ((p.by_rows ? p.out : p.in) % cards || (!p.merged && (p.k % kTile || p.n % kTile)))
+        fail(*t.a, "its slice on " + std::to_string(cards) + " card(s) is not a whole number of " + (p.merged ? "value heads" : "16-column tiles"));
+      plan.at.push_back(p);
+    }
   }
   // by layer, then slot: the order the loader packs and the order a layer applies them
   std::stable_sort(plan.at.begin(), plan.at.end(),

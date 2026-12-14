@@ -32,16 +32,35 @@ The base named there is the adapter's `base_model_name_or_path`: it must be the 
 from. The engine does not check that for you, and an adapter trained on another fine-tune of the same family loads
 and gives wrong replies.
 
-A published rank-32 adapter of Qwen3.8-27B that exercises every supported module is
+A published rank-32 adapter of Qwen3.8-27B that exercises every attention and MLP module is
 [`muni501/Qwen3.8-27B-hermes-r32-lora`](https://huggingface.co/muni501/Qwen3.8-27B-hermes-r32-lora) (Apache-2.0, 638 MB,
-512 F32 tensors: q / k / v / o on the 16 full-attention layers, gate / up / down on all 64).
+512 F32 tensors: q / k / v / o on the 16 full-attention layers, gate / up / down on all 64). An adapter trained with
+PEFT's `all-linear` on this model also targets the Gated DeltaNet layers' four projections, which load too.
+
+### The Looped-Qwen adapter as a plain LoRA
+
+[`sliderforthewin/Looped-Qwen3.8-27B`](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) (`v3.1/ckpt_200`)
+is trained to run the core layers 24..39 twice, with a gated workspace between the passes. In that checkpoint the gate
+that carries the first pass into the second is almost closed (tanh of it averages about 0.001), so the second pass
+starts from what the first started from and the adapter's effect is its LoRA. `scripts/lora/looped_qwen_to_lora.py`
+keeps exactly that LoRA (the core LoRA as the second pass runs it, the coda LoRA on layers 40..51) as a plain
+single-pass PEFT adapter, rank 16, on q / k / v / o, up / down and all four Gated DeltaNet projections:
+
+```bash
+python scripts/lora/looped_qwen_to_lora.py v3.1/ckpt_200.safetensors ~/models/looped-qwen-lora
+xenithium-server --lora ~/models/looped-qwen-lora ...
+```
+
+Served this way it runs at one pass's cost and answers like the looped model: on 55 agent tasks (two runs each,
+Hermes sessions with tools) the two score the same and use the same tokens, and the single pass finishes a task 22 %
+sooner.
 
 ## What is supported
 
 | | |
 |---|---|
 | adapter type | plain LoRA (`peft_type` `LORA`), A / B stored as F32 |
-| modules | `self_attn.{q,k,v,o}_proj` on the full-attention layers, `mlp.{gate,up,down}_proj` on every dense MLP |
+| modules | `self_attn.{q,k,v,o}_proj` on the full-attention layers, `linear_attn.{in_proj_qkv,out_proj,in_proj_a,in_proj_b}` on the Gated DeltaNet layers, `mlp.{gate,up,down}_proj` on every dense MLP |
 | rank | any; padded to a multiple of 16 on the cards (the pad is zero) |
 | scale | `lora_alpha / r` |
 
@@ -50,8 +69,9 @@ Refused at start, before the model loads, naming the config key or the tensor:
 - `use_dora`, `use_rslora`, `bias` other than `none`, `lora_bias`, `modules_to_save`, a non-empty `rank_pattern` or
   `alpha_pattern`, `fan_in_fan_out`, `layer_replication`, `trainable_token_indices`;
 - a tensor that is not a `lora_A` / `lora_B` weight of a decoder layer, or is not F32;
-- a module without an adapter path here (a Gated DeltaNet projection, an embedding, the output layer), an attention
-  module on a layer that has none, an A or B whose shape does not match the base Linear;
+- a module without an adapter path here (the Gated DeltaNet's `in_proj_z`, an embedding, the output layer), an
+  attention module on a Gated DeltaNet layer or a Gated DeltaNet module on a full-attention layer, an A or B whose
+  shape does not match the base Linear (`in_proj_qkv`'s B holds all three sections: 2 key widths + the value width);
 - `--lora` on an arch without an adapter path.
 
 The drafters (the MTP layer, DFlash 2, DSpine) are not adapted. Speculative decoding stays exact: every reply is the
@@ -68,7 +88,7 @@ out += scale · B·(A·x)          A [r][in], B [out][r]
 1. `mid = A·x` in fp32, rounded to bf16 **once** (as the engine's activations are).
 2. `delta = B·mid`, a bf16 GEMM with an fp32 sum.
 3. `out += scale·delta`, into the projection's own fp32 output **before** the stage that consumes it (the q / k norms
-   and rotary, SwiGLU, the two-card sum).
+   and rotary, the Gated DeltaNet's conv and recurrence, SwiGLU, the two-card sum).
 
 Both GEMMs run on the engine's dense bf16 bodies: the decode body for a step's rows, the many-row body for a prompt
 chunk.
@@ -79,10 +99,22 @@ With two cards each module follows its base matrix, so no card sends anything it
 |---|---|---|---|---|
 | q, k, v | its rows of q\|k\|v | whole `[r][hidden]` | its output rows `[n / C][r]` | the fp32 q\|k\|v row, at the section's offset |
 | gate, up | its rows of gate\|up | whole `[r][hidden]` | `[inter / C][r]` | the fp32 gate\|up row |
-| o, down | its input columns | its input columns `[r][in / C]` | whole `[hidden][r]` | the fp32 partial, before the two-card sum |
+| GDN `in_proj_qkv` (q, k, v) | its heads' rows of q\|k\|v\|z | whole `[r][hidden]` | its heads' rows of each section `[n / C][r]` | the fp32 q\|k\|v\|z row, at the section's offset |
+| o, down, GDN `out_proj` | its input columns | its input columns `[r][in / C]` | whole `[hidden][r]` | the fp32 partial, before the two-card sum |
+| GDN `in_proj_a`, `in_proj_b` | its value heads' rows `[vh / C][hidden]` | merged | merged | a copy of the card's rows, at load |
 
-The row-split modules compute their own rows' delta from the whole input. The column-split ones add each card's share
-to its partial; the sum the layer already makes adds the shares up.
+The row-split modules compute their own rows' delta from the whole input. `in_proj_qkv` is one A / B pair applied as its
+three sections: the card's row holds the q, k and v of its own heads (then z, which has no adapter path), so each
+section's delta takes B's rows of those heads and lands at the section's offset. The column-split ones add each card's
+share to its partial; the sum the layer already makes adds the shares up.
+
+`in_proj_a` and `in_proj_b` have no fp32 output: the Gated DeltaNet's core reads the two small matrices raw (two dots
+per value head) inside its own kernel. Their delta is merged instead. At load the card's rows of the base matrix are
+copied, each weight becomes `bf16(W + scale·B·A)` (the delta summed in fp32 in rank order, a zero delta keeps the
+weight's bits) and the layer reads the copy. The result is the merged weight, rounded once to bf16 like the
+checkpoint's own; nothing runs for it per step. The copies are booked with the adapter's weights: `[vh / C][hidden]`
+bf16 per matrix and layer on each card (the 27B: 48 value heads by 5,120, 480 KiB on one card, 45 MiB for both
+matrices on all 48 Gated DeltaNet layers; half of it on two).
 
 Two things change on a load with an adapter, and only there:
 
@@ -114,6 +146,20 @@ without it. One greedy workload of short and long requests; the step time is the
 Every drafted token the model checks runs through the deltas too, so the decode cost follows the rows of a step, not
 the tokens of a reply.
 
+With the Gated DeltaNet modules: the Looped-Qwen adapter above (rank 16, 168 matrices on layers 24..51, 84 of them on
+Gated DeltaNet projections; 0.12 GiB per card) on two Arc Pro B60 cards, a Swift Qwen3.8-27B W4A16 checkpoint, 4 slots,
+the DSpine drafter, against the same server without it:
+
+| | two cards |
+|---|---|
+| decode at 6 streams, per request | 79.4 → 93.8 tok/s (step 43.2 → 45.6 ms, 3.41 → 4.27 tokens per step) |
+| prompt reading, a 4,000-token prompt | 3,122 → 2,319 tok/s (−26 %) |
+| prompt reading, a 17,000-token prompt | 2,834 → 2,147 tok/s (−24 %) |
+
+The step costs 5 % more, but this adapter's replies are easier for the drafter to guess, so a request decodes faster
+with it than without. That is the adapter's doing, not the engine's; an adapter that moves the model away from what
+the drafter learned can lower acceptance instead.
+
 llama (Nanbeige4.3-33B, 65,536 context on one card and the shipped 262,144 on two, a synthetic rank-8 adapter on all
 seven projections of its 52 layers): decode step 40.2 → 43.6 ms on one card and 21.7 → 24.0 ms on two; prompt reading
 1,030 → 920 tok/s and 1,960 → 1,660 tok/s; 0.37 and 0.23 GiB per card.
@@ -127,6 +173,10 @@ seven projections of its 52 layers): decode step 40.2 → 43.6 ms on one card an
   does); no trained llama adapter has been served.
 - Which of the paths an adapter load switches moves the bits of a zero-delta adapter was not isolated: the base
   model has not been run on those paths without an adapter.
+- The Gated DeltaNet modules are gated like the others (every card's slice of `in_proj_qkv` and `out_proj` against
+  the host reference, the merged `in_proj_a` / `in_proj_b` against `bf16(W + scale·B·A)`, a zero adapter bit for bit).
+  Served with the Looped-Qwen adapter, greedy replies to 12 short prompts are the same text as a separate engine build
+  that applies the same deltas its own way; their cost is in the second table above.
 
 ## Extending
 

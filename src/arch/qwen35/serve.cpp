@@ -464,7 +464,7 @@ class Backend final : public serve::Backend {
     if (const LoraSet *lora = m.lora())
       std::fprintf(stderr, "server: LoRA adapter %s (base %s): rank %d, scale %g, %zu matrices, %.2f GiB per card; every request runs it\n", lora->name().c_str(),
                    lora->base_model().empty() ? "not named" : lora->base_model().c_str(), lora->plan().rank, static_cast<double>(lora->plan().scale),
-                   lora->plan().at.size(), static_cast<double>(lora->bytes_per_card()) / 1073741824.0);
+                   lora->plan().targets(), static_cast<double>(lora->bytes_per_card()) / 1073741824.0);
     serve::log_rope(m.capacity(), m.config().max_positions, m.yarn_factor(),
                     arch_ == "flint" ? "its rotary layers attend within a window, its full-attention layers have no rotary" : nullptr, m.rope_tiers() > 1);
     if (m.rope_tiers() > 1) {

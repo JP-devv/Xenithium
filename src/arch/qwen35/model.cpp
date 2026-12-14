@@ -581,6 +581,13 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
   if (opt_.prefill_w4_a8)  // the W4A8 prefill's activation scratch (set_prefill_options reserves it late)
     for (int c = 0; c < C; ++c) k::w4a16_pf_a8_reserve(fab.compute(static_cast<size_t>(c)), opt.prefill_chunk, prefill_a8_max_k(cfg_));
   gdn_ = GdnSet::from(*dense_, cfg_, C);
+  if (lora_)  // each GDN layer's in_proj_qkv / out_proj deltas ride its weights; in_proj_a / in_proj_b take theirs merged (the core reads them raw)
+    for (int c = 0; c < C; ++c)
+      for (const int l : gdn_.layers) {
+        k::GdnWeights &w = gdn_.w[static_cast<size_t>(c)][static_cast<size_t>(l)];
+        w.lora = lora_->gdn(c, l);
+        lora_->merge_gdn_ab(c, l, w);
+      }
   if (opt.kv == k::QsaKv::i8v4 && (cfg_.flint || cfg_.llama() || cfg_.head_dim != 256 || cfg_.q_heads / cfg_.kv_heads != 6))
     throw std::invalid_argument("qwen35 model: int8-v4 KV (4-bit V) is built for the dense 27B's attention (6 q heads per kv head, head_dim 256)");
   attn_ = AttnSet::from(*dense_, cfg_, C, opt.kv);
@@ -3370,7 +3377,8 @@ bool Model::pf_step(int layers) {
   auto qsa_xn = [&](int l) { return trained_qsa3_ && trained_qsa_layer_[l] >= 0; };
   // an adapted projection adds its delta from the bf16 xn (kernels::lora_apply): the norm before it writes xn in full,
   // not codes only
-  auto lora_qkv = [&](int l) { return lora_ && lora_->reads_attn_input(l); };
+  // (a GDN layer's input norm writes xn in full anyway, its a / b dots read it; the in_proj_qkv delta reads it too)
+  auto lora_qkv = [&](int l) { return lora_ && (lora_->reads_attn_input(l) || lora_->reads_gdn_input(l)); };
   auto lora_gu = [&](int l) { return lora_ && lora_->reads_mlp_input(l); };
   // The norms on their owner's rows (PfNorm): a norm whose xn feeds only W4A8 GEMMs (attention and dense MLP inputs) runs
   // on each card's own rows and the cards swap the codes (half the norm work, half the bytes of the bf16 sum's back
@@ -3410,6 +3418,7 @@ bool Model::pf_step(int layers) {
         proj = [&](int lo, int hi) {
           k::w4a16_gemm_pf(q, hi - lo, cd.pf_xn + static_cast<size_t>(lo) * H, H, w.qkvz4.w, w.qkvz4.scales, cd.pf_gdn.yq + static_cast<size_t>(lo) * w.qkvz.n,
                            w.qkvz.n, w.qkvz4.n, H);
+          k::gdn_lora_qkv(q, hi - lo, cd.pf_xn + static_cast<size_t>(lo) * H, w, cd.pf_gdn.yq + static_cast<size_t>(lo) * w.qkvz.n);
         };
       }
       // an attention layer's xn feeds only its q|k|v GEMM (the GDN's a / b dots read the bf16 xn)
@@ -3557,6 +3566,7 @@ bool Model::pf_step(int layers) {
           k::PairRowsWire pw = cd.pf_wire;
           pw.split = split;
           k::w4a16_gemm_pf(q, m, cd.pf_xn, H, w.qkvz4.w, w.qkvz4.scales, cd.pf_gdn.yq, w.qkvz.n, w.qkvz4.n, H);
+          k::gdn_lora_qkv(q, m, cd.pf_xn, w, cd.pf_gdn.yq);
           for (const auto &sg : pf_.segs) {
             const size_t r0 = static_cast<size_t>(sg.row0);
             const k::GdnState g = gdn_view(cd.gdn[l], sg.slot);

@@ -168,7 +168,8 @@ struct ModelOptions {
   DFlashOptions::TreeNoise dflash_tree_noise = DFlashOptions::TreeNoise::off;  // DFlashOptions:tree_noise
   double dflash_tree_temp = 0;  // DFlashOptions:tree_temp (0 = by drafter)
   // A PEFT LoRA adapter from this directory (arch/qwen35/lora.hpp): loaded after the base weights, its deltas added at
-  // the attention layers' q / k / v / o and every dense MLP's gate / up / down, on every request for the load's life.
+  // the attention layers' q / k / v / o, the Gated DeltaNet layers' in_proj_qkv / out_proj (in_proj_a / in_proj_b merged
+  // into the layer's copies) and every dense MLP's gate / up / down, on every request for the load's life.
   // Empty = no adapter: nothing is read, booked or launched for it.
   std::string lora_dir;
   // seg_rows 16 = segments (one sequence's verify) of up to 16 rows: a drafter trained on a block of 16 or more (DSpine
