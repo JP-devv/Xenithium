@@ -49,6 +49,10 @@ class RowReader {
     double mean_ms = 0, max_ms = 0;
   };
   Stats stats() const;  // call between gathers
+  // Reads the whole table into host memory now (the reader threads, 64 MiB reads); every gather after is a memory
+  // copy on the caller. Throws on a short read (the table stays on the drive).
+  void load_to_ram();
+  bool in_ram() const { return !ram_.empty(); }
 
  private:
   void work();
@@ -65,6 +69,7 @@ class RowReader {
   std::vector<std::string> paths_;
   int64_t rows_ = 0;
   size_t row_bytes_ = 0;
+  std::vector<uint8_t> ram_;  // load_to_ram: rows [0, rows_) back to back
 
   std::vector<std::thread> workers_;
   std::mutex mu_;

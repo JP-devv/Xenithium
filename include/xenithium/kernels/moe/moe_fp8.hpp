@@ -4,9 +4,10 @@
 // (decode, bf16 under MoeShape::down_bf16) or bf16 (moe_rows). The blob is fp8_experts.hpp's per-card TP layout.
 //
 // moe_decode and moe_rows call these for the routed slots when MoeShape::fp8; routing, the shared expert, the combine
-// and the wires are the int4 path's launches. One kernel shape per launch: 8-row DPAS blocks (a slot's / segment's rows
-// packed in ascending order, the tail repeating the last row, never stored), no row tiers, no W4A8, no rotation. This
-// build is the quality reference, not the fast path. Host reference: fp8_gate_up_ref / fp8_down_ref (fp8_experts.hpp).
+// and the wires are the int4 path's launches. 8-row DPAS blocks (a slot's / segment's / block's rows packed in ascending
+// order, the tail repeating the last row, never stored), no row tiers, no W4A8, no rotation. moe_rows runs the block
+// kernels when the caller gives the block list, else the segment ones. Host reference: fp8_gate_up_ref / fp8_down_ref
+// (fp8_experts.hpp).
 #pragma once
 
 #include <cstddef>
@@ -31,5 +32,12 @@ sycl::event moe_fp8_down(sycl::queue &q, const MoeShape &s, int shape, int live,
 // moe_rows: gate_up of the segments -> sc.h ([list row][inter_local]); down -> sc.y ([list row][hidden], bf16).
 sycl::event moe_rows_fp8_gate_up(sycl::queue &q, const MoeShape &s, int max_segs, const moe_bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc);
 sycl::event moe_rows_fp8_down(sycl::queue &q, const MoeShape &s, int max_segs, const MoeWeights &w, const MoeRowsScratch &sc);
+
+// moe_rows with the block list (MoeRowsScratch::blk): the same outputs with the same bits, a work-group per block of
+// <= kMoeBlkRows list rows of one expert, each FP8 tile loaded and widened once per block (moe_rows_fp8_blk.cpp).
+// moe_rows_fp8_blk_shape: this card's columns are 16 or 32 tiles in whole 128-k scale groups, hidden a multiple of 256.
+[[nodiscard]] bool moe_rows_fp8_blk_shape(const MoeShape &s);
+sycl::event moe_rows_fp8_gate_up_blk(sycl::queue &q, const MoeShape &s, int max_blks, const moe_bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc);
+sycl::event moe_rows_fp8_down_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeWeights &w, const MoeRowsScratch &sc);
 
 }  // namespace xenithium::kernels

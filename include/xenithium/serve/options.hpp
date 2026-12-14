@@ -47,6 +47,7 @@ struct Options {
   bool graphs = true;
   bool prefill_graphs = false;  // qwen38: prompt calls of fewer than 128 rows replay recorded graphs (--prefill-graphs)
   bool prefill_owner_rows = false;  // qwen38, two cards: prompt calls by owner rows (--prefill-owner-rows)
+  bool ple_ram = false;  // qwen38: the whole n-gram table read into host RAM at load (--ple-ram)
   bool ple_read_ahead = true;  // qwen38: the next prompt call's n-gram table rows read while this one runs (--ple-read-ahead)
 
   // ---- prefill ----
@@ -63,20 +64,22 @@ struct Options {
   std::string prefill_gemm = "onednn";  // onednn | onednn-all | esimd: qwen35 W4A8 prefill GEMMs n >= 6144 (onednn-all: every one) on oneDNN; qwen38 int8 trunk with chunks >= 2048
   std::string prefill_a8_keep;
   std::string prefill_a8_body = "auto";  // auto | slm | direct: qwen35 W4A8 prefill GEMM body
-  std::string prefill_moe = "auto";  // qwen38: auto | w4a8 | w4a16 | w4a16-fast (auto: w4a8 on four cards, else w4a16)
+  std::string prefill_moe = "auto";  // qwen38: auto | w4a8 | w4a16 | w4a16-fast (auto: w4a8 on four cards and where one card's experts run the W4A8 blocks, else w4a16)
   std::string prefill_dense = "w8a8-row";  // qwen38
   // qwen38: simd | xmx, the prompt attention's kernel (ModelOptions::qsa_prefill; xmx: int8-v4 KV at 8 q heads per kv
   // head on a card), and its rows per launch (a multiple of 64)
   std::string qsa_prefill = "simd";
   int qsa_prefill_rows = 64;
   int prefill_cold_stage = 128;  // qwen38
-  int prefill_fetch = 0;        // qwen38 (two cards)
+  int prefill_fetch = -1;       // qwen38: -1 = auto (one card with cold experts), 0 = off, N blobs per layer
   std::string kv_lend = "on";  // qwen38: the KV pool's free pages hold cold experts (on|off)
   int64_t kv_lend_keep = 32768;  // qwen38: KV tokens kept free below the lent pages
   double kv_lend_park_s = 3600;  // qwen38: a parked prefix above the keep is dropped after this long (0 = never)
   std::string kv_lend_pressure = "kv";  // qwen38: kv | lru | idle (core:BatchConfig:lend_pressure)
   double kv_lend_grace_s = 60;  // qwen38: with idle, parked at least this long
   std::string expert_exchange = "on";  // qwen38: the hot experts follow the decode traffic while serving (on|off)
+  int expert_cache = -1;               // qwen38: the decode expert cache in the VRAM left after the warm-up: -1 auto, 0 off, N blobs
+  double expert_cache_keep_gib = 1.0;  // qwen38: VRAM per card the expert cache leaves free
 
   // ---- weights ----
   std::string lm_head = "auto";  // auto | int8 | int4 | int4-rescore
@@ -166,6 +169,7 @@ struct Options {
   int vision = 0;  // load the checkpoint's vision tower (qwen38); 0 = text only
   long long vision_max_pixels = 1048576;  // an image is scaled down to at most this many pixels (~1,024 tokens at 1M)
   int vision_images = 16;  // images of the largest size the image rows hold at once (per card)
+  int vision_profile = 0;  // 1 = the encode's log line splits the tower's time by op kind (a host wait after every op)
   // media URLs (image_url / input_image / video_url): http(s) fetched by the server; data: always
   int media_urls = 1;  // 0 = data: URLs only
   std::string media_domains;  // comma-separated host names a URL may name (empty = any)
@@ -186,7 +190,7 @@ struct Options {
   // ---- serving loop ----
   bool warmup = true;
   int sample_threads = 4;
-  int max_queue = 0;
+  int max_queue = -1;  // server::kMaxQueueAuto: 8 waiting requests per slot
   std::string queue_policy = "fifo";
   double queue_aging_s = 10, queue_timeout_s = 0;
   int idle_timeout_s = 300;
@@ -194,7 +198,8 @@ struct Options {
   std::string cors_origin = "*";
   double log_interval_s = 10;
   // ---- the console's access (GET /xenithium/v1/*, API keys) ----
-  std::string admin_token;    // the bearer token of the admin endpoints (requests log, drain); empty = loopback peers only
+  std::string admin_token;    // the bearer token of the admin endpoints (requests log, drain); empty = loopback callers only
+  bool loopback_admin = true;  // a program of this machine is an admin without the token; false = the token only (a proxy here)
   std::string api_keys_file;  // the API keys file (format xenithium.keys/1); empty = no keys, every request is served
   std::string preset_name;    // the preset the launcher started from, echoed by GET /xenithium/v1/status; empty = none
 };

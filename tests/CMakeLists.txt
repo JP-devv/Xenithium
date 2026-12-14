@@ -18,7 +18,9 @@ xenithium_test(qsa-host LIBS xenithium_pack)
 xenithium_test(ple-host LIBS xenithium_model)
 xenithium_test(eval LIBS xenithium_eval Threads::Threads)
 xenithium_test(tokenizer LIBS xenithium_text)
+target_compile_definitions(xenithium-test-tokenizer PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # tests/data goldens
 xenithium_test(chat LIBS xenithium_text)
+target_compile_definitions(xenithium-test-chat PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # tests/data goldens
 xenithium_test(jinja LIBS xenithium_text)
 target_compile_definitions(xenithium-test-jinja PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(server LIBS xenithium_serve)
@@ -26,6 +28,7 @@ target_compile_definitions(xenithium-test-server PRIVATE XENITHIUM_SOURCE_DIR="$
 xenithium_test(launch TIMEOUT 120 LIBS xenithium_launch)
 target_compile_definitions(xenithium-test-launch PRIVATE XEN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(console TIMEOUT 180 LIBS xenithium_console)  # the web console: router, access, embedded app, engine proxy, event relay, server lifecycle (a stub engine)
+target_compile_definitions(xenithium-test-console PRIVATE XEN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # config/console.example.env
 xenithium_test(console-power TIMEOUT 120 LIBS xenithium_console)  # the console's power and cost: counters (wraparound), split by loop phase, quarter hours, day rollover, energy log, tariff, budget alert (a fake hwmon / RAPL tree)
 xenithium_test(console-keys TIMEOUT 120 LIBS xenithium_console)  # the console's API keys: keys.json the server parses and accepts, names, require / last-key rules, the admin token
 xenithium_test(console-settings TIMEOUT 120 LIBS xenithium_console)  # the console's catalogue, settings files with versions and undo, plan, presets (a stub plan)
@@ -43,13 +46,16 @@ xenithium_test(bench LIBS xenithium_bench)  # the benchmark tool: decoders, corp
 xenithium_test(quant-host LIBS xenithium_quant)
 xenithium_test(route-record LIBS xenithium_model)  # the hot-expert ranking recorded while serving
 xenithium_test(placement LIBS xenithium_model)  # the live expert exchange's policy
+xenithium_test(expert-cache LIBS xenithium_model)  # the decode expert cache's policy
 xenithium_test(moe-cpu-host LIBS xenithium_pack)  # the decode MoE's CPU path (ISAs bit-equal, reference, pool)
 xenithium_test(cards LIBS xenithium_util)  # the Battlemage card table (B70 / B65 / B60 / B50), identification, XEN_EMU_CARD
 xenithium_test(sha256 LIBS xenithium_util)  # SHA-256: the FIPS example digests, split feeds, the constant-time compare
+xenithium_test(backoff LIBS xenithium_util)  # the wrong-token backoff of the console and the server: free tries, growth, cap, memory, client cap
 xenithium_test(memory LIBS xenithium_memory)  # the memory calculator: pools, hot experts, host RAM, findings, JSON, words
 xenithium_test(launch-shapes LIBS xenithium_util)  # the launch-shape choices by launch profile; which shipped W4 launches a B70 packs
-xenithium_test(image LIBS xenithium_util)  # data URLs, the PNG / JPEG decoders vs the reference's pixels
+xenithium_test(image LIBS xenithium_util)  # data URLs, the PNG / JPEG decoders vs the reference's pixels, EXIF offsets, the inflate output cap
 target_compile_definitions(xenithium-test-image PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+xenithium_test(http LIBS xenithium_serve)  # the HTTP request parser: body framing, the body limit near 2^64, Content-Length with chunked
 xenithium_test(fetch LIBS xenithium_util Threads::Threads)  # media URLs (http, https via dlopen'd OpenSSL)
 target_compile_definitions(xenithium-test-fetch PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(video-host LIBS xenithium_model xenithium_text)  # video sampling / sizing / pixels / tokens vs the reference, the ffmpeg frame source
@@ -83,6 +89,7 @@ xenithium_test(moe-aff GPU TIMEOUT 600 LIBS xenithium_kernels)
 xenithium_test(dflash GPU LIBS xenithium_kernels)
 xenithium_test(ple GPU LIBS xenithium_kernels)
 xenithium_test(lora GPU LIBS xenithium_arch)  # LoRA deltas: lora_apply vs the host reference through the loaded adapter, zero-adapter invariance, the guards
+xenithium_test(qwen38-vram GPU LIBS xenithium_arch)  # the one-card fetch's sizing and buffers, the reads histogram's readers (no card needed; the arch library's SYCL headers)
 xenithium_test(wire GPU LIBS xenithium_kernels)  # the two-card sums' bits for every row count and slot width
 xenithium_test(rows16 GPU LIBS xenithium_kernels)  # the 16-row kernel shape keeps every row's bits
 xenithium_test(vision GPU TIMEOUT 900 LIBS xenithium_arch)  # the encoder kernels + the vision tower vs the reference

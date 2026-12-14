@@ -11,8 +11,10 @@
 #include <span>
 #include <sstream>
 #include <string_view>
+#include <tuple>
 
 #include "xenithium/arch/common/vision.hpp"
+#include "xenithium/arch/qwen38/decode_ksplits.hpp"
 #include "xenithium/arch/qwen38/model.hpp"
 #include "xenithium/arch/qwen38/mtp.hpp"
 #include "xenithium/arch/qwen38/settings.hpp"
@@ -24,6 +26,7 @@
 #include "xenithium/arch/qwen38/runtime_vram.hpp"
 #include "xenithium/kernels/gemm/onednn_pf.hpp"
 #include "xenithium/kernels/moe/moe.hpp"
+#include "xenithium/kernels/moe/moe_rows.hpp"
 #include "xenithium/load/dense_layout.hpp"
 #include "xenithium/memory/demand.hpp"
 #include "xenithium/model/arch.hpp"
@@ -50,13 +53,18 @@ int step_rows_cap_of(const serve::Options &o) {
 }
 
 // The prefill experts' form when --prefill-moe is auto. Four cards take W4A8: their block kernels read int8 x and h on
-// s8 x s4 DPAS (prompt read +3.1..3.4 % over w4a16 at 32K-128K, KL to the reference 0.038 against w4a16's 0.047). Two
-// cards keep w4a16: their W4A8 blocks read the prompt at the same speed (the cold experts' reads set the pace there) and
-// change the numerics. One card's W4A8 is the older per-segment form, slower than the W4A16 blocks. FP8 experts have
-// one form, W8A16 (experts_option_conflict refuses the int4 forms).
+// s8 x s4 DPAS (prompt read +3.1..3.4 % over w4a16 at 32K-128K, KL to the reference 0.038 against w4a16's 0.047). One
+// card takes it where the W4A8 block kernels serve its expert columns (Qwen4-35B-A3B's 512: prompt read +9.2 % over the
+// W4A16 blocks at 32K); one card without that shape (Flash-Next's 640 columns) has only the older per-segment W4A8 and
+// keeps w4a16. Two cards keep w4a16: their W4A8 blocks read the prompt at the same speed (the cold experts' reads set the
+// pace there) and change the numerics. FP8 experts have one form, W8A16 (experts_option_conflict refuses the int4 forms).
 std::string_view prefill_moe_of(const serve::Options &o, const Config &c) {
   if (o.prefill_moe != "auto") return o.prefill_moe;
-  return o.tp == 4 && !c.fp8_experts() ? "w4a8" : "w4a16";
+  if (c.fp8_experts()) return "w4a16";
+  kernels::MoeShape card = moe_shape(c, o.tp, true);
+  card.rot = c.w_rotate;
+  const bool a8_blocks = o.tp == 4 || (o.tp == 1 && kernels::moe_rows_blk8_shape(card));
+  return a8_blocks ? "w4a8" : "w4a16";
 }
 
 // --mtp DIR, or self: the MTP layer shipped in the model's own checkpoint (Qwen4: mtp.*, in the target's expert format),
@@ -114,7 +122,8 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.graphs = o.graphs;
   mo.prefill_graphs = o.prefill_graphs;
   mo.prefill_owner_rows_tp2 = o.prefill_owner_rows;
-  mo.ple_read_ahead = o.ple_read_ahead;
+  mo.ple_ram = o.ple_ram;
+  mo.ple_read_ahead = o.ple_read_ahead && !o.ple_ram;  // (in RAM: nothing to read ahead)
   mo.prefill_chunk = o.prefill_chunk > 0 ? o.prefill_chunk : 4096;
   mo.prefill_moe_a8 = prefill_moe_of(o, Config::parse(cfg)) == "w4a8";
   mo.prefill_moe_bias = o.prefill_moe == "w4a16-fast";
@@ -128,9 +137,19 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.prefill_cold_stage = o.prefill_cold_stage;
   mo.prefill_fetch = o.prefill_fetch;
   mo.ple_dir = o.ple_dir;  // --ple-dir: the n-gram table from another folder (empty: the model's)
+  if (o.lm_head == "int4") throw std::invalid_argument("qwen38: --lm-head int4 alone is not served (use int4-rescore)");
+  mo.head_rescore = o.lm_head == "int4-rescore" ? Head::kRescoreTiles : 0;  // auto / int8 = the int8 head
+  // the decode k-split tuning switches (decode_ksplits.hpp: 0 = the kernels' own; a bad value is refused)
+  std::tie(mo.moe_gu_ksplit, mo.moe_dn_ksplit) = parse_decode_ksplits("XEN_MOE_DEC_KS", util::env_text("XEN_MOE_DEC_KS"), "gate_up,down");
+  std::tie(mo.hc_dec_down_ksplit, mo.hc_dec_up_ksplit) = parse_decode_ksplits("XEN_HC_DEC_KS", util::env_text("XEN_HC_DEC_KS"), "down,up");
+  std::tie(mo.gdn_dec_qkvz_ksplit, mo.gdn_dec_out_ksplit) = parse_decode_ksplits("XEN_GDN_DEC_KS", util::env_text("XEN_GDN_DEC_KS"), "qkvz,out");
   mo.kv_lend = o.kv_lend == "on", mo.kv_lend_keep = o.kv_lend_keep;
   mo.exchange = o.expert_exchange == "on";
+  mo.expert_cache = o.expert_cache;  // -1 auto: Model::expert_cache_start after the warm-up
+  mo.expert_cache_keep_gib = o.expert_cache_keep_gib;
+  mo.expert_stats = util::env_flag("XEN_EXPERT_STATS") || util::env_flag("XEN_DEC_PROFILE");  // diagnostics (environment)
   mo.gdn_w4 = o.gdn_w4 == "int4" ? 3 : o.gdn_w4 == "int4-qkvz" ? 1 : 0;
+  mo.gdn_pf_a8 = o.prefill_w4 == "a8";  // the int4 GDN's prompt reads (--prefill-w4 exact / dequant: W4A16)
   mo.threads = o.threads;
   mo.mtp_dir = mtp_dir_of(o);
   // --drafter-model DIR = the DFlash 2 block drafter instead of the MTP layer (with --drafter-defer / --drafter-cut);
@@ -157,8 +176,9 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
     mo.dflash_tree_noise = arch::tree_noise_of(o.drafter_tree_noise);
     mo.dflash_feature = o.drafter_feature == "attention-input" ? DFlashFeature::attention_input : DFlashFeature::stream_mean;
   }
-  // a KV pool shared by the slots; auto = at least min(slots, 4) contexts, each counted at most at the trained
-  // positions, and at least one whole context (past the trained positions the max context runs on YaRN)
+  // a KV pool shared by the slots; auto = min(slots, 4) contexts, each counted at most at the trained positions, and at
+  // least one whole context (past the trained positions the max context runs on YaRN), as its least: grown into the
+  // VRAM every expert leaves, or under it for the step graphs' room (memory::pool_after_experts)
   mo.kv_pool_tokens = o.kv_pool_tokens >= 0 ? o.kv_pool_tokens : serve::shared_pool_auto(o.slots, o.context, Config::parse(cfg).max_positions);
   mo.kv_pool_fill = o.kv_pool_tokens < 0;  // auto: also the VRAM every routed expert leaves (ModelOptions::kv_pool_fill)
   mo.snap_gib = o.prefix_cache ? o.prefix_cache_gib : 0;  // the prefix cache's snapshot store
@@ -179,18 +199,19 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   return mo;
 }
 
-// The expert blobs a load sets aside out of the hot experts' VRAM once some experts stay cold (cold_vram: the sizes the
-// load allocates), with their tables counted as whole blobs of the expert stride.
-int64_t cold_set_aside_blobs(const Config &c, const ModelOptions &mo, int cards, size_t stride) {
-  const ColdVram cv = cold_vram(c, mo, cards);
+// The expert blobs a load sets aside out of the hot experts' VRAM when `cold` experts stay cold before the set-aside
+// (cold_vram: the sizes the load allocates), with their tables counted as whole blobs of the expert stride.
+int64_t cold_set_aside_blobs(const Config &c, const ModelOptions &mo, int cards, size_t stride, int64_t cold) {
+  const ColdVram cv = cold_vram(c, mo, cards, cold);
   return cv.blobs + static_cast<int64_t>((cv.table_bytes + stride - 1) / stride);
 }
 
 // --plan: what a launch takes, before it (memory::Demand; the memory calculator fits it to the cards). An ESTIMATE of the
 // load's own arithmetic, per card:
 //   room    = the card - the weights - the runtime (scratch, states, graphs, staging) - the reserve
-//   KV pool = a number: that many tokens; auto: the room every routed expert leaves (room - all experts), at least
-//             min(slots, 4) contexts of at most the trained length (serve::shared_pool_auto), at most slots x max context
+//   KV pool = a number: that many tokens; auto: memory::pool_after_experts: min(slots, 4) contexts of at most the
+//             trained length (serve::shared_pool_auto) while experts stay cold, else the room every routed expert and
+//             the step graphs leave, at least one context, at most slots x max context
 //   hot     = what the room holds after the pool, at most every expert (a pinned --hot is cut to it)
 // Experts come before the pool: while some stay cold, every pool GiB is ~800 experts read over PCIe, so the auto pool
 // grows past its least only once every expert has its place (TP4 here). Every size the code fixes is the load's own:
@@ -283,13 +304,14 @@ memory::Demand demand(const serve::Options &o, const model::ModelConfig &cfg, st
                  .least_tokens = mo.kv_pool_tokens,
                  // a pool of a set size: the load books it with the rest, the reserve kept free
                  .first_check_keep_gib = o.reserve_gib,
-                 .grown_keep_gib = Model::pool_fill_keep_gib((o.context + kPage - 1) / kPage * kPage)},
+                 .grown_keep_gib = Model::pool_fill_keep_gib((o.context + kPage - 1) / kPage * kPage) + Model::drafter_warm_up_gib(mo)},
           .experts = memory::ExpertDemand{.total = static_cast<int64_t>(c.layers) * c.experts,
                                           .moe_layers = c.layers,
                                           .card_bytes_each = static_cast<double>(stride),
                                           .host_bytes_each = static_cast<double>(stride) * cards,
                                           .pinned_hot = mo.hot >= 0 ? std::optional<int64_t>(mo.hot) : std::nullopt,
-                                          .cold_set_aside = cold_set_aside_blobs(c, mo, cards, stride)},
+                                          .cold_set_aside = [c, mo, cards, stride](int64_t cold) { return cold_set_aside_blobs(c, mo, cards, stride, cold); },
+                                          .keep_gib = Model::drafter_warm_up_gib(mo)},
           .host = {.embed_gib = static_cast<double>(c.vocab) * c.hidden * 2 / G,
                    .prefix_gib = mo.snap_gib,
                    .process_gib = util::kLoadHostOverheadGib,
@@ -332,6 +354,8 @@ class Backend final : public serve::Backend {
     if (ls.onednn_gib > 0)
       std::fprintf(stderr, "server: prefill trunk GEMMs on oneDNN from %d rows per call (--prefill-gemm onednn; %.3f GiB per card of repack slots)\n",
                    mo.prefill_dense_onednn, ls.onednn_gib);
+    if (ls.warm_up_keep_gib > 0)
+      std::fprintf(stderr, "server: %.3f GiB per card kept out of the hot experts for the drafter's warm-up graphs\n", ls.warm_up_keep_gib);
     serve::log_rope(m.capacity(), m.config().max_positions, m.yarn_factor(), nullptr, m.rope_tiers() > 1);
     {
       std::vector<std::pair<int64_t, double>> tiers;
@@ -349,7 +373,8 @@ class Backend final : public serve::Backend {
     std::fprintf(stderr, "server: prompt reads run the experts %.*s (--prefill-moe %s)\n", static_cast<int>(pf_moe.size()), pf_moe.data(),
                  o_.prefill_moe.c_str());
     if (ls.prefill_fetch > 0)  // --prefill-fetch
-      std::fprintf(stderr, "server: prompt reads fetch each layer's cold experts ahead: %d blobs x %d per card\n", ls.prefill_fetch, kPfFetchBufs);
+      std::fprintf(stderr, "server: prompt reads fetch each layer's cold experts ahead: %d blobs x %d per card (--prefill-fetch %s)\n", ls.prefill_fetch,
+                   ls.prefill_fetch_bufs, o_.prefill_fetch < 0 ? "auto" : std::to_string(o_.prefill_fetch).c_str());
     else
       std::fprintf(stderr, "server: prompt reads fetch no cold experts ahead\n");
     if (o_.prefill_graphs)  // --prefill-graphs
@@ -404,6 +429,8 @@ class Backend final : public serve::Backend {
     record_buckets_ahead({buckets.begin(), split});
     if (conf_layouts) record_conf_layouts();
     record_buckets_ahead({split, buckets.end()});
+    // the VRAM still free now holds copies of cold experts (--expert-cache), down to --expert-cache-keep
+    std::fprintf(stderr, "server: expert cache %s\n", m.expert_cache_start().c_str());
   }
 
  private:

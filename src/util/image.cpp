@@ -128,11 +128,12 @@ int exif_orientation(const uint8_t *t, size_t n) {
   else if (t[0] == 'I' && t[1] == 'I') be = false;
   else return 1;
   if (rd16(t + 2, be) != 42) return 1;
+  // The offset comes from the file: compare it against n - 2 (n >= 8 here) so a value near 2^32 cannot wrap the check.
   const uint32_t ifd = rd32(t + 4, be);
-  if (ifd + 2 > n) return 1;
+  if (ifd > n - 2) return 1;
   const unsigned count = rd16(t + ifd, be);
   for (unsigned i = 0; i < count; ++i) {
-    const size_t e = ifd + 2 + static_cast<size_t>(i) * 12;
+    const size_t e = static_cast<size_t>(ifd) + 2 + static_cast<size_t>(i) * 12;
     if (e + 12 > n) return 1;
     if (rd16(t + e, be) == 0x0112 && rd16(t + e + 2, be) == 3) {  // Orientation, SHORT
       const int o = rd16(t + e + 8, be);
@@ -140,6 +141,11 @@ int exif_orientation(const uint8_t *t, size_t n) {
     }
   }
   return 1;
+}
+
+std::string image_too_large(int64_t w, int64_t h) {
+  return "image too large (" + std::to_string(w) + " x " + std::to_string(h) + " pixels; at most " + std::to_string(kImageMaxPixels) +
+         ", 8192 x 8192): scale it down before sending it";
 }
 
 bool decode_image(const uint8_t *data, size_t n, Image &out, std::string &err) {

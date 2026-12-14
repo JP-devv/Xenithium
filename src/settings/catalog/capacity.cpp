@@ -41,6 +41,9 @@ constexpr Choice kKvLendParkSChoices[] = {{"0", "never"}, {"60"}, {"300"}, {"900
 constexpr Choice kKvLendPressureChoices[] = {{"kv"}, {"lru"}, {"idle"}};
 constexpr Choice kKvLendGraceSChoices[] = {{"30"}, {"60"}, {"300"}};
 constexpr Choice kExpertExchangeChoices[] = {{"on"}, {"off"}};
+constexpr Choice kExpertCacheChoices[] = {{"auto", "auto (while some experts stay cold)"}, {"0", "off"}, {"512"}, {"1024"}};
+constexpr std::string_view kExpertCacheWords[] = {"auto"};
+constexpr Choice kExpertCacheKeepChoices[] = {{"1"}, {"0.75"}, {"1.5"}, {"2"}};
 
 constexpr Setting kEntries[] = {
     {.key = "XEN_SLOTS", .flag = "--slots", .label = "Slots", .group = Group::capacity, .kind = Kind::integer,
@@ -139,6 +142,8 @@ constexpr Setting kEntries[] = {
          "What auto gives:\n"
          "- qwen35 / llama / flint: all the VRAM left after loading, at most slots x max context\n"
          "- qwen38, every expert in VRAM (TP4): all the VRAM left after loading, at most slots x max context\n"
+         "- qwen38, every expert in VRAM beside min(slots, 4) contexts: the VRAM left after loading and the step graphs' room, at least one "
+         "max context (fewer than min(slots, 4) contexts when that room would not fit beside them)\n"
          "- qwen38, some experts cold (TP1 / TP2): the experts get the VRAM; the pool is min(slots, 4) contexts of at most the trained length, at "
          "least one max context\n"
          "\n"
@@ -334,6 +339,30 @@ constexpr Setting kEntries[] = {
          "Gives: + decode speed when the traffic differs from what the ranking was recorded on, more with more streams.\n"
          "Takes: - 32 experts' worth of VRAM per card (the spare slots the copies land in), - a little PCIe traffic beside the cold reads.\n"
          "Output: identical. Off by itself on four cards (every expert in VRAM) and with the MoE CPU path."},
+    {.key = "XEN_EXPERT_CACHE", .flag = "--expert-cache", .label = "Expert cache in spare VRAM", .group = Group::capacity, .kind = Kind::integer,
+     .bounds = {.lo = 0, .choices = kExpertCacheChoices, .words = kExpertCacheWords}, .bind = bind_auto<&serve::Options::expert_cache, -1>(),
+     .unit = "blobs", .value_hint = "auto|N", .needs = {Capability::expert_tiering},
+     .brief = "qwen38 with experts that do not all fit in VRAM (a 16 GB card holds about a third of them): once the warm-up is done, the VRAM still "
+         "free on the card holds copies of the experts that live in host memory and were read the most in the last few decode steps. Every "
+         "two decode steps the most-read ones take the places of the least-read, copied in the background while the card generates. The host "
+         "keeps its copy, so an expert leaves the cache without a copy.\n"
+         "\n"
+         "`auto`  on while some experts stay cold: the free VRAM down to `XEN_EXPERT_CACHE_KEEP`\n"
+         "`0`  off\n"
+         "`N`  at most N experts\n"
+         "\n"
+         "Gives: + decode speed (fewer expert reads over PCIe), more with several streams.\n"
+         "Takes: - the VRAM `XEN_RESERVE` and the graphs left free after the warm-up, down to `XEN_EXPERT_CACHE_KEEP` (graphs recorded later "
+         "replace older ones instead of growing), - a little PCIe traffic beside the cold reads.\n"
+         "Output: identical. Off without the warm-up (`XEN_WARMUP`), on four cards (every expert in VRAM) and with the MoE CPU path."},
+    {.key = "XEN_EXPERT_CACHE_KEEP", .flag = "--expert-cache-keep", .label = "VRAM the expert cache leaves free", .group = Group::capacity,
+     .kind = Kind::real, .bounds = {.lo = 0, .hi = 30, .choices = kExpertCacheKeepChoices}, .bind = bind<&serve::Options::expert_cache_keep_gib>(),
+     .unit = "GiB/card", .value_hint = "GIB", .needs = {Capability::expert_tiering},
+     .brief = "qwen38 with the expert cache (`XEN_EXPERT_CACHE`): GiB of VRAM per card it leaves free after the warm-up, for the driver and "
+         "for buffers that grow later.\n"
+         "\n"
+         "Gives (more): + room if something else needs GPU memory.\n"
+         "Takes (more): - cached experts, so slower decode."},
 };
 
 }  // namespace

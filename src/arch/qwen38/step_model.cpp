@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "xenithium/arch/common/vision.hpp"
 #include "xenithium/core/sampler.hpp"
 #include "xenithium/kernels/head/logprob.hpp"
 #include "xenithium/util/env.hpp"
@@ -54,6 +55,17 @@ void StepModelAdapter::prefill_begin(int slot, const int32_t *tokens, int n, int
   m_.use_slot(slot);
   m_.prefill_begin(tokens, n, next);
   last_ = (n - 1) % kernels::kDecodeRows;
+}
+
+bool StepModelAdapter::prefill_inputs_begin(int slot, const int32_t *tokens, int n) {
+  (void)slot;  // the images are the store's, not the slot's
+  return m_.vision() && m_.vision()->encode_ahead(tokens, n);
+}
+
+bool StepModelAdapter::prefill_inputs_advance(double budget_ms) { return !m_.vision() || m_.vision()->encode_advance(budget_ms); }
+
+void StepModelAdapter::prefill_inputs_abort() {
+  if (m_.vision()) m_.vision()->encode_drop();
 }
 
 void StepModelAdapter::prefill_rows(int slot, const int32_t *tokens, int n, int32_t next, const RowsFn &on_rows) {

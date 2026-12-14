@@ -28,6 +28,13 @@ class Fp8DownK;
 class Fp8RowsGateUpK;
 class Fp8RowsDownK;
 
+// acc + a b with one rounding: the per-segment rows kernels' group accumulate, spelled as the block kernels'
+// (moe_rows_fp8_blk.cpp) so both round alike whatever the compiler contracts.
+template <int N>
+inline esimd::simd<float, N> fma_acc(esimd::simd<float, N> acc, esimd::simd<float, N> a, float b) SYCL_ESIMD_FUNCTION {
+  return esimd::simd<float, N>(__builtin_elementwise_fma(a.data(), esimd::simd<float, N>(b).data(), acc.data()));
+}
+
 template <int N>
 inline esimd::simd<float, N> sigmoid_v(esimd::simd<float, N> x) SYCL_ESIMD_FUNCTION {
   return esimd::inv(esimd::simd<float, N>(1.f) + esimd::exp(-x));
@@ -231,8 +238,8 @@ sycl::event moe_rows_fp8_gate_up(sycl::queue &q, const MoeShape &s, int max_segs
     for (int g = 0; g < gm.G; ++g) {
       const esimd::simd<bf16, kR * kGroup> a = a_rows(x + static_cast<size_t>(g) * kGroup, gm.H, rows);
       const uint8_t *bg = codes + (static_cast<size_t>(g) * 2 * gm.TI + j) * kFp8TileBytes;
-      ag += fp8t::dot<kR>(bg, a) * (scl[g * 2 * gm.CB + cb] * kWiden);
-      au += fp8t::dot<kR>(bg + static_cast<size_t>(gm.TI) * kFp8TileBytes, a) * (scl[g * 2 * gm.CB + gm.CB + cb] * kWiden);
+      ag = fma_acc<kAcc>(ag, fp8t::dot<kR>(bg, a), scl[g * 2 * gm.CB + cb] * kWiden);
+      au = fma_acc<kAcc>(au, fp8t::dot<kR>(bg + static_cast<size_t>(gm.TI) * kFp8TileBytes, a), scl[g * 2 * gm.CB + gm.CB + cb] * kWiden);
     }
     const esimd::simd<float, kAcc> gb = esimd::simd<bf16, kAcc>(ag);
     const esimd::simd<float, kAcc> ub = esimd::simd<bf16, kAcc>(au);
@@ -272,7 +279,7 @@ sycl::event moe_rows_fp8_down(sycl::queue &q, const MoeShape &s, int max_segs, c
     esimd::simd<float, kAcc> acc(0.f);
     for (int g = 0; g < gm.CB; ++g) {
       const esimd::simd<bf16, kR * kGroup> a = a_rows(hbuf + static_cast<size_t>(g) * kGroup, gm.I, pos);
-      acc += fp8t::dot<kR>(codes + (static_cast<size_t>(g) * gm.T + t) * kFp8TileBytes, a) * (scl[g * gm.HB + cb] * kWiden);
+      acc = fma_acc<kAcc>(acc, fp8t::dot<kR>(codes + (static_cast<size_t>(g) * gm.T + t) * kFp8TileBytes, a), scl[g * gm.HB + cb] * kWiden);
     }
     esimd::simd<bf16, kAcc> yb = acc;  // y in bf16, as the int4 rows path
 #pragma unroll

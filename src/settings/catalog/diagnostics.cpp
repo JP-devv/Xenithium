@@ -31,6 +31,17 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_PF_LOG", .label = "Prefill call log", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .hidden = true,
      .brief = "Diagnostic: one log line per prompt-processing call, part and generation step."},
+    {.key = "XEN_VISION_PROFILE", .flag = "--vision-profile", .label = "Image encode profile", .group = Group::diagnostics, .kind = Kind::toggle,
+     .bind = bind<&serve::Options::vision_profile>(), .value_hint = "0|1", .needs = {Capability::vision}, .hidden = true,
+     .brief = "Diagnostic: the log line of each image encode also splits the vision encoder's time by kind of step (attention, MLP, norms, "
+         "copies between cards, ...).\n"
+         "\n"
+         "`off`  the line gives the cards the image ran on, the time of the copies between them and the host time before the encode only\n"
+         "`on`  plus the split\n"
+         "\n"
+         "Takes (on): - time to first token of image requests: the server waits for every step of the encoder to finish before it queues the next. "
+         "Never use it to measure speed.\n"
+         "Output: identical."},
     {.key = "XEN_PF_PROFILE", .label = "Prefill profile", .group = Group::diagnostics, .kind = Kind::choice,
      .bounds = {.choices = kPfProfileChoices, .empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::layer_pipeline},
      .hidden = true,
@@ -57,6 +68,40 @@ constexpr Setting kEntries[] = {
          "steps.\n"
          "\n"
          "Takes: - decode speed. Never use it to measure speed."},
+    {.key = "XEN_MOE_DEC_KS", .label = "Decode MoE k splits", .group = Group::diagnostics, .kind = Kind::text, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .brief = "qwen38 tuning switch: the generation step's MoE k splits as `gate_up,down` (0 = the kernel's own: 8 and 2), each 0, 1, 2, 4, 8 "
+         "or 16.\n"
+         "\n"
+         "`empty`  the kernel's splits (the default)\n"
+         "`8,1`  one Arc Pro B65 with Qwen4-35B-A3B: MoE 3.56 -> 3.32 ms per 9-row verify step\n"
+         "\n"
+         "Output: a down split of 1 sums in another fp32 order; gate_up splits keep the bits."},
+    {.key = "XEN_HC_DEC_KS", .label = "Decode HC mixer k splits", .group = Group::diagnostics, .kind = Kind::text, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .brief = "qwen38 tuning switch: the generation step's HC mixer k splits as `down,up` (0 = the mixer's own), each 0, 1, 2, 4, 8 or 16.\n"
+         "\n"
+         "`empty`  the mixer's splits (the default)\n"
+         "`0,1`  one Arc Pro B65 with Qwen4-35B-A3B: HC 1.215 -> 1.178 ms per 9-row verify step\n"
+         "\n"
+         "Output: identical."},
+    {.key = "XEN_GDN_DEC_KS", .label = "Decode GDN k splits", .group = Group::diagnostics, .kind = Kind::text, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .brief = "qwen38 tuning switch: the generation step's GDN projection k splits as `qkvz,out` (0 = the automatic split), each 0, 1, 2, 4, 8 "
+         "or 16.\n"
+         "\n"
+         "`empty`  the automatic splits (the default)\n"
+         "`8,0`  one Arc Pro B65 with Qwen4-35B-A3B, int4 GDN: GDN 1.894 -> 1.786 ms per 9-row verify step\n"
+         "\n"
+         "Output: another fp32 summation order per split."},
+    {.key = "XEN_EXPERT_STATS", .label = "Expert read counters", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::expert_tiering}, .hidden = true,
+     .brief = "qwen38 diagnostic: counts where the decode steps read each routed expert from (hot, lent or cached in VRAM, or host memory over "
+         "PCIe) and what the prompt calls fetch. The log gets one `engine: experts:` line with every periodic `engine:` line: blob reads per step "
+         "and per token by place, the MB read from host memory per step, and the share of the median step those reads take at the host-read "
+         "rate measured at load. `XEN_DEC_PROFILE` turns it on too.\n"
+         "\n"
+         "Takes: - a little decode speed (a 40 KB copy every four steps)."},
     {.key = "XEN_DRAFT_GRAPHS", .label = "Drafter pass graphs kept", .group = Group::diagnostics, .kind = Kind::integer,
      .bounds = {.lo = 4, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
      .brief = "Block drafter (DFlash 2 / DSpine): the most recorded drafter-pass graphs kept on the cards (a number, at least 4; default `96`, `72` "
@@ -180,6 +225,22 @@ constexpr Setting kEntries[] = {
      .bounds = {.lo = 0, .empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::moe_numerics}, .hidden = true,
      .brief = "Probe switch: the rows per call from which the int8 dense prefill GEMMs try oneDNN (0 = off). Servers set the route themselves; a value "
          "here is only its initial state."},
+    {.key = "XEN_LAUNCH_FORMS", .label = "Forced launch forms", .group = Group::diagnostics, .kind = Kind::text, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .hidden = true,
+     .brief = "Measurement switch: forces a launch rule's form on every card instead of the form the rule picks from the card's Xe cores, as "
+         "`rule=form` entries separated by commas. The load log's `profile:` line names what is forced.\n"
+         "\n"
+         "`empty`  every rule decides (the default)\n"
+         "`gdn-scan-stage=slm80`  the prompt GDN scan stages 80 KB of shared memory, one work-group an Xe core\n"
+         "`gdn-scan-stage=slm64`  64 KB, two work-groups an Xe core\n"
+         "`qsa-score=group`  qwen38's prompt QSA score: a work-group per 4-row group\n"
+         "`qsa-score=quad`  a work-group per four 4-row groups from one load of each key block\n"
+         "`gdn-core16=wide`  one sequence's 9-16-row verify step on the 16-row GDN core, one work-group an Xe core\n"
+         "`gdn-core16=rows8x2`  the same step as two calls of the 8-row GDN core, two work-groups an Xe core\n"
+         "`gdn-tree8-save=slm`  an 8-row draft tree's only saved GDN state in shared memory, one work-group an Xe core\n"
+         "`gdn-tree8-save=tree-s`  that state in device memory like the others, two work-groups an Xe core\n"
+         "\n"
+         "Output: identical (every form gives the same bits)."},
 };
 
 }  // namespace

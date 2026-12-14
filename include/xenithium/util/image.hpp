@@ -24,8 +24,25 @@ struct Image {
   std::vector<uint8_t> rgb;  // h x w x 3, row-major
 };
 
-// The most pixels a decoded image may have (a decompression-bomb limit).
-inline constexpr int64_t kImageMaxPixels = 178956970;
+// Host time one image took before the vision tower, each part filled by the layer that does it: the server fetches
+// the file (an http download or a data: URL's base64) and decodes it, the image processor resizes and patchifies,
+// the image store hashes the patches. A video frame has no fetch / decode / resize of its own (the video's ffmpeg
+// pass decodes and resizes all its frames at once): those stay 0.
+struct ImageHostMs {
+  double fetch_ms = 0, decode_ms = 0, resize_ms = 0, patchify_ms = 0, hash_ms = 0;
+  [[nodiscard]] double total_ms() const { return fetch_ms + decode_ms + resize_ms + patchify_ms + hash_ms; }
+  ImageHostMs &operator+=(const ImageHostMs &o) {
+    fetch_ms += o.fetch_ms, decode_ms += o.decode_ms, resize_ms += o.resize_ms, patchify_ms += o.patchify_ms, hash_ms += o.hash_ms;
+    return *this;
+  }
+};
+
+// The most pixels a decoded image may have, a decompression-bomb limit: 8192 x 8192. That is past the 48-61 MP of
+// today's cameras and 4x the largest XEN_VISION_MAX_PIXELS (16 MP) the server scales an image down to; a JPEG this
+// size takes about 1.2 GB of host memory while it decodes (coefficients, planes and RGB at 18 bytes a pixel).
+inline constexpr int64_t kImageMaxPixels = int64_t{1} << 26;
+// The message for an image past it.
+[[nodiscard]] std::string image_too_large(int64_t w, int64_t h);
 
 // Standard base64 (RFC 4648 alphabet, '=' padding); false on any other character (strict decoding).
 bool base64_decode(std::string_view in, std::string &out);

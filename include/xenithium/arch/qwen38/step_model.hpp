@@ -62,6 +62,10 @@ class StepModelAdapter final : public core::StepModel {
   void prefill_begin(int slot, const int32_t *tokens, int n, int32_t next) override;
   bool prefill_advance(int layers) override { return m_.prefill_advance(layers); }
   void prefill_abort() override { m_.prefill_abort(); }
+  // a prompt's images encoded ahead of its calls (the model's image store), in parts while others decode
+  bool prefill_inputs_begin(int slot, const int32_t *tokens, int n) override;
+  bool prefill_inputs_advance(double budget_ms) override;
+  void prefill_inputs_abort() override;
   // Prompt logprobs: the head runs on every 4-row slice of the prefill.
   bool prompt_logprobs() const override { return true; }
   void prefill_rows(int slot, const int32_t *tokens, int n, int32_t next, const RowsFn &on_rows) override;
@@ -217,6 +221,7 @@ class StepModelAdapter final : public core::StepModel {
   int rope_tiers() const override { return m_.rope_tiers(); }  // ModelOptions::yarn_tiers
   int64_t rope_tier_limit(int t) const override { return m_.rope_tier_limit(t); }
   void set_rope_tier(int slot, int t) override { m_.set_rope_tier(slot, t); }
+  std::string status_note(double step_ms, uint64_t tokens) override { return m_.expert_stats_note(step_ms, tokens); }  // XEN_EXPERT_STATS
 
  private:
   Model &m_;

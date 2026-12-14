@@ -251,6 +251,16 @@ void test_refuses_and_warns() {
   const st::Finding *port = finding(low_port, "port.privileged");
   expect(port && port->severity == st::Severity::warning, "warns: a warning, not an error");
   expect(!finding(check_on("qwen38", {{"XEN_PORT", "1.5"}}), "port.privileged"), "a number condition reads an integer setting as a whole number");
+  const st::Finding *no_admin = finding(check_on("qwen38", {{"XEN_LOOPBACK_ADMIN", "0"}}), "loopback-admin.no-token");
+  expect(no_admin && no_admin->severity == st::Severity::warning, "warns: loopback admins off with no admin token leaves no admin");
+  expect(!finding(check_on("qwen38", {{"XEN_LOOPBACK_ADMIN", "0"}, {"XEN_ADMIN_TOKEN", "a-token-of-sixteen+"}}), "loopback-admin.no-token") &&
+             !finding(check_on("qwen38", {}), "loopback-admin.no-token"),
+         "warns: quiet with the token, and at the defaults");
+  const st::Finding *weak = finding(check_on("qwen38", {{"XEN_ADMIN_TOKEN", "admin"}}), "admin-token.weak");
+  expect(weak && weak->severity == st::Severity::error && weak->value.empty() && weak->message.find("16") != std::string::npos,
+         "refuses: a weak admin token (5 characters), saying why without repeating the token");
+  expect(!finding(check_on("qwen38", {{"XEN_ADMIN_TOKEN", "a-token-of-sixteen+"}}), "admin-token.weak") && !finding(check_on("qwen38", {}), "admin-token.weak"),
+         "refuses: quiet for a token the console would take, and for none");
 }
 
 void test_unsupported() {
@@ -411,6 +421,19 @@ void test_env_file() {
   g.erase("XEN_PORT");
   expect(g.text() == "# note\nXEN_SLOTS=4\nXEN_HOST='a b'\nXEN_CORS_ORIGIN='it'\\''s'\nXEN_TP=1\n", "env file: a rewrite keeps the other lines in place");
   expect(st::env_unquote("~/m") == st::expand_home("$HOME/m") && st::env_unquote("'~/m'") == "~/m", "env file: ~ expands unquoted, not in single quotes");
+  // A line break in a value would write a second setting the reader takes as the file's own.
+  const auto refused = [](const std::string &value) {
+    st::EnvFile h;
+    try {
+      h.set("XEN_CHAT_TEMPLATE", value);
+    } catch (const std::invalid_argument &e) {
+      return std::string(e.what()).find("XEN_CHAT_TEMPLATE") != std::string::npos && h.text().empty();
+    }
+    return false;
+  };
+  expect(refused("a.jinja\nXEN_ADMIN_TOKEN=x") && refused("a\rb") && refused(std::string("a\0b", 3)) && !refused("a\tb"),
+         "env file: a value with a line break or a NUL is refused naming its key, nothing written; a tab is kept (quoted)");
+  expect(st::env_line("XEN_HOST", "a b") == "XEN_HOST='a b'", "env file: env_line is the line set() writes");
 }
 
 // A scratch project folder: models/m.env for checkpoint ckpt, its two-card setup file, a settings file.

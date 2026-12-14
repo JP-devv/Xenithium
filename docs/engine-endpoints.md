@@ -10,11 +10,16 @@ Common rules:
   (`_ms`, `_s`, `_tokens`, `_gib`); times are Unix milliseconds. A value the server does not know is `null`.
 - Every `GET` also answers `HEAD` (the head alone). A wrong method gets 405, an unknown path under `/xenithium/v1/` 404.
 - Errors have the OpenAI API's error body: `{"error": {"message", "type", "param", "code"}}`.
-- Who may call what: `status`, `config`, `stats` and `events` answer anyone who reaches the port, like `/metrics`.
-  `requests` and `drain` answer admins only: a client on this machine (a loopback address), or one that sends
-  `Authorization: Bearer` with the value of `XEN_ADMIN_TOKEN`; any other gets 401 (`AuthenticationError`). In
-  `events`, request ids, client names and `request` events also go to admins only. See `docs/server-env.md` for the
-  admin token and the API keys file.
+- Who may call what: `status`, `config`, `stats` and `events` answer anyone who reaches the port, like `/metrics`;
+  with API keys required (`XEN_API_KEYS_FILE`, `"require": true`) they and `/metrics` take a key, the admin token or
+  a program on this machine.
+  `requests` and `drain` answer admins only: a program on this machine (a loopback connection whose request carries
+  no proxy forwarding header and no `Origin`, with an address or `localhost` as its `Host`; off with
+  `XEN_LOOPBACK_ADMIN=0`), or a client that sends `Authorization: Bearer` with the value of `XEN_ADMIN_TOKEN`; any
+  other gets 401 (`AuthenticationError`). In `events`, request ids, client names and `request` events also go to
+  admins only; a wrong admin token from a client that is not an admin without it gets 401 there too (no token: the
+  stream without them). After 5 wrong tokens from one address, its tries wait (429 with `Retry-After`, up to 30 s).
+  See `docs/server-env.md` for the admin token, the API keys file and the wait.
 
 The server starts to listen once the model is loaded and warmed up, so it always reports `serving` or `draining`
 (never `loading` or `warming`: until it listens, nothing answers).
@@ -244,3 +249,12 @@ end running requests: whoever drains it stops it (the console's launcher when id
 - `/metrics` adds `xenithium:loop_seconds_total{phase="prefill|restore|decode|idle"}`, the `xenithium:step_seconds`
   histogram, `xenithium:prompt_tokens_computed_total` and, when the decode floor is known, the gauge
   `xenithium:decode_floor_seconds` (the stats' `decode_floor_ms` in seconds; absent otherwise).
+- With image input on (`XEN_VISION=1`), `/metrics` also has the image counters (absent with it off, and not in the
+  stats' `counters`): `xenithium:vision_images_total` (images and video frames sent, repeats included),
+  `xenithium:vision_cache_hits_total` (found held already: not encoded again), `xenithium:vision_encoded_total`,
+  `xenithium:vision_evicted_total`, `xenithium:vision_encode_seconds_total` (the vision encoder's wall time; it runs
+  inside prompt processing, so no other request steps meanwhile), `xenithium:vision_build_seconds_total` (of it, the
+  encoder's kernels built for an image size not seen before) and
+  `xenithium:vision_host_seconds_total{part="fetch|decode|resize|patchify|hash"}` (host time before the encoder; it
+  lengthens only its own request's time to first token). The server log has one line per prompt-processing call
+  that encodes images: their size, patches and tokens, the encoder's time per card, and the host time by part.

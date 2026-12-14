@@ -55,6 +55,148 @@ void base64_cases() {
   CHECK(!u::decode_image(reinterpret_cast<const uint8_t *>("GIF89a...."), 10, im, err), "gif refused");
 }
 
+// EXIF (a TIFF header and its first IFD), whose offsets come from the file: an IFD offset near 2^32 must not wrap the
+// bounds check into a read 4 GiB past the buffer.
+void exif_cases() {
+  const uint8_t tag_6[] = {'I', 'I', 42, 0, 8, 0, 0, 0,        // little-endian TIFF, first IFD at 8
+                           1, 0,                               // one entry
+                           0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0};  // Orientation, SHORT, count 1, value 6
+  CHECK(u::exif_orientation(tag_6, sizeof tag_6) == 6, "exif: orientation 6 read");
+  const uint8_t ifd_past_end[] = {'I', 'I', 42, 0, 7, 0, 0, 0};
+  CHECK(u::exif_orientation(ifd_past_end, sizeof ifd_past_end) == 1, "exif: IFD offset one byte short of its count");
+  for (const uint8_t last : {uint8_t{0xFE}, uint8_t{0xFF}}) {
+    const uint8_t wrapping[] = {'I', 'I', 42, 0, last, 0xFF, 0xFF, 0xFF};
+    CHECK(u::exif_orientation(wrapping, sizeof wrapping) == 1, "exif: IFD offset 0xFFFFFF%02X ignored", last);
+  }
+}
+
+// Deflate bits: header fields go least significant bit first, Huffman codes most significant bit first (RFC 1951 3.1.1).
+struct DeflateWriter {
+  std::vector<uint8_t> bytes{0x78, 0x01};  // zlib header: deflate, 32 KiB window, no dictionary, check bits
+  int used = 8;                             // bits used in the last byte
+  void bit(int b) {
+    if (used == 8) bytes.push_back(0), used = 0;
+    bytes.back() = static_cast<uint8_t>(bytes.back() | (b & 1) << used++);
+  }
+  void field(uint32_t v, int n) {
+    for (int i = 0; i < n; ++i) bit(static_cast<int>(v >> i));
+  }
+  void code(uint32_t c, int n) {
+    for (int i = n - 1; i >= 0; --i) bit(static_cast<int>(c >> i));
+  }
+  // Fixed-Huffman codes (RFC 1951 3.2.6) for the few symbols the cases use.
+  void literal(uint8_t v) { code(0x30u + v, 8); }       // literals 0-143: 8 bits from 00110000
+  void match_258_at_distance_1() {
+    code(0xC0u + (285 - 280), 8);                       // length symbol 285 = 258 bytes, no extra bits
+    code(0, 5);                                         // distance symbol 0 = 1 byte back
+  }
+  void end_of_block() { code(0, 7); }                   // symbol 256
+};
+
+// One fixed-Huffman block: a literal, then `matches` copies of 258 bytes. Inflates to 1 + 258 x matches bytes.
+std::vector<uint8_t> long_match_stream(int matches) {
+  DeflateWriter w;
+  w.field(1, 1);  // final block
+  w.field(1, 2);  // fixed Huffman codes
+  w.literal(7);
+  for (int i = 0; i < matches; ++i) w.match_258_at_distance_1();
+  w.end_of_block();
+  return w.bytes;
+}
+
+// The inflate output cap holds inside a block: one block may be the whole stream, and deflate expands about 1,000 : 1.
+// zlib_inflate tolerates one byte past the expected size and refuses a second.
+void inflate_cap_cases() {
+  std::vector<uint8_t> out;
+  std::string err;
+  const auto exact = long_match_stream(4);
+  constexpr size_t kExactBytes = 1 + 258 * 4;
+  CHECK(u::zlib_inflate(exact.data(), exact.size(), out, kExactBytes, err) && out.size() == kExactBytes,
+        "inflate: a stream of exactly the expected size passes (%s)", err.c_str());
+  CHECK(u::zlib_inflate(exact.data(), exact.size(), out, kExactBytes - 1, err), "inflate: one byte over is tolerated");
+  CHECK(!u::zlib_inflate(exact.data(), exact.size(), out, kExactBytes - 2, err), "inflate: two bytes over are refused");
+
+  constexpr int kBombMatches = 200000;  // ~51.6 MB of output from ~325 KB of stream (13 bits per match)
+  constexpr size_t kBombExpectBytes = 100;
+  const auto bomb = long_match_stream(kBombMatches);
+  err.clear();
+  CHECK(!u::zlib_inflate(bomb.data(), bomb.size(), out, kBombExpectBytes, err), "inflate: bomb refused");
+  CHECK(err.find("larger than its header says") != std::string::npos, "inflate: bomb error names the size: %s", err.c_str());
+  CHECK(out.size() <= kBombExpectBytes + 1, "inflate: bomb stopped at the cap, not after the block (%zu bytes out)",
+        out.size());
+}
+
+// A JPEG written by hand: SOI, one quantiser table of ones, a frame of one gray component, one-symbol Huffman tables,
+// then the scans a case wants (their entropy data may be empty: the reader then decodes zeros).
+struct JpegWriter {
+  std::vector<uint8_t> bytes{0xFF, 0xD8};
+  void segment(uint8_t marker, const std::vector<uint8_t> &body) {
+    bytes.insert(bytes.end(), {0xFF, marker, static_cast<uint8_t>((body.size() + 2) >> 8), static_cast<uint8_t>(body.size() + 2)});
+    bytes.insert(bytes.end(), body.begin(), body.end());
+  }
+  void quantiser() {
+    std::vector<uint8_t> b{0x00};
+    b.resize(65, 1);
+    segment(0xDB, b);
+  }
+  void frame(uint8_t sof, int w, int h) {
+    segment(sof, {8, static_cast<uint8_t>(h >> 8), static_cast<uint8_t>(h), static_cast<uint8_t>(w >> 8), static_cast<uint8_t>(w), 1, 1, 0x11, 0});
+  }
+  // a table whose one code ("0", one bit) decodes to `symbol`: class 0 DC, 1 AC
+  void table(int cls, uint8_t symbol) {
+    std::vector<uint8_t> b{static_cast<uint8_t>(cls << 4), 1};
+    b.resize(17, 0);
+    b.push_back(symbol);
+    segment(0xC4, b);
+  }
+  void scan(int ss, int se, const std::vector<uint8_t> &data = {}) {
+    segment(0xDA, {1, 1, 0x00, static_cast<uint8_t>(ss), static_cast<uint8_t>(se), 0x00});
+    bytes.insert(bytes.end(), data.begin(), data.end());
+  }
+  std::vector<uint8_t> end() {
+    bytes.insert(bytes.end(), {0xFF, 0xD9});
+    return bytes;
+  }
+};
+
+// The decode work a JPEG may buy: the pixel cap (8192 x 8192) refused from the frame header, before any allocation;
+// at most 64 passes of scans over the frame's blocks (a scan without data still costs a pass); a DC difference
+// category past 16 (which would shift by more than an int holds) refused.
+void jpeg_work_cases() {
+  std::string err;
+  u::RawImage raw;
+  auto frame_only = [](int w, int h) {
+    JpegWriter j;
+    j.quantiser();
+    j.frame(0xC0, w, h);
+    return j.end();
+  };
+  const auto edge = frame_only(8192, 8192), past = frame_only(8193, 8192);
+  CHECK(u::decode_jpeg(edge.data(), edge.size(), raw, err) && raw.w == 8192, "jpeg: 8192 x 8192 decodes (%s)", err.c_str());
+  CHECK(!u::decode_jpeg(past.data(), past.size(), raw, err) && err.find("image too large") != std::string::npos, "jpeg: 8193 x 8192 refused: %s",
+        err.c_str());
+  auto progressive = [](int scans) {
+    JpegWriter j;
+    j.quantiser();
+    j.frame(0xC2, 1024, 1024);
+    j.table(0, 0);
+    for (int i = 0; i < scans; ++i) j.scan(0, 0);
+    return j.end();
+  };
+  const auto most = progressive(64), over = progressive(65);
+  CHECK(u::decode_jpeg(most.data(), most.size(), raw, err), "jpeg: 64 scans over every block decode (%s)", err.c_str());
+  CHECK(!u::decode_jpeg(over.data(), over.size(), raw, err) && err.find("more scans") != std::string::npos, "jpeg: a 65th pass refused: %s", err.c_str());
+  JpegWriter j;
+  j.quantiser();
+  j.frame(0xC0, 8, 8);
+  j.table(0, 32);  // DC category 32
+  j.table(1, 0x00);  // AC end of block
+  j.scan(0, 63, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+  const auto bad_dc = j.end();
+  CHECK(!u::decode_jpeg(bad_dc.data(), bad_dc.size(), raw, err) && err.find("DC") != std::string::npos, "jpeg: a DC category of 32 refused: %s",
+        err.c_str());
+}
+
 void golden_cases(const std::string &dir) {
   const std::string idx_text = read_all(dir + "/index.json");
   if (idx_text.empty()) {
@@ -95,6 +237,9 @@ void golden_cases(const std::string &dir) {
 
 int main(int argc, char **argv) {
   base64_cases();
+  exif_cases();
+  inflate_cap_cases();
+  jpeg_work_cases();
   golden_cases(argc > 1 ? argv[1] : XENITHIUM_SOURCE_DIR "/tests/data/vision");
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
   return g_failures ? 1 : 0;
