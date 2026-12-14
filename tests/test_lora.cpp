@@ -153,9 +153,8 @@ int main() {
       const std::string tag = "rank " + std::to_string(rank);
       expect(set.plan().cards == C && set.plan().rank == rank && set.plan().rank16 == r16 && set.plan().scale == 2.0f, tag + ": cards, rank, padded rank, scale");
       expect(set.name() == d.filename().string() && set.base_model() == "test-base", tag + ": the adapter's name and base model");
-      expect(set.reads_attn_input(0) && !set.reads_attn_input(1) && set.reads_mlp_input(0) && set.reads_mlp_input(1) && set.reads_gdn_input(1) &&
-                 !set.reads_gdn_input(0),
-             tag + ": which layers' deltas read the attention / GDN / MLP input");
+      expect(set.reads_attn_input(0) && !set.reads_attn_input(1) && set.reads_mlp_input(0) && set.reads_mlp_input(1),
+             tag + ": which layers' deltas read the attention / MLP input");
       for (int c = 0; c < C; ++c) {
         const k::GqaLora *a0 = set.attn(c, 0);
         const q35::MlpLora *m0 = set.mlp(c, 0), *m1 = set.mlp(c, 1);

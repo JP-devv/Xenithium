@@ -144,7 +144,6 @@ const kernels::GdnLora *LoraSet::gdn(int card, int layer) const { return any(gdn
 const MlpLora *LoraSet::mlp(int card, int layer) const { return any(mlp_[at(card, layer)]) ? &mlp_[at(card, layer)] : nullptr; }
 // (every card carries the same modules: card 0 answers for all)
 bool LoraSet::reads_attn_input(int layer) const { return attn_[at(0, layer)].qkv(); }
-bool LoraSet::reads_gdn_input(int layer) const { return gdn_[at(0, layer)].qkv(); }
 bool LoraSet::reads_mlp_input(int layer) const { return mlp_[at(0, layer)].gate_up(); }
 
 void LoraSet::merge_gdn_ab(int card, int layer, kernels::GdnWeights &w) {

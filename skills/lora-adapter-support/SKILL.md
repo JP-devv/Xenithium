@@ -56,7 +56,8 @@ which decides where the launcher and `--check` show the setting.
    rotary, SwiGLU, the two-card sum). No card sends anything it did not send before.
 4. **The delta reads real bf16 rows.** `lora_apply` throws on an input its producer wrote as int8 codes only. Do
    not remove that guard: make the producer write full rows for the layers whose deltas read it
-   (`LoraSet::reads_attn_input` / `reads_gdn_input` / `reads_mlp_input` show the pattern), and only for those.
+   (`LoraSet::reads_attn_input` / `reads_mlp_input` show the pattern), and only for those. A producer that always writes
+   full rows (the Gated DeltaNet layer's input norm: its a / b dots read them) needs no such predicate.
 5. **Memory is booked at load.** Weights and scratch are allocated before the KV pool is fitted and counted in the
    runtime's memory plan (`lora_vram` in `src/arch/qwen35/serve.cpp`). The scratch holds the largest call: a
    prompt chunk's rows and never less than the largest decode row shape; `lora_apply` throws past it. A buffer first

@@ -38,11 +38,10 @@ class LoraSet {
   const kernels::GqaLora *attn(int card, int layer) const;
   const kernels::GdnLora *gdn(int card, int layer) const;
   const MlpLora *mlp(int card, int layer) const;
-  // Whether a layer's deltas read the attention input (q / k / v), the Gated DeltaNet's input (its in_proj_qkv
-  // sections) or the MLP input (gate / up) as bf16 values: the norm before them must then write its bf16 rows (the
-  // prompt path's int8-code-only norms do not).
+  // Whether a layer's deltas read the attention input (q / k / v) or the MLP input (gate / up) as bf16 values: the
+  // norm before them must then write its bf16 rows (the prompt path's int8-code-only norms do not). A Gated DeltaNet
+  // layer's in_proj_qkv deltas need no such answer: its input norm always writes bf16 rows.
   bool reads_attn_input(int layer) const;
-  bool reads_gdn_input(int layer) const;
   bool reads_mlp_input(int layer) const;
   // A GDN layer's in_proj_a / in_proj_b deltas, merged: the card's copy of the base rows w.a / w.b ([vh / C][hidden]
   // bf16, read from the card) becomes bf16(W + scale B A), the delta summed in fp32 in rank order, and w.a / w.b point at

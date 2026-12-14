@@ -3376,9 +3376,9 @@ bool Model::pf_step(int layers) {
   // trained QSA layers project the bf16 xn of every row (the selector index): their input norm stays on both cards' rows, not codes-only
   auto qsa_xn = [&](int l) { return trained_qsa3_ && trained_qsa_layer_[l] >= 0; };
   // an adapted projection adds its delta from the bf16 xn (kernels::lora_apply): the norm before it writes xn in full,
-  // not codes only
-  // (a GDN layer's input norm writes xn in full anyway, its a / b dots read it; the in_proj_qkv delta reads it too)
-  auto lora_qkv = [&](int l) { return lora_ && (lora_->reads_attn_input(l) || lora_->reads_gdn_input(l)); };
+  // not codes only. A Gated DeltaNet layer's input norm always writes xn in full (its a / b dots read it), so only an
+  // attention layer's q / k / v deltas decide here.
+  auto lora_qkv = [&](int l) { return lora_ && lora_->reads_attn_input(l); };
   auto lora_gu = [&](int l) { return lora_ && lora_->reads_mlp_input(l); };
   // The norms on their owner's rows (PfNorm): a norm whose xn feeds only W4A8 GEMMs (attention and dense MLP inputs) runs
   // on each card's own rows and the cards swap the codes (half the norm work, half the bytes of the bf16 sum's back
