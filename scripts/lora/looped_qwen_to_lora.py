@@ -2,10 +2,13 @@
 """Turn a Looped-Qwen3.8-27B adapter into a plain single-pass PEFT LoRA that `xenithium-server --lora DIR` serves.
 
 The Looped-Qwen adapter (https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B, `gated_workspace`, e.g.
-v3.1/ckpt_200.safetensors + its .json) runs the core layers 24..39 twice and adds a workspace entry and cross-pass
-mixers between the passes. In the released checkpoint the entry gate that would carry pass 0's state into pass 1 is
-almost closed (tanh(g_state) about 0.001), so pass 1 starts from what pass 0 started from and the adapter's effect is
-its LoRA. This script keeps exactly that LoRA and drops the loop:
+v3.1/ckpt_200.safetensors + its .json) runs the core layers 24..39 again after a first, plain pass, with a workspace
+entry before the second pass and a cross-pass mixer before each of its layers. In v3.1/ckpt_200, at a second pass of
+two, the entry gate that carries the first pass's state in is nearly closed (|tanh(g_state)| 0.015 on average, at most
+0.07) and the mixers' weights are of the same size (|gamma| 0.014 on average, at most 0.10; the input scale delta_kappa
+at most 0.09 per channel), so the second pass starts close to where the first started and the adapter's effect is
+mostly its LoRA. This script keeps that LoRA and drops the rest of the loop (an approximation of the looped model, not
+the same function):
 
   core layer 24 + j  <- the adapter's core step j LoRA, as pass 1 of T = 2 runs it (its per-pass gate folded into B)
   coda layer 40 + k  <- the adapter's coda LoRA k (k < coda_lora_layers)
@@ -26,6 +29,24 @@ from safetensors.torch import load_file, save_file
 PEFT = "base_model.model.model.language_model.layers."
 PROJS = ("linear_attn.in_proj_qkv", "linear_attn.in_proj_a", "linear_attn.in_proj_b", "linear_attn.out_proj",
          "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.up_proj", "mlp.down_proj")
+# The loop_config keys the conversion reads. Each one moves layers or scales, so none has a default: a guessed value
+# writes an adapter that loads and gives wrong replies.
+LOOP_KEYS = ("mode", "core_start", "core_end", "lora_alpha", "coda_lora_layers", "per_pass_conditioning")
+
+
+def loop_config(meta_p):
+    """The adapter's loop_config from its .json; stops with the reason when the file or a key is missing."""
+    if not meta_p.is_file():
+        raise SystemExit(f"{meta_p}: not found; the adapter's .json (its loop_config) is needed, pass it with --meta")
+    lc = json.loads(meta_p.read_text()).get("loop_config")
+    if not isinstance(lc, dict):
+        raise SystemExit(f"{meta_p}: no loop_config object")
+    missing = [k for k in LOOP_KEYS if k not in lc]
+    if missing:
+        raise SystemExit(f"{meta_p}: loop_config lacks {', '.join(missing)}")
+    if lc["mode"] != "gated_workspace":
+        raise SystemExit(f"{meta_p}: loop_config mode {lc['mode']!r}; this conversion is for gated_workspace adapters")
+    return lc
 
 
 def main():
@@ -37,10 +58,10 @@ def main():
     a = ap.parse_args()
     raw = load_file(a.adapter, device="cpu")
     meta_p = Path(a.meta) if a.meta else Path(a.adapter).with_suffix(".json")
-    lc = json.loads(meta_p.read_text()).get("loop_config", {}) if meta_p.is_file() else {}
-    cs, ce = int(lc.get("core_start", 24)), int(lc.get("core_end", 40))
-    alpha, n_coda = float(lc.get("lora_alpha", 32.0)), int(lc.get("coda_lora_layers", 12))
-    per_pass = bool(lc.get("per_pass_conditioning", True))
+    lc = loop_config(meta_p)
+    cs, ce = int(lc["core_start"]), int(lc["core_end"])
+    alpha, n_coda = float(lc["lora_alpha"]), int(lc["coda_lora_layers"])
+    per_pass = bool(lc["per_pass_conditioning"])
 
     out, ranks = {}, set()
 
