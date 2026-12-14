@@ -47,7 +47,8 @@ xenithium_test(quant-host LIBS xenithium_quant)
 xenithium_test(route-record LIBS xenithium_model)  # the hot-expert ranking recorded while serving
 xenithium_test(placement LIBS xenithium_model)  # the live expert exchange's policy
 xenithium_test(expert-cache LIBS xenithium_model)  # the decode expert cache's policy
-xenithium_test(moe-cpu-host LIBS xenithium_pack)  # the decode MoE's CPU path (ISAs bit-equal, reference, pool)
+xenithium_test(moe-cpu-host LIBS xenithium_pack)  # the decode MoE's CPU path (ISAs bit-equal, reference, pool; the two halves and uneven spans)
+xenithium_test(tp-blob LIBS xenithium_pack)  # a card's span of the expert columns: legality, scale rows, the int4 and FP8 per-card blobs tile the expert
 xenithium_test(cards LIBS xenithium_util)  # the Battlemage card table (B70 / B65 / B60 / B50), identification, XEN_EMU_CARD
 xenithium_test(card-spans LIBS xenithium_util)  # one span per card from the cards' weights; the rows of a two-card call
 xenithium_test(sha256 LIBS xenithium_util)  # SHA-256: the FIPS example digests, split feeds, the constant-time compare

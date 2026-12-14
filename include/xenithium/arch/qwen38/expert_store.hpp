@@ -60,10 +60,11 @@ struct ExpertStoreStats {
 
 class ExpertStore {
  public:
-  // tp: every card holds its 1/cards of every expert (kernels::moe_tp_layout), hot or cold together.
+  // shape: the load's MoE shape (moe_shape / model_moe_shape) for the fabric's cards.
+  // Under its tp every card holds its span of every expert (kernels::moe_tp_layout of shape.spans), hot or cold together.
   // FP8 experts (Config::fp8_experts): each card's blob packed straight from the checkpoint's per-expert tensors
   // (pack_expert_fp8, kernels::fp8_expert_layout); TP only, no prepacked native blobs.
-  ExpertStore(Fabric &fabric, const Config &cfg, bool tp = false);
+  ExpertStore(Fabric &fabric, const Config &cfg, const kernels::MoeShape &shape);
   ExpertStore(const ExpertStore &) = delete;
   ExpertStore &operator=(const ExpertStore &) = delete;
   ~ExpertStore();
@@ -80,6 +81,7 @@ class ExpertStore {
   int per_card() const { return per_card_; }      // blobs each card holds per layer (EP: owned experts; TP: all)
   bool tp() const { return tp_; }
   size_t stride() const { return stride_; }       // bytes per blob on a card
+  util::CardSpan span(int card) const { return spans_[card]; }  // tp: the card's span of the expert columns
   int owner(int expert) const { return expert / per_card_; }
   // Number of hot experts of (card, layer).
   int hot_count(int card, int layer) const { return hot_[idx(card, layer)]; }
@@ -110,15 +112,17 @@ class ExpertStore {
   size_t loc_idx(int card, int layer, int expert) const { return (static_cast<size_t>(card) * layers_ + layer) * experts_ + expert; }
   void place(int64_t want_per_card, const std::vector<double> *rank);
   void load_native(const ExpertStoreOptions &opt, std::vector<uint8_t *> &stage, std::vector<int> &inflight);
+  void set_tp_layouts();
   struct Reader;
   std::unique_ptr<Reader> reader_;
   Fabric &fab_;
   Config cfg_;
   ExpertLayout lay_;
   bool tp_ = false;
-  kernels::MoeBlobLayout tp_lay_;
-  bool fp8_ = false;                     // Config::fp8_experts
-  kernels::Fp8ExpertLayout fp8_lay_;
+  util::CardSpans spans_;                          // tp: every card's span of the expert columns (the shape's)
+  bool fp8_ = false;                               // Config::fp8_experts
+  std::vector<kernels::MoeBlobLayout> tp_lay_;     // tp, int4 experts: [card] the blob layout of its span
+  std::vector<kernels::Fp8ExpertLayout> fp8_lay_;  // tp, FP8 experts: [card] the same
   size_t stride_ = 0;
   int cards_ = 0, layers_ = 0, experts_ = 0, per_card_ = 0;
   std::vector<int> hot_;                 // [card][layer] hot count

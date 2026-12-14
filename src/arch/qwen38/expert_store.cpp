@@ -91,23 +91,39 @@ uint64_t blob_hash(const uint8_t *p, size_t n) {
   return h;
 }
 
-ExpertStore::ExpertStore(Fabric &fabric, const Config &cfg, bool tp) : fab_(fabric), cfg_(cfg), lay_(ExpertLayout::of(cfg)), tp_(tp) {
+ExpertStore::ExpertStore(Fabric &fabric, const Config &cfg, const kernels::MoeShape &shape)
+    : fab_(fabric), cfg_(cfg), lay_(ExpertLayout::of(cfg)), tp_(shape.tp), spans_(shape.spans), fp8_(cfg.fp8_experts()) {
   cards_ = static_cast<int>(fab_.size());
   layers_ = cfg.layers;
   experts_ = cfg.experts;
+  if (shape.cards != cards_)
+    throw std::runtime_error("expert store: the MoE shape is for " + std::to_string(shape.cards) + " cards, the fabric has " + std::to_string(cards_));
   if (experts_ % cards_) throw std::runtime_error("expert store: experts do not split over the cards");
   per_card_ = tp_ ? experts_ : experts_ / cards_;
   stride_ = lay_.stride;
-  if (tp_) tp_lay_ = kernels::moe_tp_layout(cfg.hidden, cfg.moe_inter, cards_, &stride_);
-  fp8_ = cfg.fp8_experts();
-  if (fp8_) {
-    if (!tp_) throw std::runtime_error("expert store: FP8 experts need the expert TP layout (moe_tp)");
-    fp8_lay_ = kernels::fp8_expert_layout(cfg.hidden, cfg.moe_inter, cards_);
-    stride_ = fp8_lay_.stride;
-  }
+  if (fp8_ && !tp_) throw std::runtime_error("expert store: FP8 experts need the expert TP layout (moe_tp)");
+  if (tp_) set_tp_layouts();
   hot_.assign(static_cast<size_t>(cards_) * layers_, 0);
   dev_.assign(hot_.size(), nullptr);
   cold_.assign(hot_.size(), nullptr);
+}
+
+// Every card's blob layout from its span of the expert columns. The store addresses every card's blobs by one stride,
+// so the cards' blobs must be one size: they are while the spans are the equal split.
+void ExpertStore::set_tp_layouts() {
+  for (int c = 0; c < cards_; ++c) {
+    size_t stride = 0;
+    if (fp8_) {
+      fp8_lay_.push_back(kernels::fp8_expert_layout(cfg_.hidden, cfg_.moe_inter, spans_[c]));
+      stride = fp8_lay_.back().stride;
+    } else {
+      tp_lay_.push_back(kernels::moe_tp_layout(cfg_.hidden, cfg_.moe_inter, spans_[c], &stride));
+    }
+    if (c == 0) stride_ = stride;
+    if (stride != stride_)
+      throw std::runtime_error("expert store: an expert's blob is " + std::to_string(stride) + " bytes on card " + std::to_string(c) + " and " +
+                               std::to_string(stride_) + " on card 0; the store holds one blob size for every card (give the cards equal spans of the expert columns)");
+  }
 }
 
 ExpertStore::~ExpertStore() {
@@ -257,7 +273,7 @@ void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &op
         if (fp8_) {  // FP8: each card's blob straight from the checkpoint tensors
           for (int c = 0; c < cards_; ++c) {
             uint8_t *dst = dst_of(c);
-            pack_expert_fp8(fp8_lay_, ck, buf, layer_experts_prefix(l), e, c, dst);
+            pack_expert_fp8(fp8_lay_[static_cast<size_t>(c)], ck, buf, layer_experts_prefix(l), e, dst);
             if (opt.hash) hash_[k * cards_ + c] = blob_hash(dst, S);
           }
           return;
@@ -270,11 +286,12 @@ void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &op
         if (full.size() != lay_.stride) full.assign(lay_.stride, 0);
         pack_expert(lay_, ck, buf, l, e, full.data());
         const auto fl = moe_blob_layout(lay_);
-        const size_t content = tp_lay_.dn_scales + static_cast<size_t>(kernels::moe_tp_scale_rows(cfg_.moe_inter, cards_)) * cfg_.hidden * 2;
         for (int c = 0; c < cards_; ++c) {
           uint8_t *dst = dst_of(c);
+          const kernels::MoeBlobLayout &tl = tp_lay_[static_cast<size_t>(c)];
+          const size_t content = kernels::moe_tp_content_bytes(tl, cfg_.hidden, spans_[c]);
           if (content < S) std::memset(dst + content, 0, S - content);
-          kernels::moe_split_tp(fl, cfg_.hidden, cfg_.moe_inter, cards_, c, full.data(), tp_lay_, dst);
+          kernels::moe_split_tp(fl, cfg_.hidden, cfg_.moe_inter, spans_[c], full.data(), tl, dst);
           if (opt.hash) hash_[k * cards_ + c] = blob_hash(dst, S);
         }
       });

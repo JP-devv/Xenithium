@@ -57,10 +57,11 @@ std::string expert_name(int layer, int expert, const char *proj, const char *par
 std::string layer_experts_prefix(int layer);  // kPrefix + "layers.L.mlp.experts."
 // The 6 checkpoint tensors of one expert, {gate, up, down}_proj.{weight, weight_scale_inv} in that order; for bulk reads.
 std::vector<const model::TensorInfo *> expert_tensors_fp8(const model::Checkpoint &ck, const std::string &prefix, int expert);
-// Card `card`'s blob of expert `expert` (lay = kernels::fp8_expert_layout(hidden, inter, cards)) from bytes already read into
-// buf (lay.stride bytes, the padding zeroed). Throws on a dtype or shape other than F8_E4M3 [out][in] + F32 [out/128][in/128].
+// The blob of expert `expert` on the card whose layout `lay` is (kernels::fp8_expert_layout of the card's span) from bytes
+// already read into buf (lay.stride bytes, the padding zeroed). Throws on a dtype or shape other than F8_E4M3 [out][in]
+// + F32 [out/128][in/128].
 void pack_expert_fp8(const kernels::Fp8ExpertLayout &lay, const model::Checkpoint &ck, const model::BulkBuffer &buf, const std::string &prefix, int expert,
-                     int card, uint8_t *out);
+                     uint8_t *out);
 // The same check of one expert's tensors, for callers that read them their own way.
 void check_expert_fp8(const kernels::Fp8ExpertLayout &lay, const std::vector<const model::TensorInfo *> &t);
 // The packer's source from those six tensors' bytes, in expert_tensors_fp8's order (the F32 scales read in place).

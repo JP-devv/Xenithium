@@ -810,12 +810,13 @@ TpBlobCheck check_tp_blob(xenithium::Fabric &fab, size_t card, const xenithium::
   const auto buf = xenithium::model::bulk_read(ck, q38::expert_tensors(ck, layer, e));
   std::vector<uint8_t> full(lay.stride, 0);
   q38::pack_expert(lay, ck, buf, layer, e, full.data());
+  const xenithium::util::CardSpan span = store.span(static_cast<int>(card));
   size_t tp_stride = 0;
-  const k::MoeBlobLayout tp_lay = k::moe_tp_layout(cfg.hidden, cfg.moe_inter, store.cards(), &tp_stride);
+  const k::MoeBlobLayout tp_lay = k::moe_tp_layout(cfg.hidden, cfg.moe_inter, span, &tp_stride);
   if (tp_stride != store.stride())
     throw std::runtime_error("store: the per-card blob stride is " + std::to_string(store.stride()) + " bytes, moe_tp_layout gives " + std::to_string(tp_stride));
   std::vector<uint8_t> want(tp_stride, 0), got(tp_stride);
-  k::moe_split_tp(q38::moe_blob_layout(lay), cfg.hidden, cfg.moe_inter, store.cards(), static_cast<int>(card), full.data(), tp_lay, want.data());
+  k::moe_split_tp(q38::moe_blob_layout(lay), cfg.hidden, cfg.moe_inter, span, full.data(), tp_lay, want.data());
   fab.compute(card).memcpy(got.data(), blob, got.size()).wait();
   TpBlobCheck r;
   r.bytes = got.size();
@@ -1506,7 +1507,7 @@ int moe_on_store(xenithium::Fabric &fab, const xenithium::load::DenseStore &dens
   namespace k = xenithium::kernels;
   namespace q38 = xenithium::arch::qwen38;
   using bf16 = sycl::ext::oneapi::bfloat16;
-  const q38::MoeSet ms = q38::MoeSet::from(dense, cfg, 2);
+  const q38::MoeSet ms = q38::MoeSet::from(dense, cfg, q38::moe_shape(cfg, 2, false));
   const int L = cfg.layers, per = store.per_card(), H = cfg.hidden, rows = 4;
   int rc = 0;
   const uint8_t **tab[2];
@@ -1679,7 +1680,8 @@ int cmd_store(const Options &o) {
                   static_cast<long long>(b.hot_experts_fit));
     }
   }
-  q38::ExpertStore store(fab, cfg, o.moe_tp);
+  const xenithium::kernels::MoeShape store_shape = q38::moe_shape(cfg, static_cast<int>(fab.size()), o.moe_tp);
+  q38::ExpertStore store(fab, cfg, store_shape);
   q38::ExpertStoreOptions so;
   so.hot_per_card = hot;
   so.pack_threads = o.threads;

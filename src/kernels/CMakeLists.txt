@@ -20,7 +20,7 @@ xenithium_kernel_family(linear_attention
 xenithium_kernel_family(moe
   SOURCES moe.cpp moe_rows.cpp moe_aff.cpp moe_fp8.cpp
   XL      moe_rows_gu.cpp moe_aff_rows.cpp moe_rows_fp8_blk.cpp
-  REF     moe_cpu.cpp fp8_experts.cpp)
+  REF     moe_cpu.cpp fp8_experts.cpp tp_blob.cpp)
 xenithium_kernel_family(residual
   SOURCES rmsnorm.cpp hc.cpp hc_fused.cpp)
 xenithium_kernel_family(embed

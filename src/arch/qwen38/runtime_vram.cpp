@@ -437,7 +437,8 @@ bool cold_flags_on(const ModelOptions &opt, bool staged, bool fetched) { return 
 
 ColdBytes cold_bytes(const Config &cfg, const ModelOptions &opt, int cards) {
   ColdBytes z;
-  expert_card_layout(cfg, cards, opt.moe_tp, &z.blob);
+  const kernels::MoeShape moe = moe_shape(cfg, cards, opt.moe_tp);
+  expert_card_layout(cfg, moe, &z.blob);
   const bool cpu_off = opt.moe_cpu.mode == "off";  // the exchange and the fetch run only without the MoE CPU path
   const size_t experts = static_cast<size_t>(cfg.experts);
   if (opt.moe_tp && opt.prefill_cold_stage > 0) {
@@ -452,7 +453,7 @@ ColdBytes cold_bytes(const Config &cfg, const ModelOptions &opt, int cards) {
     z.fetch_table = experts * sizeof(const uint8_t *);
     z.fetch_flags = experts;
   }
-  z.cold_flags = static_cast<size_t>(cfg.layers) * static_cast<size_t>(moe_shape(cfg, cards, opt.moe_tp).per_card());
+  z.cold_flags = static_cast<size_t>(cfg.layers) * static_cast<size_t>(moe.per_card());
   if (!cpu_off) z.cpu_state = kMoeCpuStateBytes;
   return z;
 }

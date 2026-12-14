@@ -356,8 +356,8 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
       std::fprintf(stderr, "model: --pf-route-trace needs expert TP (the many-row MoE's routing)\n");
       return 2;
     }
-    size_t stride = 0;
-    xenithium::kernels::moe_tp_layout(cfg.hidden, cfg.moe_inter, 2, &stride);
+    // the trace's byte figures use card 0's blob at two cards' equal halves of the expert columns
+    const size_t stride = xenithium::kernels::moe_tp_stride(cfg.hidden, cfg.moe_inter, xenithium::kernels::moe_even_spans(cfg.moe_inter, 2)[0]);
     std::FILE *f = std::fopen(g_pf_route_trace.c_str(), "wb");
     if (!f) throw std::runtime_error("model: cannot write " + g_pf_route_trace);
     const uint32_t magic = 0x31414C58u;  // 'XLA1'

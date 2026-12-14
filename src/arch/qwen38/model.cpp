@@ -95,9 +95,8 @@ std::optional<std::string> experts_option_conflict(const Config &cfg, const Mode
   if (!cfg.fp8_experts()) return std::nullopt;
   const std::string fp8 = "FP8 experts run the W8A16 kernels only";
   if (!opt.moe_tp) return fp8 + ": they need the expert TP layout (moe_tp), not EP";
-  if (cards < 1 || cfg.moe_inter % cards || (cfg.moe_inter / cards) % kernels::kFp8Block)
-    return fp8 + ": each card's moe_intermediate_size slice must be whole " + std::to_string(kernels::kFp8Block) + "-column scale blocks (" +
-           std::to_string(cfg.moe_inter) + " over " + std::to_string(cards) + " cards)";
+  if (const auto fault = kernels::moe_spans_fault(expert_spans(cfg, cards), cfg.moe_inter, kernels::kFp8Block))
+    return fp8 + ", whose 128 x 128 scale blocks no card's share may cut: " + *fault;
   if (opt.prefill_moe_a8) return fp8 + ", not the W4A8 prefill experts (--prefill-moe w4a8; take auto or w4a16)";
   if (opt.prefill_moe_bias) return fp8 + ", not the int4 widen's offset form (--prefill-moe w4a16-fast; take auto or w4a16)";
   if (opt.decode_moe_a8 > 0) return fp8 + ", not the W4A8 decode experts (--decode-moe w4a8; take auto or w4a16)";
@@ -279,11 +278,12 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   const bool early_reads = !opt.calib && reads_experts_ahead(dir, opt.moe_tp, static_cast<int>(fab.size()));
   std::promise<void> dense_read;  // set by the dense reader after its last read
   dense_ = std::make_unique<load::DenseStore>(fab);
+  const k::MoeShape moe_sh = model_moe_shape(cfg_, opt, nc_);  // the options' numerics, the scratch by the largest step, the cards' expert spans
   if (early_reads) {
     const util::HostMem hm = util::host_mem();
     const double layer_bytes = expert_read_bytes_per_layer(cfg_);
     const int ahead = hm.ok ? std::clamp(static_cast<int>(static_cast<double>(hm.available) / 4 / layer_bytes), 1, kExpertReadAhead) : 2;
-    experts_ = std::make_unique<ExpertStore>(fab, cfg_, opt.moe_tp);
+    experts_ = std::make_unique<ExpertStore>(fab, cfg_, moe_sh);
     experts_->start_reads(ck_, model::BulkOptions{}, ahead, dense_read.get_future().share());
     dense_->set_reads(kDenseReadAhead, [&dense_read] { dense_read.set_value(); });
   }
@@ -292,8 +292,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   head_ = std::make_unique<Head>(fab, *dense_, cfg_, buf_rows(), opt.head_rescore);
   cands_ = std::make_unique<HeadCands>(fab, head_->vocab_per_card(), buf_rows());  // before any VRAM fit
   hs_ = HcSet::from(*dense_, cfg_, nc_);
-  ms_ = MoeSet::from(*dense_, cfg_, nc_, opt.moe_tp);
-  ms_.shape = model_moe_shape(cfg_, opt, nc_);  // the options' numerics, the scratch by the largest step
+  ms_ = MoeSet::from(*dense_, cfg_, moe_sh);
   if (step_cap_ > k::kStepRows32 && (ms_.shape.rot || ms_.shape.a8 || !opt.moe_tp || opt.moe_cpu.mode != "off"))
     throw std::invalid_argument("qwen38 model: steps above 32 rows run the W4A16 experts tensor-parallel, without rotation and without the CPU path");
   gs_ = GdnSet::from(*dense_, cfg_, nc_);
@@ -814,7 +813,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   // Blobs per card: EP = the card's experts; TP = its 1/2 of every expert (half the bytes each).
   const int64_t per_total = static_cast<int64_t>(L) * cfg_.experts / (opt.moe_tp ? 1 : 2);
   size_t stride = 0;
-  expert_card_layout(cfg_, nc_, opt.moe_tp, &stride);
+  expert_card_layout(cfg_, ms_.shape, &stride);
   // the drafters' warm-up graphs: in the room a pool that keeps the step graphs' room leaves, else out of the hot experts
   double warm_up_keep_gib = drafter_warm_up_gib(opt);
   {
@@ -829,8 +828,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   if (opt.calib) {
     if (!opt.moe_tp) throw std::invalid_argument("qwen38 model: calib needs moe_tp");
     // a drafter may load (calib_mtp); its own experts stay where load_mtp put them
-    size_t st = ExpertLayout::of(cfg_).stride;
-    k::moe_tp_layout(cfg_.hidden, cfg_.moe_inter, nc_, &st);
+    const size_t st = k::moe_tp_stride(cfg_.hidden, cfg_.moe_inter, ms_.shape.span());
     calib_stride_ = st;
     const int per = cfg_.experts;
     for (int c = 0; c < nc_; ++c) {
@@ -948,7 +946,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     so.hot_per_card = opt.hot >= 0 ? std::min(opt.hot, fit) : fit;
     if (opt.hot >= 0 && so.hot_per_card < std::min(opt.hot, per_total)) ls_.hot_asked = opt.hot;
   }
-  if (!experts_) experts_ = std::make_unique<ExpertStore>(fab, cfg_, opt.moe_tp);
+  if (!experts_) experts_ = std::make_unique<ExpertStore>(fab, cfg_, ms_.shape);
   {  // the cold experts are pinned (never swapped): a plan past the host's RAM gets the process OOM-killed mid-load
     const util::HostMem hm = util::host_mem();
     const double need = static_cast<double>(per_total - so.hot_per_card) * static_cast<double>(stride) * nc_;  // a blob per card
@@ -2700,7 +2698,8 @@ void Model::setup_moe_cpu(const ModelOptions &opt) {
   if (ms_.shape.fp8()) return refuse("its kernels read int4 experts, not FP8");
   // the CPU kernels read 64-k half blocks; TP4's 160 columns per card come in 32-k quarters (cold
   // experts then stream over PCIe as at moe_cpu off)
-  if (k::moe_tp_piece(cfg_.moe_inter / nc_) != 64) return refuse("its kernels read 64-column halves; TP4's experts are in 32-column quarters");
+  for (int c = 0; c < nc_; ++c)
+    if (k::moe_tp_piece(ms_.shape_of(c).span()) != k::kMoeSpanHalf) return refuse("its kernels read 64-column halves; TP4's experts are in 32-column quarters");
   if (!experts_ || ls_.cold[0] == 0) return refuse("every expert is in VRAM");
   if (k::kMoeCpuRows * cfg_.topk > k::kMoeCpuMax) return refuse("top-k past the pool's request size");
   const k::MoeCpuIsa isa = k::moe_cpu_detect(o.mode);
@@ -2708,7 +2707,6 @@ void Model::setup_moe_cpu(const ModelOptions &opt) {
     return refuse(o.mode == "auto" ? "this CPU has neither AVX-512 BF16 nor AVX2 + FMA" : "this CPU has no " + o.mode);
   const int threads = std::clamp(o.threads, 1, 64);
   const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
-  const auto lay = k::moe_tp_layout(cfg_.hidden, cfg_.moe_inter, nc_, nullptr);
   // the CPU path's wait bound: timeout_ms in GPU timestamp cycles (rt::kWaitBoundCyclesPerMs: at least that long on every card)
   const uint64_t cycles = static_cast<uint64_t>(std::max(1, o.timeout_ms)) * rt::kWaitBoundCyclesPerMs;
   std::string cores;
@@ -2722,9 +2720,10 @@ void Model::setup_moe_cpu(const ModelOptions &opt) {
     K.mem.push_back(mail), K.mem.push_back(xh), K.mem.push_back(yh), K.mem.push_back(state);
     k::moe_cpu_state_init(fab_.compute(c), state).wait();
     k::MoeCpuShape cs;
-    cs.hidden = cfg_.hidden, cs.inter_c = cfg_.moe_inter / nc_, cs.card = c, cs.cards = nc_;  // TP1 = whole experts
+    cs.hidden = cfg_.hidden, cs.span = ms_.shape_of(c).span();  // one card = whole experts
     cs.gu_ks = opt.moe_gu_ksplit > 0 ? opt.moe_gu_ksplit : 8;
     cs.dn_ks = opt.moe_dn_ksplit > 0 ? opt.moe_dn_ksplit : 2;
+    const k::MoeBlobLayout &lay = ms_.w[static_cast<size_t>(c)].front().blob;  // the card's blob layout (its span's)
     cs.gu_codes = lay.gu_codes, cs.dn_codes = lay.dn_codes, cs.gu_scales = lay.gu_scales, cs.dn_scales = lay.dn_scales;
     k::MoeCpuOptions po;
     po.isa = isa, po.threads = threads, po.pct = o.pct, po.min_rows = o.min_rows, po.timeout_ms = o.timeout_ms, po.spin_us = o.spin_us;

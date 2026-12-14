@@ -86,13 +86,12 @@ void check_expert_fp8(const k::Fp8ExpertLayout &lay, const std::vector<const mod
   }
 }
 
-void pack_expert_fp8(const k::Fp8ExpertLayout &lay, const model::Checkpoint &ck, const model::BulkBuffer &buf, const std::string &prefix, int expert, int card,
-                     uint8_t *out) {
+void pack_expert_fp8(const k::Fp8ExpertLayout &lay, const model::Checkpoint &ck, const model::BulkBuffer &buf, const std::string &prefix, int expert, uint8_t *out) {
   const auto t = expert_tensors_fp8(ck, prefix, expert);
   check_expert_fp8(lay, t);
   std::array<const uint8_t *, 6> bytes{};
   for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = buf.data(*t[i]);
-  k::fp8_pack_expert(lay, fp8_expert_src(bytes), card, out);
+  k::fp8_pack_expert(lay, fp8_expert_src(bytes), out);
 }
 
 k::Fp8ExpertSrc fp8_expert_src(std::span<const uint8_t *const, 6> bytes) {

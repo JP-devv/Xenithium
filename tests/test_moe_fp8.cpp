@@ -402,19 +402,20 @@ Dev make_dev(xenithium::Fabric &f, const Bank &b, int cards, int card, const std
   k::MoeShape &s = d.s;
   s = k::MoeShape{b.H, b.I, b.E, b.K, b.SI, cards, card};
   s.tp = true, s.format = k::MoeWeightFormat::fp8;
+  s.spans = k::moe_even_spans(b.I, cards);
   std::vector<uint16_t> rp(k::dense_packed_elems(b.router_n, b.H));
   k::pack_dense_bf16(b.router_bits.data(), b.router_n, b.H, rp.data());
   d.w.router = k::DenseWeights{up(f, rp, d.mem), nullptr, k::DenseKind::bf16, b.router_n, b.H};
   d.w.shared_gu = k::DenseWeights{up(f, b.sgu_p, d.mem), up(f, b.sgu_s, d.mem), k::DenseKind::i8, 2 * b.SI, b.H};
   d.w.shared_down = k::DenseWeights{up(f, b.sdn_p, d.mem), up(f, b.sdn_s, d.mem), k::DenseKind::i8, b.H, b.SI};
   size_t stride = 0;
-  d.w.blob = k::moe_fp8_blob(b.H, b.I, cards, &stride);
-  const k::Fp8ExpertLayout lay = k::fp8_expert_layout(b.H, b.I, cards);
+  d.w.blob = k::moe_fp8_blob(b.H, b.I, s.span(), &stride);
+  const k::Fp8ExpertLayout lay = k::fp8_expert_layout(b.H, b.I, s.span());
   std::vector<uint8_t> all(b.src.size() * stride);
   std::vector<int> idx(static_cast<size_t>(b.E), 0);
   int i = 0;
   for (const auto &[e, src] : b.src) {
-    k::fp8_pack_expert(lay, src.view(), card, all.data() + static_cast<size_t>(i) * stride);
+    k::fp8_pack_expert(lay, src.view(), all.data() + static_cast<size_t>(i) * stride);
     idx[static_cast<size_t>(e)] = i++;
   }
   const uint8_t *blobs = up(f, all, d.mem);
@@ -507,7 +508,7 @@ constexpr uint32_t kPoison32 = 0xA5A5A5A5u;
 class ExactRefs {
  public:
   ExactRefs(const Bank &b, const std::vector<float> &x, DownData down, int cards, int card)
-      : b_(b), x_(x), down_(down), lay_(k::fp8_expert_layout(b.H, b.I, cards)), card_(card) {}
+      : b_(b), x_(x), down_(down), lay_(k::fp8_expert_layout(b.H, b.I, k::moe_even_spans(b.I, cards)[card])), card_(card) {}
   struct Pair {
     std::vector<float> h;        // [inter_c] from x (bf16 values)
     std::vector<float> h_teach;  // [inter_c] the down gates' input
@@ -517,7 +518,7 @@ class ExactRefs {
     Pair &p = pairs_[{row, e}];
     const k::Fp8ExpertSrc src = b_.src.at(e).view();
     if (want_h && p.h.empty()) {
-      const k::Fp8GateUpRef r = k::fp8_gate_up_ref(lay_, src, card_, x_.data() + static_cast<size_t>(row) * b_.H, 1, 1);
+      const k::Fp8GateUpRef r = k::fp8_gate_up_ref(lay_, src, x_.data() + static_cast<size_t>(row) * b_.H, 1, 1);
       order_free_ &= r.order_free;
       for (const float g : r.g) {
         const float gb = k::bf16_value(k::bf16_bits(g));
@@ -527,8 +528,8 @@ class ExactRefs {
     }
     if (p.y.empty()) {
       p.h_teach = teacher_h(row, e);
-      const k::Fp8DownRef y = k::fp8_down_ref(lay_, src, card_, p.h_teach.data(), 1, false);
-      const k::Fp8DownRef yb = k::fp8_down_ref(lay_, src, card_, p.h_teach.data(), 1, true);
+      const k::Fp8DownRef y = k::fp8_down_ref(lay_, src, p.h_teach.data(), 1, false);
+      const k::Fp8DownRef yb = k::fp8_down_ref(lay_, src, p.h_teach.data(), 1, true);
       order_free_ &= y.order_free && yb.order_free;
       p.y = y.y, p.y_bf16 = yb.y;
       if (down_ == DownData::all_codes_one_hot) note_codes(p.h_teach, e);
@@ -547,7 +548,7 @@ class ExactRefs {
  private:
   std::vector<float> teacher_h(int row, int e) const {
     std::mt19937 rng(static_cast<uint32_t>(row) * 1000003u + static_cast<uint32_t>(e) * 7919u + static_cast<uint32_t>(card_) * 13u);
-    std::vector<float> h(static_cast<size_t>(lay_.inter_c), 0.f);
+    std::vector<float> h(static_cast<size_t>(lay_.span.len), 0.f);
     if (down_ == DownData::window_dense) {
       std::uniform_int_distribution<int> ui(-kTeacherHMax, kTeacherHMax);
       for (auto &v : h) v = static_cast<float>(ui(rng));
@@ -559,7 +560,7 @@ class ExactRefs {
   void note_codes(const std::vector<float> &h, int e) {
     const size_t kk = static_cast<size_t>(std::find(h.begin(), h.end(), 1.f) - h.begin());
     const uint8_t *down = b_.src.at(e).d.data();
-    for (int n = 0; n < b_.H; ++n) codes_.insert(down[static_cast<size_t>(n) * b_.I + static_cast<size_t>(card_) * lay_.inter_c + kk]);
+    for (int n = 0; n < b_.H; ++n) codes_.insert(down[static_cast<size_t>(n) * b_.I + static_cast<size_t>(lay_.span.start) + kk]);
   }
   const Bank &b_;
   const std::vector<float> &x_;
@@ -753,9 +754,9 @@ void exact_kernel_gates(xenithium::Fabric &f, Bank &b, DownData down, bool gate_
                                                     std::to_string(kFiniteCodes) + " finite codes");
   }
   // The reference's ksplit order (the decode kernel's KS parts) gives the same bits on order-free inputs.
-  const k::Fp8ExpertLayout lay = k::fp8_expert_layout(b.H, b.I, 1);
-  const auto whole = k::fp8_gate_up_ref(lay, b.src.begin()->second.view(), 0, x.data(), 4, 1);
-  const auto parts = k::fp8_gate_up_ref(lay, b.src.begin()->second.view(), 0, x.data(), 4, 8);
+  const k::Fp8ExpertLayout lay = k::fp8_expert_layout(b.H, b.I, k::moe_even_spans(b.I, 1)[0]);
+  const auto whole = k::fp8_gate_up_ref(lay, b.src.begin()->second.view(), x.data(), 4, 1);
+  const auto parts = k::fp8_gate_up_ref(lay, b.src.begin()->second.view(), x.data(), 4, 8);
   expect(whole.h == parts.h && whole.order_free && parts.order_free, b.name + ": fp8_gate_up_ref ksplit 8 == ksplit 1 on order-free inputs");
 }
 
@@ -827,6 +828,7 @@ void test_rows(xenithium::Fabric &f, Bank &b, const std::vector<float> &x, int M
   char what[500];
   k::MoeShape s1{H, I, E, K, b.SI, 1, 0};
   s1.tp = true, s1.down_bf16 = true;  // moe_rows rounds each y_e to bf16
+  s1.spans = k::moe_even_spans(I, 1);
   k::MoeRefOut o;
   k::moe_ref(s1, M, x.data(), b.ref, o);
   {  // TP1 whole
@@ -923,12 +925,13 @@ void load_routed(Bank &b, const std::vector<float> &x, int rows) {
 
 // The host packer's layout and bytes against the definition, element by element (a few experts, both cards).
 void test_pack(Bank &b) {
-  const k::Fp8ExpertLayout l2 = k::fp8_expert_layout(b.H, b.I, 2);
+  const xenithium::util::CardSpans halves = k::moe_even_spans(b.I, 2);
+  const k::Fp8ExpertLayout l2 = k::fp8_expert_layout(b.H, b.I, halves[0]);  // card 1's sections sit at the same offsets: the halves are alike
   bool ok = l2.stride % 1024 == 0 && l2.dn_codes == static_cast<size_t>(b.H) * b.I && l2.gu_scales == l2.dn_codes + static_cast<size_t>(b.H) * b.I / 2;
   std::vector<uint8_t> blob(l2.stride);
   const auto &[e, src] = *b.src.begin();
   for (int c = 0; c < 2 && ok; ++c) {
-    k::fp8_pack_expert(l2, src.view(), c, blob.data());
+    k::fp8_pack_expert(k::fp8_expert_layout(b.H, b.I, halves[c]), src.view(), blob.data());
     const int IC = b.I / 2, TI = IC / 16, T = b.H / 16;
     for (int n = 0; n < IC && ok; n += 37)
       for (int kk = 0; kk < b.H; kk += 13) {

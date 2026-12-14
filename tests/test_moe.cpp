@@ -185,10 +185,18 @@ T *up(xenithium::Fabric &f, int c, const std::vector<T> &v, std::vector<void *> 
   mem.push_back(p);
   return p;
 }
+// A model's shape on card c of `cards`: under TP with the equal spans of the expert columns.
+k::MoeShape card_shape(const k::MoeShape &model, int c, int cards) {
+  k::MoeShape s = model;
+  s.cards = cards, s.card = c;
+  if (s.tp) s.spans = k::moe_even_spans(s.inter, cards);
+  return s;
+}
 Card make_card(xenithium::Fabric &f, int c, const Model &m, int cards) {
   Card d;
   d.q = &f.compute(c);
   const auto &s = m.s;
+  const k::MoeShape sh = card_shape(s, c, cards);
   std::vector<uint16_t> rp(k::dense_packed_elems(m.router_n, s.hidden));
   k::pack_dense_bf16(m.router_bits.data(), m.router_n, s.hidden, rp.data());
   d.w.router = k::DenseWeights{up(f, c, rp, d.mem), nullptr, k::DenseKind::bf16, m.router_n, s.hidden};
@@ -199,10 +207,10 @@ Card make_card(xenithium::Fabric &f, int c, const Model &m, int cards) {
   size_t stride = m.stride;
   k::MoeBlobLayout lay = m.lay;
   if (s.tp) {
-    lay = k::moe_tp_layout(s.hidden, s.inter, cards, &stride);
+    lay = k::moe_tp_layout(s.hidden, s.inter, sh.span(), &stride);
     for (const auto &e : m.ex) {
       std::vector<uint8_t> cut(stride, 0);
-      k::moe_split_tp(m.lay, s.hidden, s.inter, cards, c, e.blob.data(), lay, cut.data());
+      k::moe_split_tp(m.lay, s.hidden, s.inter, sh.span(), e.blob.data(), lay, cut.data());
       all.insert(all.end(), cut.begin(), cut.end());
     }
   } else {
@@ -214,9 +222,6 @@ Card make_card(xenithium::Fabric &f, int c, const Model &m, int cards) {
   for (int i = 0; i < per; ++i) table[i] = blobs + static_cast<size_t>(alias(m, first + i)) * stride;
   d.w.blobs = up(f, c, table, d.mem);
   d.w.blob = lay;
-  k::MoeShape sh = s;
-  sh.cards = cards;
-  sh.card = c;
   auto dev = [&](size_t bytes) {
     void *p = f.alloc(c, bytes);
     d.mem.push_back(p);
@@ -274,7 +279,7 @@ void read_h(sycl::queue &q, const k::MoeShape &s, int rows, const k::MoeScratch 
     if (v.empty()) v.assign(n, 0.f);
     for (int i = n0; i < n1; ++i) v[i] = k::bf16_value(hb[(static_cast<size_t>(slot) * M + r) * HW + i - shift]);
   };
-  const int il = s.inter_local(), e0 = s.tp ? s.card * il : 0;
+  const int il = s.inter_local(), e0 = s.inter_start();
   for (int u = 0; u < rt.count; ++u)
     for (int r = 0; r < rows; ++r)
       if ((rt.mask[u] >> r) & 1u) fill(out[{r, rt.expert[u]}], u, r, e0, e0 + il, s.inter, e0);
@@ -364,6 +369,7 @@ void test_route_record(xenithium::Fabric &f) {
     k::MoeShape s;
     s.hidden = 256, s.inter = 64, s.experts = ly.experts, s.topk = kTopk, s.shared_inter = 64;
     s.cards = ly.cards, s.card = ly.card, s.tp = ly.tp;
+    if (s.tp) s.spans = k::moe_even_spans(s.inter, s.cards);
     const int E = ly.experts, ld = E + 1, per = ly.tp ? E : E / ly.cards;
     const int l0 = ly.tp ? 0 : ly.card * per, l1 = l0 + per;
     std::vector<const uint8_t *> hb(static_cast<size_t>(per));
@@ -470,9 +476,7 @@ void test_route_record(xenithium::Fabric &f) {
 // One card, cards = 1: every expert lives here.
 void test_one(xenithium::Fabric &f, const Model &m, const char *tag) {
   Card d = make_card(f, 0, m, 1);
-  k::MoeShape s = m.s;
-  s.cards = 1;
-  s.card = 0;
+  k::MoeShape s = card_shape(m.s, 0, 1);
   for (int rows : {1, 3, 4, 5, 8}) {
     const auto x = make_x(s.hidden, 500u + rows);
     k::MoeRefOut o;
@@ -592,9 +596,7 @@ void test_wide(xenithium::Fabric &f, const Model &m0, const char *tag) {
   Model m = m0;
   m.s.rows_cap = k::kMoeRows;
   Card d = make_card(f, 0, m, 1);
-  k::MoeShape s = m.s;
-  s.cards = 1;
-  s.card = 0;
+  k::MoeShape s = card_shape(m.s, 0, 1);
   const size_t H = static_cast<size_t>(s.hidden);
   struct WideShape {
     int shape, first;  // the shape's rows; the step's first rows as their own step (the shape below)
@@ -649,9 +651,7 @@ void test_wide(xenithium::Fabric &f, const Model &m0, const char *tag) {
 // whose groups quantise losslessly, h == the W4A16 h bit for bit (int32 sums are exact).
 void test_a8(xenithium::Fabric &f, const Model &m, const char *tag) {
   Card d = make_card(f, 0, m, 1);
-  k::MoeShape s = m.s;
-  s.cards = 1;
-  s.card = 0;
+  k::MoeShape s = card_shape(m.s, 0, 1);
   k::MoeShape s8 = s;  // the separate rot_quant launches (writes sc.hq / sc.hs, read back below)
   s8.a8 = true;
   s8.a8_fuse = false;
@@ -850,8 +850,7 @@ void test_cards(xenithium::Fabric &f, const Model &m, const char *tag) {
   std::vector<k::MoeShape> s(C, m.s);
   for (int c = 0; c < C; ++c) {
     d.push_back(make_card(f, c, m, C));
-    s[c].cards = C;
-    s[c].card = c;
+    s[c] = card_shape(m.s, c, C);
     d[c].wire.inbox = static_cast<uint32_t *>(f.alloc_mailbox(c, k::moe_wire_words(s[c]) * 4));
     d[c].wire.error = static_cast<uint32_t *>(f.alloc(c, 4096));
   }
@@ -1007,7 +1006,7 @@ void test_cards(xenithium::Fabric &f, const Model &m, const char *tag) {
   // Two cards == one card's grouping? Not bitwise (EP regroups the sum); the reference with
   // cards = 1 is within the bound of the two-card result.
   {
-    k::MoeShape s1 = m.s;
+    k::MoeShape s1 = card_shape(m.s, 0, 1);
     k::MoeRefOut o1;
     k::moe_ref(s1, rows, xs[0].data(), m.ref, o1);
     const Cmp c = compare(per_input[0], o1.out, m.s.hidden);
@@ -1092,17 +1091,18 @@ void test_cpu(xenithium::Fabric &f, const Model &m0, const char *tag) {
   std::vector<void *> hostmem;
   k::MoeCpuLink link[2];
   std::unique_ptr<k::MoeCpuPool> pool[2];
-  size_t stride = 0;
-  const k::MoeBlobLayout lay = k::moe_tp_layout(H, m.s.inter, 2, &stride);
+  const xenithium::util::CardSpans halves = k::moe_even_spans(m.s.inter, 2);
+  const size_t stride = k::moe_tp_stride(H, m.s.inter, halves[0]);
+  const k::MoeBlobLayout lay[2] = {k::moe_tp_layout(H, m.s.inter, halves[0], nullptr), k::moe_tp_layout(H, m.s.inter, halves[1], nullptr)};
   for (int c = 0; c < 2; ++c) {
-    s[c].cards = 2, s[c].card = c;
+    s[c] = card_shape(m.s, c, 2);
     d[c].wire.inbox = static_cast<uint32_t *>(f.alloc_mailbox(c, k::moe_wire_words(s[c]) * 4));
     d[c].wire.error = static_cast<uint32_t *>(f.alloc(c, 4096));
     d[c].mem.push_back(d[c].wire.inbox), d[c].mem.push_back(d[c].wire.error);
     // pinned host copies of this card's distinct blobs; every third expert's entry points there
     auto *host = static_cast<uint8_t *>(f.alloc_host(static_cast<size_t>(m.distinct) * stride));
     hostmem.push_back(host);
-    for (int i = 0; i < m.distinct; ++i) k::moe_split_tp(m.lay, H, m.s.inter, 2, c, m.ex[i].blob.data(), lay, host + static_cast<size_t>(i) * stride);
+    for (int i = 0; i < m.distinct; ++i) k::moe_split_tp(m.lay, H, m.s.inter, halves[c], m.ex[i].blob.data(), lay[c], host + static_cast<size_t>(i) * stride);
     std::vector<const uint8_t *> table(m.s.experts);
     f.compute(c).memcpy(table.data(), d[c].w.blobs, table.size() * 8).wait();
     std::vector<uint8_t> cold(std::max(m.s.experts, 4096), 0);
@@ -1124,8 +1124,8 @@ void test_cpu(xenithium::Fabric &f, const Model &m0, const char *tag) {
     for (int c = 0; c < 2; ++c) {
       pool[c].reset();
       k::MoeCpuShape cs;
-      cs.hidden = H, cs.inter_c = m.s.inter / 2, cs.card = c, cs.cards = 2;
-      cs.gu_codes = lay.gu_codes, cs.dn_codes = lay.dn_codes, cs.gu_scales = lay.gu_scales, cs.dn_scales = lay.dn_scales;
+      cs.hidden = H, cs.span = halves[c];
+      cs.gu_codes = lay[c].gu_codes, cs.dn_codes = lay[c].dn_codes, cs.gu_scales = lay[c].gu_scales, cs.dn_scales = lay[c].dn_scales;
       k::MoeCpuOptions o;
       o.isa = isa, o.threads = 4, o.first_core = -1, o.stall_us = stall_us;
       pool[c] = std::make_unique<k::MoeCpuPool>(cs, o, link[c].mail, reinterpret_cast<const uint16_t *>(link[c].x), const_cast<float *>(link[c].y));
@@ -1381,7 +1381,7 @@ void test_rows_quad(xenithium::Fabric &f, const Model &m0, const char *tag, int 
   k::WireQuad dq, rq;
   for (int c = 0; c < C; ++c) {
     d.push_back(make_card(f, c, m, C));
-    s[c].cards = C, s[c].card = c;
+    s[c] = card_shape(m.s, c, C);
     auto dev = [&](size_t bytes) {
       void *p = f.alloc(c, std::max<size_t>(bytes, 64));
       mem[c].push_back(p);
@@ -1540,8 +1540,7 @@ void test_rows(xenithium::Fabric &f, const Model &m0, const char *tag, int M) {
   const auto xb = bits_of(xv);
   for (int c = 0; c < C; ++c) {
     d[c] = make_card(f, c, m, C);
-    s[c].cards = C;
-    s[c].card = c;
+    s[c] = card_shape(m.s, c, C);
     auto dev = [&](size_t bytes) {
       void *p = f.alloc(c, std::max<size_t>(bytes, 64));
       mem[c].push_back(p);
@@ -1673,8 +1672,7 @@ void test_rows(xenithium::Fabric &f, const Model &m0, const char *tag, int M) {
       k::MoeRowsScratch st[2] = {rs[0], rs[1]};
       std::vector<void *> smem[2];
       for (int c = 0; c < C; ++c) {
-        size_t sstride = 0;
-        k::moe_tp_layout(s[c].hidden, s[c].inter, C, &sstride);
+        const size_t sstride = k::moe_tp_stride(s[c].hidden, s[c].inter, s[c].span());
         auto sdev = [&](size_t bytes) {
           void *p = f.alloc(c, std::max<size_t>(bytes, 4096));
           smem[c].push_back(p);

@@ -92,19 +92,21 @@ void pack_full_blob(const q38::ExpertLayout &lay, const q::ExpertQuant &e, uint8
     for (int n = 0; n < H; ++n) ds[static_cast<size_t>(gi) * H + n] = e.dn_s[static_cast<size_t>(n) * (I / 128) + gi];
 }
 
-// Every expert's per-card TP blobs: regions[c] = [experts][tp stride].
+// Every expert's per-card TP blobs: regions[c] = [experts][tp stride]. The prepacked blobs are two cards' equal halves
+// of the expert columns, whatever spans a later load gives its cards.
 void pack_tp_regions(const q38::Config &cfg, const std::vector<q::ExpertQuant> &res, std::vector<std::vector<uint8_t>> &regions, int threads) {
   const q38::ExpertLayout lay = q38::ExpertLayout::of(cfg);
   const k::MoeBlobLayout fl = q38::moe_blob_layout(lay);
-  size_t st = lay.stride;
-  const k::MoeBlobLayout tl = k::moe_tp_layout(cfg.hidden, cfg.moe_inter, 2, &st);
+  const xenithium::util::CardSpans halves = k::moe_even_spans(cfg.moe_inter, 2);
+  const size_t st = k::moe_tp_stride(cfg.hidden, cfg.moe_inter, halves[0]);
+  const k::MoeBlobLayout tl[2] = {k::moe_tp_layout(cfg.hidden, cfg.moe_inter, halves[0], nullptr), k::moe_tp_layout(cfg.hidden, cfg.moe_inter, halves[1], nullptr)};
   regions.assign(2, std::vector<uint8_t>(st * res.size(), 0));
   pfor(static_cast<int>(res.size()), threads, [&](int e) {
     thread_local std::vector<uint8_t> full;
     full.assign(lay.stride, 0);
     pack_full_blob(lay, res[static_cast<size_t>(e)], full.data());
     for (int c = 0; c < 2; ++c)
-      k::moe_split_tp(fl, cfg.hidden, cfg.moe_inter, 2, c, full.data(), tl, regions[static_cast<size_t>(c)].data() + static_cast<size_t>(e) * st);
+      k::moe_split_tp(fl, cfg.hidden, cfg.moe_inter, halves[c], full.data(), tl[c], regions[static_cast<size_t>(c)].data() + static_cast<size_t>(e) * st);
   });
 }
 

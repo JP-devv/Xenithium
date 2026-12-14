@@ -253,7 +253,7 @@ memory::Demand demand(const serve::Options &o, const model::ModelConfig &cfg, st
   p.kv_shard = mo.kv_split == kernels::QsaKvSplit::tokens ? model::DeployParams::KvShard::tokens : model::DeployParams::KvShard::heads;
   const model::Budget b = arch->budget(ck, p);
   size_t stride = 0;
-  expert_card_layout(c, cards, true, &stride);  // TP2: each card holds its half of every expert; TP1 whole (int4 or FP8)
+  expert_card_layout(c, moe_shape(c, cards, true), &stride);  // TP2: each card holds its half of every expert; TP1 whole (int4 or FP8)
   // the weights as the load reads them: the dense store's plans sized from the checkpoints' tensors; the MTP layer also
   // holds its own routed experts in the target's blob layout
   double weights_gib = static_cast<double>(std::ranges::max(load::dense_card_bytes(ck, dense_plan_of(ck, *arch, mo, cards).specs, cards))) / G;

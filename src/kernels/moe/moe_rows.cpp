@@ -335,7 +335,7 @@ template <int PK>
 sycl::event down(sycl::queue &q, const MoeShape &s, int max_segs, const MoeWeights &w, const MoeRowsScratch &sc) {
   constexpr int kPB = kPieceBytes<PK>, PG = kGroup / PK;
   const int H = s.hidden, I = s.inter_local(), tiles = H / kW, NP = I / PK;
-  const int pg0 = s.card * NP;
+  const int pg0 = s.inter_start() / PK;  // this card's first piece among the expert's
   const MoeBlobLayout lay = w.blob;
   const uint8_t *const *blobs = w.blobs;
   const int32_t *seg = sc.seg, *seg_n = sc.seg_n;
@@ -483,7 +483,7 @@ sycl::event gate_up8(sycl::queue &q, const MoeShape &s, int max_segs, const MoeW
 // down on W4A8: the work split of down, h as int8 with one scale per (list row, 64-k half block).
 sycl::event down8(sycl::queue &q, const MoeShape &s, int max_segs, const MoeWeights &w, const MoeRowsScratch &sc) {
   const int H = s.hidden, I = s.inter_local(), tiles = H / kW, NH = I / kHalf;
-  const int hg0 = s.card * NH;
+  const int hg0 = s.inter_start() / kHalf;  // this card's first half block among the expert's
   const MoeBlobLayout lay = w.blob;
   const uint8_t *const *blobs = w.blobs;
   const int32_t *seg = sc.seg, *seg_n = sc.seg_n;
@@ -671,12 +671,12 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
   if (s.fp8() && (s.rot || a8 || s.w4_bias))
     throw std::invalid_argument("moe_rows: FP8 experts run W8A16 (moe_fp8.hpp): no rotation, no W4A8 (a8), no w4_bias");
   if (s.experts > kGroupItems || s.experts > 32 * kLanes || s.topk > kMoeMaxTopk || s.topk > kLanes) throw std::invalid_argument("moe_rows: experts / topk");
-  if (s.hidden % kCombineCols || s.inter_local() % kQuarter || s.shared_inter % kW) throw std::invalid_argument("moe_rows: shape");
+  if (s.hidden % kCombineCols || s.shared_inter % kW) throw std::invalid_argument("moe_rows: shape");
   // W4A8 on the block list (160, 256 or 320 columns per card): the block kernels with per-segment h scales; without it the
-  // per-segment kernels with 64-wide h groups, which would cut a 160-column card
+  // per-segment kernels with 64-wide h groups, which would cut a 160-column card (as rot's H_64 blocks would)
   const bool blocks8 = a8 && sc.blk && sc.blk_n && moe_rows_blk8_shape(s);
-  if (((a8 && !blocks8) || s.rot) && s.inter_local() % kHalf)  // the h quant groups / H_64 blocks are 64 wide
-    throw std::invalid_argument("moe_rows: W4A8 needs 64-column cards or the TP4 block list; rot needs 64-column cards");
+  const bool by_halves = (a8 && !blocks8) || s.rot;
+  moe_check_columns(s, s.fp8() ? kMoeSpanGroup : by_halves ? kMoeSpanHalf : kMoeSpanQuarter, "moe_rows");
   if (a8 && (!sc.xq || !sc.xs || !sc.hq || !sc.hs)) throw std::invalid_argument("moe_rows: W4A8 without its scratch");
   if (s.rot && !sc.xr) throw std::invalid_argument("moe_rows: rot without sc.xr");
   if (wire && m > wire->rows_max) throw std::invalid_argument("moe_rows: more rows than the wire holds");
@@ -770,7 +770,7 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
     const int max_blks = moe_rows_max_blks(s, m);
     ev.gate_up = blocks ? moe_rows_gate_up_blk(q, s, max_blks, xe, ws, sc) : moe_rows_gate_up(q, s, max_segs, xe, ws, sc);
     if (s.rot && m > 0) moe_hadamard_rows(q, m * s.topk, s.inter_local(), s.inter_local(), sc.h, sc.h, kHalf);
-    const bool quarters = moe_tp_piece(s.inter_local()) == kQuarter;  // TP4's 160 columns per card
+    const bool quarters = moe_tp_piece(s.span()) == kQuarter;  // TP4's 160 columns per card
     ev.down = blocks                ? moe_rows_down_blk(q, s, max_blks, ws, sc)
               : s.hidden % 32 == 0 ? moe_rows_down2(q, s, max_segs, ws, sc)
               : quarters           ? down<kQuarter>(q, s, max_segs, ws, sc)
