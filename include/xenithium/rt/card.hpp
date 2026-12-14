@@ -41,9 +41,14 @@ uint64_t emulated_vram_cut(const l0::DeviceInfo &info);
 // Prints card_view(info).describe to stderr the first time a process opens that device.
 void log_card(size_t index, const l0::DeviceInfo &info);
 
-// The launch profile of the cards `infos` (one fabric) under XEN_LAUNCH_PROFILE, one per card; prints the "profile:"
-// line and its warnings the first time a process resolves that text. Throws on a bad XEN_EMU_CARD / XEN_LAUNCH_PROFILE.
-std::vector<LaunchProfile> resolve_launch_profiles(std::span<const l0::DeviceInfo> infos);
+// The profile of the cards `infos` (one fabric) under XEN_LAUNCH_PROFILE and XEN_LAUNCH_FORMS: a launch profile per
+// card and the pair's rows; prints the "profile:" line and its warnings the first time a process resolves that text.
+// Throws on a bad XEN_EMU_CARD / XEN_LAUNCH_PROFILE / XEN_LAUNCH_FORMS.
+FabricProfile resolve_fabric(std::span<const l0::DeviceInfo> infos);
+
+// Prints how a two-card call's rows divide ("profile: ...") the first time a process says that text: called by a model
+// whose calls follow the fabric's rows, when they are not the halves.
+void log_pair_rows(const PairRows &rows);
 
 // Prints a fallback's line once per process and text (a fallback must not apply silently).
 inline void log_fallback_once(const std::string &what) {

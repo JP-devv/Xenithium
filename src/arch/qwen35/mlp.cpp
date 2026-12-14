@@ -206,12 +206,11 @@ void Mlp::run_rows(int m, const std::vector<const bf16 *> &x, const std::vector<
     };
     if (send && send[c] && !dn_lora) {  // the peer's rows first, their copy beside the own rows (a LoRA down: the plain sum)
       const kernels::PairSplitSend &sd = *send[c];
-      int lo = 0, hi = 0;
-      kernels::pair_split_owner_rows(1 - static_cast<int>(c), m, &lo, &hi);
-      if (hi > lo) down(lo, hi - lo);
-      sent_[c] = kernels::pair_split_send(q, sd.side, static_cast<int>(c), m, hidden_, r.part, *sd.sp, sd.seq);
-      kernels::pair_split_owner_rows(static_cast<int>(c), m, &lo, &hi);
-      if (hi > lo) ev_[c].down = down(lo, hi - lo);
+      const int card = static_cast<int>(c);
+      const kernels::RowRange peer = kernels::pair_split_owner_rows(*sd.sp, 1 - card, m), own = kernels::pair_split_owner_rows(*sd.sp, card, m);
+      if (peer.rows() > 0) down(peer.lo, peer.rows());
+      sent_[c] = kernels::pair_split_send(q, sd.side, card, m, hidden_, r.part, *sd.sp, sd.seq);
+      if (own.rows() > 0) ev_[c].down = down(own.lo, own.rows());
     } else {
       ev_[c].down = down(0, m);
     }

@@ -111,7 +111,7 @@ bool pf_gdn_owner_on(const Config &cfg, const ModelOptions &opt, int cards) {
   return prefill_owner_rows(opt, cards) && opt.moe_tp && opt.prefill_dense_a8 && opt.prefill_dense_a8_row && !opt.calib && gdn_qkvz_int8(cfg, opt);
 }
 
-ModelDims model_dims(const Config &cfg, const ModelOptions &opt, int cards) {
+ModelDims model_dims(const Config &cfg, const ModelOptions &opt, int cards, const rt::PairRows &pair_rows) {
   int qsa_layers = 0;
   for (int l = 0; l < cfg.layers; ++l) qsa_layers += cfg.full_attention[static_cast<size_t>(l)] ? 1 : 0;
   const kernels::MoeShape moe = model_moe_shape(cfg, opt, cards);
@@ -135,7 +135,8 @@ ModelDims model_dims(const Config &cfg, const ModelOptions &opt, int cards) {
                    .qsa = qsa_shape(cfg, cards, opt.kv, opt.kv_split),
                    .ple = ple_shape(cfg),
                    .ple_kv_n = ple_kv_n(cfg),
-                   .expert_table_entries = moe.per_card()};
+                   .expert_table_entries = moe.per_card(),
+                   .pair_rows = cards == 2 ? pair_rows : rt::PairRows{}};
 }
 
 // ---- the decode step ---------------------------------------------------------------------------------------------
@@ -326,9 +327,9 @@ PrefillBytes prefill_bytes(const Config &cfg, const ModelOptions &opt, const Mod
   if (d.cards > 1) {  // one card has no split sum; four: a quarter per card
     z.pair_inbox = k::pair_rows_wire_words(R, cfg.hidden, d.cards) * 4;
     z.lanes = kPfLanesMax;
-    z.split_recv = k::pair_split_recv_elems(R, cfg.hidden, d.cards) * sizeof(float);
+    z.split_recv = k::pair_split_recv_elems(R, cfg.hidden, d.cards, card, d.pair_rows) * sizeof(float);
     z.split_flags = k::kPairSplitFlagBytes;
-    if (opt.prefill_wire_bf16) z.split_stage = k::pair_split_stage_elems(R, cfg.hidden, d.cards) * 2;  // the peer's rows as bf16
+    if (opt.prefill_wire_bf16) z.split_stage = k::pair_split_stage_elems(R, cfg.hidden, d.cards, card, d.pair_rows) * 2;  // the peer's rows as bf16
     z.split_seq_tab = k::kPairSplitSeqTabBytes;
     if (opt.prefill_graphs) z.graph_flag_sets = kPfFlagSetStride * kPfGraphsMax;
     if (prefill_owner_rows(opt, d.cards)) z.sel_lanes = kPfLanesMax, z.sel_flags = k::kPairSplitFlagBytes;  // the selection by owner rows

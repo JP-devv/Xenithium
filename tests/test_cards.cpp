@@ -344,6 +344,33 @@ int main() {
           "a fabric with forced forms: every card, and the profile line says so (%s)", fp.describe().c_str());
   }
   {
+    // the rows of a two-card call (rt/pair_rows.hpp): the halves for cards that are alike, by compute weight for a pair
+    // of unlike cards (an emulated card counts as the card it runs as), a form forced either way
+    const std::vector<rt::FabricCard> two{b70_card(), b70_card()};
+    const rt::PairRows halves, b70_b60{.weight = {32u * 2800u, 20u * 2400u}};
+    CHECK(rt::resolve_fabric_profile(two, "").pair_rows == halves && rt::resolve_fabric_profile(two, "b60").pair_rows == halves &&
+              rt::resolve_fabric_profile(two, "", "pair-rows=by-card").pair_rows == halves,
+          "two B70s halve a call's rows: as they are, under a launch profile override, and with by-card forced");
+    setenv("XEN_EMU_CARD", "off,b60", 1);
+    const std::vector<rt::FabricCard> unlike{b70_card(), {.view = view(0xe223, "B70", 32, kB70Vram, 1), .threads_per_xve = 8, .clock_mhz = 2800}};
+    const rt::FabricProfile by_card = rt::resolve_fabric_profile(unlike, ""), forced_even = rt::resolve_fabric_profile(unlike, "", "pair-rows=even");
+    CHECK(by_card.pair_rows == b70_b60 && by_card.pair_rows.of(0, 4096).len == 2667 && forced_even.pair_rows == halves &&
+              has(forced_even.describe(), "forced launch forms pair-rows=even"),
+          "XEN_EMU_CARD=off,b60: card 0 owns 2,667 of 4,096 rows (32 x 2,800 against 20 x 2,400); forced even, the halves (%s)",
+          by_card.pair_rows.describe().c_str());
+    setenv("XEN_EMU_CARD", "b60", 1);
+    const std::vector<rt::FabricCard> both_b60{b70_card(), {.view = view(0xe223, "B70", 32, kB70Vram, 1), .threads_per_xve = 8, .clock_mhz = 2800}};
+    CHECK(rt::resolve_fabric_profile(both_b60, "").pair_rows == halves, "XEN_EMU_CARD=b60: two cards alike, the halves");
+    unsetenv("XEN_EMU_CARD");
+    const std::vector<rt::FabricCard> four{b70_card(), b70_card(), b70_card(), b70_card()};
+    const std::vector<rt::FabricCard> no_clock{b70_card(), {.view = view(0x1234, "Intel(R) Graphics", 24, kB60Vram), .threads_per_xve = 8, .clock_mhz = 0}};
+    const rt::FabricProfile unknown = rt::resolve_fabric_profile(no_clock, "");
+    bool warned = false;
+    for (const std::string &w : unknown.warnings) warned = warned || has(w, "a two-card call's rows are halved");
+    CHECK(rt::resolve_fabric_profile(four, "", "pair-rows=by-card").pair_rows == halves && unknown.pair_rows == halves && warned,
+          "four cards keep equal quarters; a card without a clock halves the pair's rows with a warning");
+  }
+  {
     // memory::largest_fitting, the search a refused --plan names its fitting values with, on each card's free memory:
     // a dense model's fixed part per card (weights and runtime, then state per slot) and one max context of KV per card,
     // each figure of the order of the dense 27B's on two cards. The binary search must find what a linear scan finds.

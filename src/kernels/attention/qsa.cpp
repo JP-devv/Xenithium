@@ -1775,8 +1775,8 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
     auto o_rows = [&](int r0, int rn) {
       return traced(QsaStage::out, pf_dense(q, rn, w.o, rs.attn + static_cast<size_t>(r0) * K, K, PfOut{rs.partial + static_cast<size_t>(r0) * H, nullptr, H}, rs.a8.on()));
     };
-    int lo = 0, hi = 0;
-    pair_split_owner_rows(s.card, m, &lo, &hi, wire->send->sp->cards);
+    const RowRange own = pair_split_owner_rows(*wire->send->sp, s.card, m);
+    const int lo = own.lo, hi = own.hi;
     if (lo > 0) o_rows(0, lo);
     if (hi < m) o_rows(hi, m - hi);
     e.send = traced(QsaStage::out, pair_split_send(q, wire->send->side, s.card, m, H, rs.partial, *wire->send->sp, wire->send->seq));

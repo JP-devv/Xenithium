@@ -772,6 +772,9 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
         if (pr.page_sets)  // the row blocks' page sets, sized for the smallest row block
           k::gqa_page_sets_bind(as, R, kPfSelectBlockRows, static_cast<int>(cap_), dev(*pr.page_sets), a.sel);
         if (pr.split_recv) {  // the two-card sums: split sum (recv, flags, side queue) and the chunk mailbox
+          // pf_split.rows stays the halves on every pair of cards: a GEMM's route goes by the rows of its call (the
+          // short-call and oneDNN row thresholds), and the producers and consumers run a card's own rows as one call,
+          // so here the boundary is part of the numerics.
           cd->pf_split.recv = static_cast<float *>(dev(*pr.split_recv));
           cd->pf_split.stage = static_cast<bf16 *>(dev(*pr.split_stage));  // the bf16 wire's stage
           cd->pf_split.bf16 = opt_.prefill_wire_bf16;
@@ -2855,8 +2858,8 @@ void Model::pf_norm(int c, int m, const bf16 *add, const bf16 *w, uint32_t pend,
   }
   // add's own rows are this card's sum (in order on q); the peer's arrive by its back copy (pair_split_wait), or with
   // the sum kept by its owner (owner / restore) the peer shares its normed rows' codes or its residual rows
-  int lo = 0, hi = 0;
-  k::pair_split_owner_rows(c, m, &lo, &hi);
+  const k::RowRange own_rows = k::pair_split_owner_rows(cd.pf_split, c, m);
+  const int lo = own_rows.lo, hi = own_rows.hi;
   sycl::event own;
   if (hi > lo) own = norm(lo, hi, add);
   if (mode != PfNorm::both) {
@@ -3304,8 +3307,8 @@ bool Model::pf_step(int layers) {
   // a norm's outputs (xn unless the norm wrote only its W4A8 codes; the codes and row-major scales with W4A8 on)
   const int lh = lh_.level;
   auto lh_rows = [&](size_t c, int l, const char *op, const bf16 *buf) {
-    int lo = 0, hi = m;
-    if (split) k::pair_split_owner_rows(static_cast<int>(c), m, &lo, &hi);
+    const k::RowRange valid = split ? k::pair_split_owner_rows(cards_[c]->pf_split, static_cast<int>(c), m) : k::RowRange{0, m};
+    const int lo = valid.lo, hi = valid.hi;
     lh_hash(static_cast<int>(c), l, op, 0, buf + static_cast<size_t>(lo) * H, static_cast<size_t>(hi - lo) * H * 2, static_cast<size_t>(H) * 2, lo);
   };
   auto lh_norm = [&](size_t c, int l, bool post, bool codes_only) {

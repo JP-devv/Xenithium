@@ -593,8 +593,8 @@ GdnEvents out_stage(sycl::queue &q, const GdnShape &s, int m, const GdnWeights &
   if (wire && wire->split && wire->send && !out_lora) {  // (a LoRA out_proj: the plain sum)
     // the peer's rows first, their copy beside the own rows
     // (four cards = every other card's rows, [0, lo) and [hi, m); two: the peer's, the same launch)
-    int lo = 0, hi = 0;
-    pair_split_owner_rows(s.card, m, &lo, &hi, wire->send->sp->cards);
+    const RowRange own = pair_split_owner_rows(*wire->send->sp, s.card, m);
+    const int lo = own.lo, hi = own.hi;
     if (lo > 0) out_gemm(0, lo);
     if (hi < m) out_gemm(hi, m - hi);
     ev.send = traced(pair_split_send(q, wire->send->side, s.card, m, H, sc.partial, *wire->send->sp, wire->send->seq));

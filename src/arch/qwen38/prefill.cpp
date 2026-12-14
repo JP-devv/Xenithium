@@ -415,8 +415,8 @@ void Model::pf_mix_rows(int c, const bf16 *block, const k::HcWeights &w, bf16 *o
     return;
   }
   // block's own rows are this card's sum (ordered on q); the peer's arrive by its back copy
-  int lo = 0, hi = 0;
-  k::pair_split_owner_rows(c, R.m, &lo, &hi, nc_);
+  const k::RowRange own = k::pair_split_owner_rows(K.pf.split, c, R.m);
+  const int lo = own.lo, hi = own.hi;
   auto part = [&](int r0, int r1) { k::hc_mixer_rows_passes(q, hs_.shape, r0, r1, st, block, w, K.pf.hc, out, hev); };
   part(lo, hi);
   const sycl::event e = k::pair_split_wait(q, K.pf.split, R.pend_seq);
@@ -431,7 +431,8 @@ void Model::pf_mix_rows(int c, const bf16 *block, const k::HcWeights &w, bf16 *o
 }
 
 // ---- a prefill call's rows by owner ---------------------------------------------------------------------------------
-// A row belongs to one card (kernels::pair_split_owner_rows inside its lane): only that card keeps the row's streams
+// A row belongs to one card (kernels::pair_split_owner_rows inside its lane: a quarter of the lane's rows each on four
+// cards, the pair's rows on two, which follow the cards' compute weights where they differ): only that card keeps the row's streams
 // (res, lora) and runs its mixers, instead of every card holding every row's streams and running every mixer on every
 // row. A mixer's output is a module's input, which every card needs for its partial, so the owner copies it to the
 // other cards (pf_lane_share); a module's sum is read by the owner's next mixer only, so the partials go to the owner
@@ -450,11 +451,10 @@ struct RowRange {
   int lo = 0, hi = 0;
   int rows() const { return hi - lo; }
 };
-// Card `card`'s rows of the lane [r0, r0 + m), as rows of the call.
-RowRange lane_own_rows(int card, int cards, int r0, int m) {
-  int lo = 0, hi = 0;
-  k::pair_split_owner_rows(card, m, &lo, &hi, cards);
-  return {r0 + lo, r0 + hi};
+// Card `card`'s rows of the lane [r0, r0 + m) whose sums `split` finishes, as rows of the call.
+RowRange lane_own_rows(const k::PairSplit &split, int card, int r0, int m) {
+  const k::RowRange own = k::pair_split_owner_rows(split, card, m);
+  return {r0 + own.lo, r0 + own.hi};
 }
 }  // namespace
 
@@ -623,7 +623,7 @@ void Model::pf_lane_mixers(int layer, PfMixer which) {
     sycl::event written[kMaxCards];  // per card: its last kernel that writes the rows shared below
     for (int c = 0; c < nc_; ++c) {
       Card &K = *cards_[static_cast<size_t>(c)];
-      const RowRange own = lane_own_rows(c, nc_, ln.r0, ln.m);
+      const RowRange own = lane_own_rows(K.pf.lane[j], c, ln.r0, ln.m);
       const k::HcState &st = R.cs[static_cast<size_t>(c)];
       const bf16 *block = has_block ? (attention ? K.pf.ym : K.pf.ya) : nullptr;
       // a mixer whose first launch makes the block's four-card sum runs the lane's own rows as one part (the sum is one launch)
@@ -638,7 +638,7 @@ void Model::pf_lane_mixers(int layer, PfMixer which) {
     }
     if (!attention && R.moe_routed) {
       for (int c = 0; c < nc_; ++c) {
-        const RowRange own = lane_own_rows(c, nc_, ln.r0, ln.m);
+        const RowRange own = lane_own_rows(cards_[static_cast<size_t>(c)]->pf.lane[j], c, ln.r0, ln.m);
         written[c] = pf_moe_route_own(c, own.lo, own.hi, layer);
       }
       const std::array<PfShared, 4> sets = pf_moe_route_sets();
@@ -649,7 +649,7 @@ void Model::pf_lane_mixers(int layer, PfMixer which) {
     std::vector<PfShared> sets;
     if (attention && R.gdn_owner && !cfg_.full_attention[layer]) {  // a GDN layer: its input by owner
       for (int c = 0; c < nc_; ++c) {
-        const RowRange own = lane_own_rows(c, nc_, ln.r0, ln.m);
+        const RowRange own = lane_own_rows(cards_[static_cast<size_t>(c)]->pf.lane[j], c, ln.r0, ln.m);
         if (own.rows() > 0) written[c] = pf_gdn_owner_inputs(c, own.lo, own.hi, layer);
       }
       const std::array<PfShared, 3> gx = pf_gdn_owner_sets();
@@ -782,7 +782,7 @@ void Model::pf_lane_attention(int lane, int layer) {
         const size_t sel_at = static_cast<size_t>(ln.r0);
         sc.sel += sel_at * k::kQsaTopBlocks;
         sc.sel_n += sel_at;
-        const RowRange own = lane_own_rows(c, nc_, 0, ln.m);
+        const RowRange own = lane_own_rows(K.pf.lane[lane], c, 0, ln.m);
         sc.sel_lo = own.lo / k::kQsaRows * k::kQsaRows;
         sc.sel_hi = std::min(ln.m, (own.hi + k::kQsaRows - 1) / k::kQsaRows * k::kQsaRows);
         between = [this, c, lane, sel_at, sel_seq, m = ln.m](const sycl::event *after) {
@@ -852,8 +852,10 @@ void Model::pf_lanes_moe(int lane0, int count, int layer) {
   pf_moe_parity_ ^= 1;
 }
 
-// Each owner range (>= kPfOwnerMinRows / kMaxCards rows) holds a neighbour's conv window and, the last one, the ring's rows.
-static_assert(k::kPleRing >= k::kPleDil * (k::kPleTaps - 1) && k::kPleRing * kMaxCards <= kPfOwnerMinRows, "PLE tail rows by owner");
+// Each owner range (>= kPfOwnerMinRows / kMaxCards rows: a quarter of a lane on four cards, and no less on a pair of
+// any weights) holds a neighbour's conv window and, the last one, the ring's rows.
+static_assert(k::kPleRing >= k::kPleDil * (k::kPleTaps - 1) && k::kPleRing * kMaxCards <= kPfOwnerMinRows && rt::kPairRowsLeastPart <= kMaxCards,
+              "PLE tail rows by owner");
 
 void Model::pf_owner_ple(int layer) {
   PfRun &R = *pf_run_;
@@ -873,7 +875,7 @@ void Model::pf_owner_ple(int layer) {
     for (int c = 0; c < nc_; ++c) {
       auto &q = fab_.compute(c);
       Card &K = *cards_[static_cast<size_t>(c)];
-      const RowRange own = lane_own_rows(c, nc_, ln.r0, ln.m);
+      const RowRange own = lane_own_rows(K.pf.lane[j], c, ln.r0, ln.m);
       k::HcState st = R.cs[static_cast<size_t>(c)];  // each lane's rows from the same buffers (the flip after every lane)
       if (layer > 0) k::hc_combine_at(q, hs_.shape, k::RowRange{own.lo, own.hi}, st, K.pf.ym);
       gated[c] = k::ple_rows_gate(q, ps_.shape, own.lo, own.hi, emb, ps_.w[c], K.pf.ple, st.residual()).gate;
@@ -891,7 +893,7 @@ void Model::pf_owner_ple(int layer) {
     ps.ring += static_cast<size_t>(R.slot) * ps.slot_elems;
     for (int j = 0; j < lanes; ++j) {
       const PfRun::Lane &ln = R.lanes[static_cast<size_t>(j)];
-      const RowRange own = lane_own_rows(c, nc_, ln.r0, ln.m);
+      const RowRange own = lane_own_rows(K.pf.lane[j], c, ln.r0, ln.m);
       k::ple_rows_conv(q, ps_.shape, own.lo, own.hi, R.m, R.pos0, ps_.w[c], ps, K.pf.ple, R.cs[static_cast<size_t>(c)].residual(), j == lanes - 1);
     }
   }

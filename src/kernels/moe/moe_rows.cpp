@@ -778,9 +778,9 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
   }
   // A part's own rows on this card, as rows of the call.
   auto own_rows = [&](const MoeSplitPart &p, int *lo, int *hi) {
-    pair_split_owner_rows(s.card, p.m, lo, hi, p.send->sp->cards);
-    *lo += p.r0;
-    *hi += p.r0;
+    const RowRange own = pair_split_owner_rows(*p.send->sp, s.card, p.m);
+    *lo = p.r0 + own.lo;
+    *hi = p.r0 + own.hi;
   };
   for (const MoeSplitPart &p : parts) {
     // (four cards = every other card's rows, [0, own_lo) and [own_hi, m); two: the peer's, the same launch)

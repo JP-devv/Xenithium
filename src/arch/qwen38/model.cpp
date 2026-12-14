@@ -327,7 +327,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
 
   // ---- states, caches, scratch, wires ----
   const int H = cfg_.hidden, L = cfg_.layers;
-  const ModelDims dims = model_dims(cfg_, opt, nc_);  // every buffer's size (runtime_vram.hpp; the memory plan's too)
+  // every buffer's size (runtime_vram.hpp; the memory plan's too), the split sums' by the fabric's rows of a pair
+  const ModelDims dims = model_dims(cfg_, opt, nc_, fab.pair_rows());
+  if (nc_ == 2 && !dims.pair_rows.even()) rt::log_pair_rows(dims.pair_rows);
   // past the trained positions: static YaRN at the smallest factor (steps of 0.01) reaching the context; whole factors
   // give the tables of the integer rule (ceil(context / trained)) bit for bit
   const k::QsaYarn yarn = k::qsa_yarn_for(cap_, cfg_.max_positions);
@@ -574,6 +576,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
           K.pf.split.n_max = H;
           K.pf.split.cards = nc_;
           K.pf.split.card = c;
+          // A row's sums and mixers are the same on either card, so a pair's rows follow the fabric's cards; every lane
+          // and selection split below is a copy of this one.
+          K.pf.split.rows = dims.pair_rows;
           K.pf.split.recv = static_cast<float *>(dev(pz.split_recv));
           K.pf.split.flags = static_cast<uint32_t *>(fab.alloc_mailbox(c, pz.split_flags));
           K.mem.push_back(K.pf.split.flags);

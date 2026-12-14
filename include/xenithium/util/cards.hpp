@@ -47,6 +47,10 @@ inline constexpr CardSpec kCards[] = {
     {"b50", "Arc Pro B50", "BMG-G21", 0xe212, 16, 16, 128, 224, 222.5, 2600, 15.85, 14.30, false},
 };
 
+// A card's compute weight: its Xe cores times its clock, what the rate of a compute-bound launch follows. Work that
+// runs whole on one card of a setup (a call's rows by owner) is shared out by it (util/card_spans.hpp).
+constexpr uint32_t compute_weight(const CardSpec &c) { return static_cast<uint32_t>(c.xe_cores) * static_cast<uint32_t>(c.max_mhz); }
+
 constexpr const CardSpec *card_by_key(std::string_view key) {
   for (const auto &c : kCards)
     if (key == c.key) return &c;

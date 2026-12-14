@@ -19,6 +19,7 @@
 #include "xenithium/kernels/moe/moe.hpp"
 #include "xenithium/kernels/residual/hc.hpp"
 #include "xenithium/kernels/rows.hpp"
+#include "xenithium/rt/pair_rows.hpp"
 
 namespace xenithium::arch::qwen38 {
 
@@ -98,8 +99,12 @@ struct ModelDims {
   kernels::PleShape ple{};
   int ple_kv_n{};         // key_proj | value_proj rows (ple_kv_n)
   int expert_table_entries{};  // the blob table's entries per layer (MoeShape::per_card)
+  // Two cards: how a prompt call's rows divide between them (kernels::PairSplit::rows); it sizes each card's split
+  // buffers. The halves unless a load passes its fabric's (Fabric::pair_rows): a plan made without the cards books the
+  // halves, and unlike cards then move a share of the split buffers from the smaller card to the larger.
+  rt::PairRows pair_rows{};
 };
-[[nodiscard]] ModelDims model_dims(const Config &cfg, const ModelOptions &opt, int cards);
+[[nodiscard]] ModelDims model_dims(const Config &cfg, const ModelOptions &opt, int cards, const rt::PairRows &pair_rows = {});
 
 // ---- one card's buffers ------------------------------------------------------------------------------------------
 // Fields named *_inbox / *_flags are mailboxes (Fabric::alloc_mailbox: their bytes as they are); the others are

@@ -1350,9 +1350,8 @@ bool route_by_owner_same(xenithium::Fabric &f, const k::MoeShape &s, int M, cons
   q.memset(rs.xq, 0x55, z.xq);
   q.memset(rs.xs, 0xff, z.xs * 4).wait();
   for (int c = 0; c < k::kWireCardsMax; ++c) {
-    int lo = 0, hi = 0;
-    k::pair_split_owner_rows(c, M, &lo, &hi, k::kWireCardsMax);
-    k::moe_rows_route(q, s, lo, hi, x, w, rs, true);
+    const k::RowRange own = k::owner_rows(c, M);  // a quarter of the rows each, as four cards own them
+    k::moe_rows_route(q, s, own.lo, own.hi, x, w, rs, true);
   }
   q.wait_and_throw();
   return read(rs.ids, A) == ids && read(rs.topw, A) == topw && read(rs.sg, static_cast<size_t>(M)) == sg &&
