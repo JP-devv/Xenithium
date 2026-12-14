@@ -167,13 +167,13 @@ void test_catalog(const std::string &root) {
          "XEN_HOT: a MoE setting, empty = auto (as many as fit)");
   const Spec *pf = cat.find("XEN_PREFILL_PART_MS");
   expect(pf && pf->def == "-1", "${X:--1} parses as -1");
-  {  // the launcher offers every card of the table a B70 can run as (util/cards.hpp), and nothing else
+  {  // the launcher offers off and every card of the table (util/cards.hpp) as suggestions; a value is one of them for
+     // every card or a list of them, one per card
     const Spec *emu = cat.find("XEN_EMU_CARD");
     std::vector<std::string> cards = {"off"};
-    for (const auto &c : xenithium::util::kCards)
-      if (std::string_view(c.key) != "b70") cards.emplace_back(c.key);
-    expect(emu && emu->kind == Kind::Choice && emu->choices == cards && emu->flag == "--emu-card",
-           "XEN_EMU_CARD: off and every smaller card of the card table (" + std::to_string(cards.size()) + " choices)");
+    for (const auto &c : xenithium::util::kCards) cards.emplace_back(c.key);
+    expect(emu && emu->kind == Kind::Text && emu->choices == cards && emu->flag == "--emu-card",
+           "XEN_EMU_CARD: off and every card of the card table (" + std::to_string(cards.size()) + " suggestions)");
   }
   {  // the launch profile: auto and every card of the table (rt/launch_profile.hpp), passed as --launch-profile
     const Spec *lp = cat.find("XEN_LAUNCH_PROFILE");
@@ -1830,6 +1830,14 @@ void test_cards_summary() {
   const CardsSummary emu = cards_summary({kB70, kB70}, "b50", "auto");
   expect(emu.ok && has(emu, "card 0: emulating Arc Pro B50") && has(emu, "profile: b50 derived, emulated card (XEN_EMU_CARD): 16 Xe cores, 1,024 thread slots"),
          "cards: XEN_EMU_CARD b50 on B70s");
+  const CardsSummary pair = cards_summary({kB70, kB70}, "off,b60", "auto");
+  expect(pair.ok && pair.lines.size() == 4 && pair.lines[0] == four.lines[0] && has(pair, "card 1: emulating Arc Pro B60") &&
+             has(pair, "profile: b60 derived, emulated card (XEN_EMU_CARD): 20 Xe cores") &&
+             has(pair, "every card runs the launch profile of its smallest (20 Xe cores)"),
+         "cards: XEN_EMU_CARD off,b60 on B70s is a B70 beside a B60, at the B60's profile with the warning line");
+  const CardsSummary second = cards_summary({kB70}, "off,b60", "auto", 1);
+  expect(second.ok && has(second, "card 1: emulating Arc Pro B60") && !has(second, "card 0:"),
+         "cards: a one-card setup on card 1 is named card 1 and takes card 1's key");
   const CardsSummary lp = cards_summary({kB70}, "off", "b65");
   expect(lp.ok && has(lp, "profile: b65 derived, XEN_LAUNCH_PROFILE (the card's memory unchanged): 20 Xe cores"), "cards: XEN_LAUNCH_PROFILE b65 on a B70");
   const CardsSummary refused = cards_summary({kB50}, "off", "b70");

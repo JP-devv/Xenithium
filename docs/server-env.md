@@ -215,7 +215,7 @@ gets what differs from the model's file and the defaults; keys it already lists 
 | `XEN_CONTEXT` | `262144` | `--context` | The longest conversation ONE request may reach, prompt plus answer. It is the API's `max_model_len`.<br><br>A limit, not a reservation: all slots share the KV pool, and a request takes KV only as it grows.<br><br>Past the trained length (262,144 on qwen35 / qwen38, 524,288 on Nanbeige) the engine turns on YaRN by itself, with the smallest factor that reaches the limit: 524,288 on a 262,144 model = factor 2.00.<br>&bull; qwen35, qwen38 and Nanbeige: each request gets its own factor (`XEN_YARN_TIERS`), so short requests keep the trained numerics.<br>&bull; flint needs no YaRN.<br><br>Limits: up to 1,048,576 tokens. The load refuses a limit whose KV for one request does not fit the cards, and names the largest that does. |
 | `XEN_TP` | `2` | `--tp` | How many cards the model runs on.<br><br>`2`  both cards; the cards exchange sums every layer<br>`1`  one card (`XEN_CARD`); the other stays free for a second server<br><br>Gives (2): + decode speed, + prompt reading speed, + KV pool.<br>Takes (2): - both cards.<br>KV context: with one card the whole model sits on it, so far fewer KV tokens fit. |
 | `XEN_CARD` | `0` | `--card` | With one card (`XEN_TP` 1): which card the server runs on, 0 or 1.<br><br>Tip: two servers on different cards and ports serve two copies of the model.<br>Note: each card count keeps its own settings in `models/<id>.tp<N>.env`. Changing this loads that file; `s` saves into it. |
-| `XEN_EMU_CARD` | `off` | `--emu-card` | Runs as another card on these B70s, for testing without it.<br><br>`off`  the real cards<br>`b65`  Arc Pro B65: 20 Xe cores, 32 GB<br>`b60`  Arc Pro B60: 20 Xe cores, 24 GB<br>`b50`  Arc Pro B50: 16 Xe cores, 16 GB<br><br>What changes: the kernels plan for its cores, and every budget (KV pool, hot experts, context fit) sees its memory.<br>What does not: the speed stays the B70's. A card cannot hand cores, bandwidth or clock to an emulation. |
+| `XEN_EMU_CARD` | `off` | `--emu-card` | Runs as another card on these B70s, for testing without it.<br><br>`off`  the real cards<br>`b70`  Arc Pro B70: 32 Xe cores, 32 GB (a B70 as itself, for a list)<br>`b65`  Arc Pro B65: 20 Xe cores, 32 GB<br>`b60`  Arc Pro B60: 20 Xe cores, 24 GB<br>`b50`  Arc Pro B50: 16 Xe cores, 16 GB<br>`off,b60`  one value per card, in the order of the load log's `card N:` lines: card 0 as it is, card 1 as a B60 (a pair of unlike cards). A card past the list's end runs as it is.<br><br>What changes: the kernels plan for its cores, and every budget (KV pool, hot experts, context fit) sees its memory.<br>What does not: the speed stays the B70's. A card cannot hand cores, bandwidth or clock to an emulation.<br>Note: unlike cards all run the launch shapes of the smallest, and each holds what the one with the least memory can. |
 | `XEN_LAUNCH_PROFILE` | `auto` | `--launch-profile` | The kernels' launch shapes for another card's Xe cores, on this card's memory (for testing).<br><br>`auto`  from the card (or the `XEN_EMU_CARD` card)<br>`b70`  32 Xe cores<br>`b65`  20 Xe cores<br>`b60`  20 Xe cores<br>`b50`  16 Xe cores<br><br>Unlike `XEN_EMU_CARD` it hides no memory, so a model that needs a B70's memory runs with a smaller card's shapes. A card with more cores than the card runs with is refused. The load log's `profile:` line names what was chosen. |
 | `XEN_Q38_TP` | `2` | `--tp` | qwen38: how many cards it runs on (kept apart from qwen35's setting).<br><br>`2`  cards 0 and 1<br>`4`  cards 0-3, every matrix and expert in quarters<br>`1`  one card (`XEN_Q38_CARD`), every expert whole on it<br><br>Gives (4): + decode speed, + prompt reading speed, + KV pool: every expert fits in VRAM.<br>Takes (4): - all four cards. No CPU expert path (nothing is cold).<br>Gives (1): + a free card for a second server.<br>Takes (1): - decode and prompt reading speed (far fewer experts fit in VRAM), - KV pool.<br>Note: each card count keeps its own settings in `models/<id>.tp<N>.env`. Changing this loads that file; `s` saves into it. |
 | `XEN_Q38_CARD` | `0` | `--card` | qwen38 with one card: which card it runs on, 0 or 1. |
@@ -399,6 +399,13 @@ So an emulated run is exact for memory budgets, context and hot-expert fits and 
 speed is a B70's: for B65 / B60 / B50 speed, scale by arithmetic (memory-bound parts by the bandwidth, DPAS-bound parts
 by cores x clock: 20 x 2,400 / (32 x 2,800) = 0.54, 16 x 2,600 / (32 x 2,800) = 0.46) or measure on the real card.
 
+A comma-separated list gives one value per card, in the order of the `card N:` lines: `XEN_EMU_CARD=off,b60` (or
+`b70,b60`) runs card 0 as it is and card 1 as a B60, so a pair of unlike cards can be planned and loaded on two B70s. A
+card past the list's end runs as it is. Such a set behaves as a real set of unlike cards does: every card runs the
+launch profile of the card with the fewest Xe cores (the `profile:` warning line), and every card holds the same parts,
+sized for the card with the least free memory, so the larger card's extra memory stays unused. `--plan` names it in a
+warning (`the cards differ in memory: card 0 has 8.0 GiB more than card 1; ...`).
+
 To measure a card's launch shapes (on a B65, B60 or B50, or any card), `build/xenithium-probe tune` runs on
 one card without a checkpoint (about two minutes on a B70; at most `--budget-s`, default 600): it prints the card as
 identified, its measured read floor and GPU
@@ -429,7 +436,9 @@ Nothing is set per card in a settings file: the settings files stay per card cou
 
 - Launch shapes: the launch profile above (`profile:` line), from the card with the fewest Xe cores of the set; a set of
   unlike cards says so in a warning line. `XEN_LAUNCH_PROFILE` overrides it, `XEN_EMU_CARD` runs as a smaller card.
-- Memory: every budget is sized from the card's free memory. The settings with an automatic value size themselves:
+- Memory: every budget is sized from the card's free memory; in a set of unlike cards from the card with the least,
+  on every card alike (the plan's warning names what the larger cards leave unused). The settings with an automatic
+  value size themselves:
   `XEN_KV_POOL_TOKENS=auto` (the VRAM left), `XEN_HOT` empty (as many hot experts as fit). The slots, the max context,
   a pool of a set size and the reserve are the settings file's values on every card: the engine never lowers one of
   them, since it cannot tell a value you set from a shipped one. A set that does not fit is refused before the load

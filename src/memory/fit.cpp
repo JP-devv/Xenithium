@@ -20,6 +20,10 @@ namespace st = settings;
 // card reads within 0.01 GiB of the table (sysman 31.852 free on a B70 against the table's 31.85).
 constexpr double kBusyCardGib = 0.5;
 
+// Cards whose idle free memory differs by this much are of unlike kinds: the card table's kinds differ by 8 GiB or
+// more, and a card outside the table reads its own size (a B70's 31.89 GiB against the table's 31.85 free).
+constexpr double kUnlikeCardGib = 1.0;
+
 // The fitting values a refusal names must load, and the plan is an estimate: on the dense 27B's shipped setups under
 // XEN_EMU_CARD b50 / b60 the plan counted 0.07-0.12 GiB per card more room than the two-card loads found at their KV
 // check and 0.51 GiB more than the one-card load found after its warm-up, so a candidate must fit with this to spare.
@@ -206,6 +210,24 @@ void note_busy_cards(Plan &p) {
   }
 }
 
+// Cards of unlike kinds: every card holds the same parts, sized for the tightest, so a larger card's extra memory
+// stays free. Judged on the idle figures, so a card another process holds memory on is not taken for a smaller kind.
+void note_unlike_cards(Plan &p) {
+  const std::vector<CardMemory> &cards = p.available.cards;
+  if (cards.empty()) return;
+  const auto smallest = std::ranges::min_element(cards, {}, &CardMemory::idle_free_gib);
+  std::string larger;
+  for (size_t i = 0; i < cards.size(); ++i) {
+    const double extra_gib = cards[i].idle_free_gib - smallest->idle_free_gib;
+    if (extra_gib >= kUnlikeCardGib) larger += std::format("{}card {} has {} GiB more", larger.empty() ? "" : ", ", i, gib_text(extra_gib));
+  }
+  if (larger.empty()) return;
+  p.findings.push_back(finding(st::EngineRule::cards_unlike, st::Severity::warning,
+                               std::format("the cards differ in memory: {} than card {}; every card holds the same parts, sized for the smallest, so "
+                                           "that memory stays unused",
+                                           larger, smallest - cards.begin())));
+}
+
 }  // namespace
 
 double Plan::vram_used_gib() const { return demand.card.weights_gib + kv_gib + demand.card.state_gib + runtime_gib + hot_gib; }
@@ -250,6 +272,7 @@ const settings::Finding *Plan::vram_refusal() const {
 Plan fit(const Demand &d, const Available &a) {
   Plan p{.demand = d, .available = a, .card_gib = a.tightest_free_gib(), .runtime_gib = d.card.runtime_gib + d.card.reserve_gib};
   note_busy_cards(p);
+  note_unlike_cards(p);
   const bool pool_ok = d.kv.sizing == PoolSizing::after_experts ? fit_pool_after_experts(d, p.card_gib, p) : fit_pool(d, p.card_gib, p);
   if (pool_ok) fit_experts(d, p.card_gib, p);
   else if (d.experts) p.cold_gib = static_cast<double>(d.experts->total) * d.experts->host_bytes_each / kGiB;  // none placed: all cold

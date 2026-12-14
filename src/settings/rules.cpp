@@ -266,6 +266,8 @@ std::span<const Rule> engine_rules() {
        .stage = Stage::plan, .backend_checked = true},
       {.id = "memory.cards-busy", .kind = RuleKind::warns, .keys = {}, .why = "other processes hold VRAM on the setup's cards", .stage = Stage::plan,
        .backend_checked = true},
+      {.id = "memory.cards-unlike", .kind = RuleKind::warns, .keys = {}, .why = "the setup's cards differ in memory; every card is sized as the smallest",
+       .stage = Stage::plan, .backend_checked = true},
   };
   return rules;
 }

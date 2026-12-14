@@ -36,7 +36,9 @@ struct Options {
   std::string kv_split = "heads";  // qwen38 TP4: heads | tokens (the two cards of a kv head split its tokens)
   double reserve_gib = 0.25;
   int tp = 2, card = 0;  // cards (TP1 / TP2); TP1's card
-  std::string emu_card = "off";  // off | b65 | b60 | b50: run as that card (XEN_EMU_CARD, util/cards.hpp, rt/card.hpp)
+  // off | b70 | b65 | b60 | b50, one key for every card or one per card ("off,b60"): each card runs as that card
+  // (XEN_EMU_CARD, util/cards.hpp, rt/card.hpp)
+  std::string emu_card = "off";
   // auto | b70 | b65 | b60 | b50: the launch shapes of that card's Xe cores on this card's memory (XEN_LAUNCH_PROFILE,
   // rt/launch_profile.hpp); auto = from the card (or the emulated card)
   std::string launch_profile = "auto";

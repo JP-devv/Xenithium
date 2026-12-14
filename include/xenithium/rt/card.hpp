@@ -32,7 +32,7 @@
 
 namespace xenithium::rt {
 
-// The card `info` is, with XEN_EMU_CARD applied (util:card_view; throws on a bad or too large XEN_EMU_CARD).
+// The card `info` is, with its key of XEN_EMU_CARD applied (util:card_view; throws on a bad or too large key).
 util::CardView card_view(const l0::DeviceInfo &info);
 
 // Bytes of device memory the emulation hides on this device (0 without emulation; never throws).
@@ -53,7 +53,8 @@ inline void log_fallback_once(const std::string &what) {
   if (said.insert(what).second) std::fprintf(stderr, "profile: warning: %s\n", what.c_str());
 }
 
-// The Xe cores of a device no fabric opened: the device's, or the emulated card's when that is smaller.
+// The Xe cores of a device no fabric opened: the device's, or the emulated card's when that is smaller. Such a device
+// has no card number, so under a per-card XEN_EMU_CARD it takes the smallest emulated card, as a fabric of those cards.
 inline int xe_cores(const sycl::device &d) {
   int hw = 0;
   try {
@@ -69,7 +70,7 @@ inline int xe_cores(const sycl::device &d) {
     hw = util::card_by_key("b70")->xe_cores;
     log_fallback_once("a device reports no Xe cores: launch shapes for the Arc Pro B70's 32");
   }
-  const util::CardSpec *e = util::emulated_card();
+  const util::CardSpec *e = util::smallest_emulated_card();
   return e && e->xe_cores < hw ? e->xe_cores : hw;
 }
 
@@ -87,7 +88,7 @@ inline LaunchProfile device_launch_profile(const sycl::device &d) {
                        .threads_per_xve = threads_per_xve,
                        .timestamp_mhz = phys ? phys->max_mhz : static_cast<int>(d.get_info<sycl::info::device::max_clock_frequency>()),
                        .read_floor_gbs = phys ? phys->floor_gbs : 0};
-  const util::CardSpec *emu = util::emulated_card();
+  const util::CardSpec *emu = util::smallest_emulated_card();
   const util::CardSpec *as = emu && emu->xe_cores == g.xe_cores ? emu : phys;  // xe_cores applied the emulation
   return derive(as ? std::string_view(as->key) : std::string_view("device"), g);
 }

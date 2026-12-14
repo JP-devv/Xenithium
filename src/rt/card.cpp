@@ -8,7 +8,8 @@
 namespace xenithium::rt {
 
 util::CardView card_view(const l0::DeviceInfo &info) {
-  return util::card_view(info.device_id, info.name, static_cast<int>(info.eu_total()) / kXvePerCore, info.vram_bytes);
+  return util::card_view(info.device_id, info.name, static_cast<int>(info.eu_total()) / kXvePerCore, info.vram_bytes,
+                         util::emu_card_key(util::emu_card_value(), info.index));
 }
 
 uint64_t emulated_vram_cut(const l0::DeviceInfo &info) {

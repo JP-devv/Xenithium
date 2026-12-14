@@ -125,13 +125,14 @@ std::vector<uint32_t> setup_card_ids(const std::vector<uint32_t> &ids, int cards
 // What the server will print for these cards at start, under the XEN_EMU_CARD and XEN_LAUNCH_PROFILE values: one
 // "card N: ..." line per card (from the card table: sysfs has no core or memory figures, and the driver's name and PCI
 // address come from the device at start) and the "profile: ..." line with its warning lines (a set of unlike cards
-// runs at its smallest card's profile). ok = false: a value the server refuses (its reason is the last line), or no
-// card of the table found.
+// runs at its smallest card's profile). `first_card` is the server's number of ids[0] (a one-card setup's card), which
+// the lines name and a per-card XEN_EMU_CARD is read by. ok = false: a value the server refuses (its reason is the last
+// line), or no card of the table found.
 struct CardsSummary {
   std::vector<std::string> lines;
   bool ok = true;
 };
-CardsSummary cards_summary(const std::vector<uint32_t> &ids, std::string_view emu_card, std::string_view launch_profile);
+CardsSummary cards_summary(const std::vector<uint32_t> &ids, std::string_view emu_card, std::string_view launch_profile, size_t first_card = 0);
 
 // The memory plan's findings (memory::Plan: the server's --plan, read back with memory::from_json) as the launcher's
 // problems. The VRAM refusal warns (an estimate: the load measures the cards and decides); the host-RAM refusal blocks

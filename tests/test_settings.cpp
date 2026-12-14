@@ -67,7 +67,8 @@ bool kind_fits_field(st::Kind k, st::FieldType t) {
     case K::choice: return t == F::text || t == F::int32;
     case K::path:
     case K::text:
-    case K::int_list: return t == F::text;
+    case K::int_list:
+    case K::choice_list: return t == F::text;
   }
   return false;
 }
@@ -137,6 +138,17 @@ void test_parse() {
   serve::Options a;
   const auto bad = st::apply({{"XEN_SLOTS", "8"}, {"XEN_KV", "bf16"}, {"XEN_PORT", "x"}, {"XEN_UNKNOWN", "1"}}, a);
   expect(a.slots == 8 && a.kv == "bf16" && bad == std::vector<std::string>{"XEN_PORT"}, "apply: values through the bindings, a bad one named");
+  const st::Setting &emu = *cat.find("XEN_EMU_CARD");
+  const auto refusal = [&emu](std::string_view value) {
+    const std::optional<st::Finding> f = st::check_value(emu, value);
+    return f ? f->message : std::string();
+  };
+  expect(emu.kind == st::Kind::choice_list && refusal("off").empty() && refusal("b60").empty() && refusal("off,b60").empty() &&
+             refusal("b70,b60,off,b50").empty(),
+         "a choice list: one value of the closed list, or several separated by commas");
+  expect(has(refusal("b580"), "each one of off, b70, b65, b60, b50") && !refusal("off,b580").empty() && !refusal("off,,b60").empty() &&
+             !refusal("off,b60,").empty() && !refusal("off, b60").empty(),
+         "a choice list: a value outside the list, an empty item and a space are refused, naming the list (" + refusal("b580") + ")");
 }
 
 // The descriptions' layout (the launcher's help panel draws it): code spans closed per paragraph, every word choice of a
@@ -153,7 +165,7 @@ void test_briefs() {
       if (nl == std::string_view::npos) break;
       p0 = nl + 1;
     }
-    if (s.kind == st::Kind::choice)
+    if (s.kind == st::Kind::choice || s.kind == st::Kind::choice_list)
       for (const st::Choice &c : s.bounds.choices)
         if (!c.value.empty() && !std::isdigit(static_cast<unsigned char>(c.value[0])) && !has(b, "`" + std::string(c.value) + "`"))
           no_value += std::string(s.id()) + "=" + std::string(c.value) + " ";

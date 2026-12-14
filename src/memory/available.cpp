@@ -151,13 +151,16 @@ HostMemory read_host() {
 
 Available read_available(const ReadOptions &opt) {
   Available a{.host = read_host()};
-  const util::CardSpec *emu = util::emu_card_off(opt.emu_card) ? nullptr : util::card_by_key(opt.emu_card);
-  // the card table's idle figure: the emulated card, else the first Battlemage card in sysfs (util::plan_card)
-  const double table_gib = emu ? emu->free_gib : util::plan_card().free_gib;
   const std::vector<SysmanCard> found = opt.figures == CardFigures::measured ? sysman_cards() : std::vector<SysmanCard>{};
   for (const int index : setup_cards(opt)) {
-    if (index >= 0 && static_cast<size_t>(index) < found.size()) a.cards.push_back(measured_card(found[static_cast<size_t>(index)], emu));
-    else a.cards.push_back({.free_gib = table_gib, .idle_free_gib = table_gib, .source = Source::card_table});
+    // the card it is emulated as; nullptr: as it is
+    const util::CardSpec *emu = util::card_by_key(util::emu_card_key(opt.emu_card, static_cast<size_t>(std::max(index, 0))));
+    if (index >= 0 && static_cast<size_t>(index) < found.size()) {
+      a.cards.push_back(measured_card(found[static_cast<size_t>(index)], emu));
+    } else {  // the card table's idle figure: the card it is emulated as, else this machine's card in sysfs
+      const double table_gib = emu ? emu->free_gib : util::sysfs_card().free_gib;
+      a.cards.push_back({.free_gib = table_gib, .idle_free_gib = table_gib, .source = Source::card_table});
+    }
   }
   return a;
 }

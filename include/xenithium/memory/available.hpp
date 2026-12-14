@@ -46,7 +46,7 @@ enum class CardFigures : uint8_t { measured, idle };
 struct ReadOptions {
   int cards = 2;       // the setup's card count (TP1 / TP2 / TP4)
   int first_card = 0;  // TP1: the card it runs on (--card)
-  std::string_view emu_card{};  // XEN_EMU_CARD's value: the memory an emulated card has
+  std::string_view emu_card{};  // XEN_EMU_CARD's value: the memory each card has as the card it is emulated as
   CardFigures figures = CardFigures::measured;
 };
 

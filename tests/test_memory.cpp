@@ -3,8 +3,9 @@
 // of a set size refused with the most it can hold; a model whose fixed part exceeds the card; the MoE pool kept at its
 // least while experts stay cold, the hot experts after it, a pinned hot count cut, the step graphs' room kept under the
 // least once every expert is hot; the host RAM: the prefix cache pinned at start and cut to the RAM left, the pinned set
-// past the free RAM refused; a card other processes hold memory on; the largest values a refusal names; the JSON a
-// front end reads back, the split by card; the words every front end prints.
+// past the free RAM refused; a card other processes hold memory on; cards of unlike memory; the idle figures of cards
+// emulated one by one; the largest values a refusal names; the JSON a front end reads back, the split by card; the
+// words every front end prints.
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -201,6 +202,45 @@ void test_busy_cards() {
   CHECK(!finding_of(mem::fit(dense(mem::PoolSizing::vram_left, 8, 262144), idle_cards(2)), st::EngineRule::cards_busy), "idle cards: no warning");
 }
 
+// A B70 beside a B60 (8 GiB less): the plan fills each card as the smaller one and names the memory left unused.
+void test_unlike_cards() {
+  constexpr double kSmallIdleGib = kIdleGib - 8;
+  mem::Available a = idle_cards(2);
+  a.cards[1].free_gib = a.cards[1].idle_free_gib = kSmallIdleGib;
+  const mem::Plan p = mem::fit(dense(mem::PoolSizing::vram_left, 8, 262144), a);
+  const st::Finding *f = finding_of(p, st::EngineRule::cards_unlike);
+  CHECK(f && f->severity == st::Severity::warning && has(f->message, "card 0 has 8.0 GiB more than card 1") && p.card_gib == kSmallIdleGib &&
+            !finding_of(p, st::EngineRule::cards_busy),
+        "unlike cards: a warning naming the larger card's extra memory, the plan on the smaller card's (%s)", f ? f->message.c_str() : "none");
+  mem::Available four = idle_cards(4);
+  four.cards[1].free_gib = four.cards[1].idle_free_gib = kSmallIdleGib;
+  const st::Finding *g = finding_of(mem::fit(dense(mem::PoolSizing::vram_left, 8, 262144), four), st::EngineRule::cards_unlike);
+  CHECK(g && has(g->message, "card 0 has 8.0 GiB more, card 2 has 8.0 GiB more, card 3 has 8.0 GiB more than card 1"), "unlike cards: every larger card is named (%s)",
+        g ? g->message.c_str() : "none");
+  mem::Available busy = idle_cards(2);
+  busy.cards[1].free_gib = kSmallIdleGib;  // a like card another process holds 8 GiB on
+  CHECK(!finding_of(mem::fit(dense(mem::PoolSizing::vram_left, 8, 262144), busy), st::EngineRule::cards_unlike) &&
+            !finding_of(mem::fit(dense(mem::PoolSizing::vram_left, 8, 262144), idle_cards(2)), st::EngineRule::cards_unlike),
+        "like cards, idle or busy: no unlike-cards warning");
+}
+
+// The cards' idle figures without a reading (--plan idle): each card as XEN_EMU_CARD names it, by the server's card number.
+void test_read_available_emulated() {
+  constexpr double kB60IdleGib = 23.85, kB50IdleGib = 15.85;
+  const mem::Available alike = mem::read_available({.cards = 2, .emu_card = "b60", .figures = mem::CardFigures::idle});
+  CHECK(alike.cards.size() == 2 && alike.cards[0].free_gib == kB60IdleGib && alike.cards[1].free_gib == kB60IdleGib, "one key: every card as a B60");
+  const mem::Available pair = mem::read_available({.cards = 2, .emu_card = "b50,b60", .figures = mem::CardFigures::idle});
+  CHECK(pair.cards.size() == 2 && pair.cards[0].idle_free_gib == kB50IdleGib && pair.cards[1].idle_free_gib == kB60IdleGib &&
+            pair.tightest_free_gib() == kB50IdleGib,
+        "one key per card: card 0 as a B50, card 1 as a B60, the tightest is the B50");
+  const mem::Available one = mem::read_available({.cards = 1, .first_card = 1, .emu_card = "b50,b60", .figures = mem::CardFigures::idle});
+  CHECK(one.cards.size() == 1 && one.cards[0].free_gib == kB60IdleGib, "a one-card setup on card 1 takes card 1's key");
+  const mem::Available past = mem::read_available({.cards = 4, .emu_card = "b50,b60", .figures = mem::CardFigures::idle});
+  const mem::Available plain = mem::read_available({.cards = 4, .emu_card = "off", .figures = mem::CardFigures::idle});
+  CHECK(past.cards.size() == 4 && past.cards[2].free_gib == plain.cards[2].free_gib && past.cards[3].free_gib == plain.cards[3].free_gib,
+        "cards past the list's end are planned as they are");
+}
+
 void test_json() {
   const mem::Plan p = mem::fit(moe(23000), idle_cards(2, 20));
   mem::Plan back;
@@ -268,6 +308,8 @@ int main() {
   test_moe();
   test_host();
   test_busy_cards();
+  test_unlike_cards();
+  test_read_available_emulated();
   test_json();
   test_by_card();
   test_words();
