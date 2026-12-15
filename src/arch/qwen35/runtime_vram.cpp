@@ -39,17 +39,16 @@ ModelVram card_vram(const Config &cfg, const ModelOptions &opt, const GdnSet &gd
 
 }  // namespace
 
-ModelVram model_vram(const Config &cfg, const ModelOptions &opt, int cards, const ModelVramInputs &inputs) {
+std::vector<ModelVram> model_vram(const Config &cfg, const ModelOptions &opt, int cards, const ModelVramInputs &inputs) {
   const bool llama = cfg.llama(), flint = cfg.flint, eight_rows = llama || flint;
   ModelOptions run = arch_options(opt, llama, flint);  // the options the load runs with
   run.mlp_columns = mlp_columns_of(cfg, opt.mlp_columns, cards);  // as Model fixes them (none given: the equal split)
   const ModelDims dims = model_dims(cfg, run, cards, eight_rows);
   const GdnSet gdn = GdnSet::layout(cfg, cards);
   const AttnSet attn = AttnSet::layout(cfg, cards, run.kv);
-  ModelVram fullest{};
-  for (int c = 0; c < cards; ++c)
-    if (const ModelVram v = card_vram(cfg, run, gdn, attn, dims, eight_rows, c, inputs); v.total() > fullest.total()) fullest = v;
-  return fullest;
+  std::vector<ModelVram> by_card;
+  for (int c = 0; c < cards; ++c) by_card.push_back(card_vram(cfg, run, gdn, attn, dims, eight_rows, c, inputs));
+  return by_card;
 }
 
 }  // namespace xenithium::arch::qwen35

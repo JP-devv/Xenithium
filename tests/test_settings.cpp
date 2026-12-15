@@ -22,6 +22,7 @@
 
 #include <unistd.h>
 
+#include "xenithium/arch/qwen35/settings.hpp"
 #include "xenithium/arch/qwen38/settings.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/serve/options.hpp"
@@ -333,20 +334,39 @@ void test_tp_split() {
   expect(!finding_on(check_on("qwen38", {{"XEN_TP_SPLIT", "even"}, {"XEN_Q38_TP", "4"}}), "XEN_TP_SPLIT") &&
              !finding_on(check_on("qwen38", {{"XEN_TP_SPLIT", "even"}, {"XEN_Q38_TP", "1"}}), "XEN_TP_SPLIT"),
          "even is taken on one and four cards");
-  // the runtime without an uneven split refuses any value but even, saying what it takes
-  for (const char *arch : {"qwen35", "llama", "flint"}) {
+  // the dense 27B takes every form on two cards (its MLP's columns follow it) and even only on one
+  for (const char *good : {"even", "auto", "4:3", "84:52"}) {
+    expect(!finding_on(check_on("qwen35", {{"XEN_TP_SPLIT", good}, {"XEN_TP", "2"}}), "XEN_TP_SPLIT"), std::string("qwen35 on two cards takes ") + good);
+    expect(!finding_on(check_on("qwen35", {{"XEN_TP_SPLIT", good}}), "XEN_TP_SPLIT"), std::string("qwen35 at the default card count takes ") + good);
+  }
+  for (const char *split : {"auto", "3:2"}) {
+    const st::Report r = check_on("qwen35", {{"XEN_TP_SPLIT", split}, {"XEN_TP", "1"}});
+    const st::Finding *f = finding(r, "tp-split.mlp-two-cards");
+    expect(f && f->severity == st::Severity::error && f->message.find("built for two cards") != std::string::npos &&
+               f->message.find("XEN_TP_SPLIT even, or XEN_TP 2") != std::string::npos,
+           std::string("qwen35 on one card refuses ") + split + " and names the fix");
+  }
+  expect(!finding_on(check_on("qwen35", {{"XEN_TP_SPLIT", "even"}, {"XEN_TP", "1"}}), "XEN_TP_SPLIT"), "qwen35 on one card takes even");
+  const st::Report malformed35 = check_on("qwen35", {{"XEN_TP_SPLIT", "nonsense"}});
+  expect(finding(malformed35, "tp-split.form") != nullptr, "qwen35 refuses a value of no form with the forms it takes");
+  // the archs of that runtime without an uneven split refuse any value but even, saying what it takes
+  for (const char *arch : {"llama", "flint"}) {
     for (const char *split : {"auto", "3:2", "nonsense"}) {
       const st::Report r = check_on(arch, {{"XEN_TP_SPLIT", split}});
       const st::Finding *f = finding_on(r, "XEN_TP_SPLIT");
-      expect(f && f->severity == st::Severity::error && f->rule == "unused." + std::string(arch) && f->message.find("set XEN_TP_SPLIT even") != std::string::npos,
+      expect(f && f->severity == st::Severity::error && f->rule == "unused." + std::string(arch) && f->message.find("set XEN_TP_SPLIT even") != std::string::npos &&
+                 f->message.find("splits every matrix evenly") != std::string::npos,
              std::string(arch) + " refuses XEN_TP_SPLIT " + split + ": even only");
     }
     expect(!finding_on(check_on(arch, {{"XEN_TP_SPLIT", "even"}}), "XEN_TP_SPLIT"), std::string(arch) + " takes even");
   }
-  // the backend's own refusal (an uneven table against the checkpoint and the options) is declared for the docs
+  // the backends' own refusals (an uneven table against the checkpoint and the options) are declared for the docs
   const st::Rule &declared = xenithium::arch::qwen38::backend_rule(xenithium::arch::qwen38::BackendRule::tp_split);
   expect(declared.id == "tp-split.uneven-experts" && declared.backend_checked && declared.keys.front() == "XEN_TP_SPLIT",
          "the backend's uneven-split refusal is a declared rule");
+  const st::Rule &declared_mlp = xenithium::arch::qwen35::backend_rule(xenithium::arch::qwen35::BackendRule::tp_split);
+  expect(declared_mlp.id == "tp-split.uneven-mlp" && declared_mlp.backend_checked && declared_mlp.keys.front() == "XEN_TP_SPLIT",
+         "the dense runtime's uneven-split refusal is a declared rule");
 }
 
 void test_unread_flags() {

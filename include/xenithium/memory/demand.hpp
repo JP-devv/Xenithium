@@ -86,6 +86,11 @@ struct Demand {
   int64_t context = 0;  // one request's max tokens
   SplitDemand split{};
   CardDemand card{};
+  // Each card's own parts, for a load whose cards hold parts of unlike bytes ([card], `cards` entries in the server's
+  // card order: a dense MLP split unevenly between two cards); empty: every card holds `card`. memory::fit sizes the
+  // pool for the card these leave the least room on and gives that card's parts as its plan's `card`. A load with
+  // routed experts leaves it empty (their per-card bytes are ExpertDemand's).
+  std::vector<CardDemand> card_each{};
   KvDemand kv{};
   std::optional<ExpertDemand> experts{};
   HostDemand host{};

@@ -75,6 +75,11 @@ bool expert_parts_differ(const ExpertDemand &e) {
   return std::ranges::adjacent_find(e.card_bytes_each, std::ranges::not_equal_to()) != e.card_bytes_each.end();
 }
 
+// Whether the cards hold weights of unlike bytes (Demand::card_each: a weight split unevenly between them).
+bool card_weights_differ(const Demand &d) {
+  return std::ranges::adjacent_find(d.card_each, std::ranges::not_equal_to(), &CardDemand::weights_gib) != d.card_each.end();
+}
+
 // The pool's pages and its refusal, for a load that books its pool before anything that fills the rest of the card
 // (PoolSizing fixed / per_slot / vram_left). Sets p.kv_tokens / kv_gib; false = refused (the finding is in p).
 bool fit_pool(const Demand &d, double card_gib, Plan &p) {
@@ -256,7 +261,11 @@ void note_unlike_cards(Plan &p, size_t at) {
       experts_follow ? std::format("the routed experts are split {} between the cards (XEN_TP_SPLIT {}) and card {} bounds how many stay in VRAM; every "
                                    "other part is the same on each card, sized for the smallest",
                                    p.demand.split.effective, p.demand.split.requested, p.hot_bound_card)
-                     : std::string("every card holds the same parts, sized for the smallest, so that memory stays unused");
+      : card_weights_differ(p.demand)
+          ? std::format("the cards hold unequal parts of the weights ({}, XEN_TP_SPLIT {}) and card {} bounds the KV pool; every other part is the "
+                        "same on each card",
+                        p.demand.split.effective, p.demand.split.requested, p.tight_card)
+          : std::string("every card holds the same parts, sized for the smallest, so that memory stays unused");
   p.findings.insert(p.findings.begin() + static_cast<std::ptrdiff_t>(std::min(at, p.findings.size())),
                     finding(st::EngineRule::cards_unlike, st::Severity::warning,
                             std::format("the cards differ in memory: {} than card {}; {}", larger, smallest - cards.begin(), parts)));
@@ -281,18 +290,20 @@ double Plan::hot_gib_on(int card) const {
 
 double Plan::set_aside_gib_on(int card) const { return set_aside_gib.empty() ? 0.0 : set_aside_gib.at(static_cast<size_t>(card)); }
 
-namespace {
+const CardDemand &Plan::card_demand(int card) const { return demand.card_each.empty() ? demand.card : demand.card_each.at(static_cast<size_t>(card)); }
 
-// runtime_gib as `card` holds it: with its own set-aside for the cold experts in place of the tightest card's (a card
-// whose set-aside is the same holds runtime_gib itself, to the bit).
-double runtime_gib_on(const Plan &p, int card) {
-  const double tight_aside = p.set_aside_gib_on(p.tight_card), own_aside = p.set_aside_gib_on(card);
-  return own_aside == tight_aside ? p.runtime_gib : p.runtime_gib - tight_aside + own_aside;
+// runtime_gib as `card` holds it: with its own set-aside for the cold experts in place of the tightest card's, and its
+// own runtime part in place of the tightest card's (a card that holds the same has runtime_gib itself, to the bit).
+double Plan::runtime_gib_on(int card) const {
+  const double tight_aside = set_aside_gib_on(tight_card), own_aside = set_aside_gib_on(card);
+  const double with_own_aside = own_aside == tight_aside ? runtime_gib : runtime_gib - tight_aside + own_aside;
+  const double tight_runtime = demand.card.runtime_gib, own_runtime = card_demand(card).runtime_gib;
+  return own_runtime == tight_runtime ? with_own_aside : with_own_aside - tight_runtime + own_runtime;
 }
 
-}  // namespace
-
-double Plan::vram_used_gib_on(int card) const { return demand.card.weights_gib + kv_gib + demand.card.state_gib + runtime_gib_on(*this, card) + hot_gib_on(card); }
+double Plan::vram_used_gib_on(int card) const {
+  return card_demand(card).weights_gib + kv_gib + card_demand(card).state_gib + runtime_gib_on(card) + hot_gib_on(card);
+}
 
 double Plan::pinned_gib() const { return cold_gib + demand.host.embed_gib + prefix_gib; }
 
@@ -300,9 +311,9 @@ CardParts card_parts(const Plan &p) { return card_parts(p, p.tight_card); }
 
 CardParts card_parts(const Plan &p, int card) {
   // the runtime part holds the reserve (the plan's "scratch"): shown apart, at most what the runtime part holds
-  const double runtime_gib = runtime_gib_on(p, card), reserve = std::min(p.demand.card.reserve_gib, runtime_gib);
-  return {.weights_gib = p.demand.card.weights_gib,
-          .slot_state_gib = p.demand.card.state_gib,
+  const double runtime_gib = p.runtime_gib_on(card), reserve = std::min(p.demand.card.reserve_gib, runtime_gib);
+  return {.weights_gib = p.card_demand(card).weights_gib,
+          .slot_state_gib = p.card_demand(card).state_gib,
           .buffers_gib = std::max(0.0, runtime_gib - reserve),
           .hot_experts_gib = p.hot_gib_on(card),
           .kv_pool_gib = p.kv_gib,
@@ -345,14 +356,29 @@ std::vector<double> card_free_gib(const Demand &d, const Available &a) {
   return free_gib;
 }
 
+// The card that bounds the pool, of free_gib's cards: the least free VRAM, or with the cards' own parts
+// (Demand::card_each) the least free VRAM past them; the first of equals.
+int tightest_card(const Demand &d, std::span<const double> free_gib) {
+  if (d.card_each.size() != free_gib.size()) return static_cast<int>(std::ranges::min_element(free_gib) - free_gib.begin());
+  const auto room_gib = [&](size_t c) { return free_gib[c] - d.card_each[c].weights_gib - d.card_each[c].state_gib - d.card_each[c].runtime_gib; };
+  size_t tight = 0;
+  for (size_t c = 1; c < free_gib.size(); ++c)
+    if (room_gib(c) < room_gib(tight)) tight = c;
+  return static_cast<int>(tight);
+}
+
 }  // namespace
 
-Plan fit(const Demand &d, const Available &a) {
-  const std::vector<double> free_gib = card_free_gib(d, a);
+Plan fit(const Demand &asked, const Available &a) {
+  const std::vector<double> free_gib = card_free_gib(asked, a);
+  const int tight_card = tightest_card(asked, free_gib);
+  const bool own_parts = asked.card_each.size() == free_gib.size();
+  Demand d = asked;
+  if (own_parts) d.card = d.card_each[static_cast<size_t>(tight_card)];
   Plan p{.demand = d,
          .available = a,
-         .card_gib = a.tightest_free_gib(),
-         .tight_card = static_cast<int>(std::ranges::min_element(free_gib) - free_gib.begin()),
+         .card_gib = own_parts ? free_gib[static_cast<size_t>(tight_card)] : a.tightest_free_gib(),
+         .tight_card = tight_card,
          .runtime_gib = d.card.runtime_gib + d.card.reserve_gib};
   note_busy_cards(p);
   const size_t unlike_cards_at = p.findings.size();

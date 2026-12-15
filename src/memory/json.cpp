@@ -76,6 +76,21 @@ std::string more_fields(const Plan &p) {
       per_card.push(std::move(x));
     }
     o.set("per_card", std::move(per_card));
+  } else if (!p.demand.card_each.empty()) {
+    // a load whose cards hold their own parts (a weight split unevenly between them, tp_split_effective): each
+    // card's figures in the server's card order; weights_gib, state_gib, scratch_gib and vram_used_gib above are
+    // tight_card's
+    o.set("tight_card", json::Value::integer(p.tight_card));
+    json::Value per_card = json::Value::array();
+    for (int card = 0; card < static_cast<int>(p.demand.card_each.size()); ++card) {
+      json::Value x = json::Value::object();
+      x.set("weights_gib", gib_value(p.card_demand(card).weights_gib));
+      x.set("state_gib", gib_value(p.card_demand(card).state_gib));
+      x.set("scratch_gib", gib_value(p.runtime_gib_on(card)));
+      x.set("vram_used_gib", gib_value(p.vram_used_gib_on(card)));
+      per_card.push(std::move(x));
+    }
+    o.set("per_card", std::move(per_card));
   }
   o.set("tp_split", json::Value::string(p.demand.split.requested));
   o.set("tp_split_effective", json::Value::string(p.demand.split.effective));
@@ -109,6 +124,21 @@ std::vector<double> expert_bytes_by_card(const json::Value &v, size_t cards) {
 int card_index(const json::Value &v, std::string_view key, int cards) {
   const int card = static_cast<int>(num(v, key));
   return card >= 0 && card < cards ? card : 0;
+}
+
+// The cards' own parts of a plan without routed experts (per_card with one entry per card; a plan without them keeps
+// one figure for every card). The JSON holds each card's runtime figure whole (scratch_gib, the reserve in it), and a
+// plan read back holds the tightest card's in runtime_gib alone: a card's runtime part is kept as its difference from
+// that, which is what Plan::runtime_gib_on adds.
+void read_card_parts(const json::Value &v, Plan &p) {
+  const json::Value *per_card = v.get_array("per_card");
+  if (!per_card || per_card->arr.size() != static_cast<size_t>(std::max(1, p.demand.cards))) return;
+  p.tight_card = card_index(v, "tight_card", p.demand.cards);
+  for (const json::Value &card : per_card->arr)
+    p.demand.card_each.push_back({.weights_gib = num(card, "weights_gib"),
+                                  .state_gib = num(card, "state_gib"),
+                                  .runtime_gib = num(card, "scratch_gib") - p.runtime_gib,
+                                  .reserve_gib = p.demand.card.reserve_gib});
 }
 
 settings::Finding finding_of(const json::Value &v) {
@@ -168,6 +198,7 @@ bool from_json(std::string_view text, Plan &p) {
   p.card_gib = num(v, "card_gib");
   p.kv_tokens = static_cast<int64_t>(num(v, "kv_tokens")), p.kv_gib = num(v, "kv_gib");
   p.runtime_gib = num(v, "scratch_gib");
+  if (!d.experts) read_card_parts(v, p);
   p.hot_experts = static_cast<int64_t>(num(v, "hot_experts")), p.hot_gib = num(v, "hot_gib"), p.cold_gib = num(v, "cold_gib");
   p.hot_fit = static_cast<int64_t>(num(v, "hot_fit", static_cast<double>(p.hot_experts)));  // (a plan from before the field)
   p.prefix_gib = num(v, "prefix_pinned_gib", d.host.prefix_gib);
@@ -199,8 +230,8 @@ json::Value parts_json(const CardParts &parts) {
 }  // namespace
 
 json::Value by_card_json(const Plan &p) {
-  // each card its own expert parts when the plan holds them per card; else the tightest card's for every card
-  const size_t own_parts = p.demand.experts ? p.demand.experts->card_bytes_each.size() : 0;
+  // each card its own parts when the plan holds them per card; else the tightest card's for every card
+  const size_t own_parts = p.demand.experts ? p.demand.experts->card_bytes_each.size() : p.demand.card_each.size();
   json::Value cards = json::Value::array();
   const std::vector<double> usable = usable_gib_by_card(p);
   for (size_t i = 0; i < usable.size(); ++i) {

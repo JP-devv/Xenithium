@@ -11,6 +11,10 @@
 //     appended tensor with other rows.
 //   - the guard (check_slices_follow, check_mlp_slices): a slice cut at other columns than its card's span is refused
 //     naming the tensor and both ranges - down at the equal offset, up at other rows than gate, two tables in one plan.
+//   - the tables of a split setting: card weights to whole groups (rounding, ties, the least span, a sweep of pairs),
+//     the table that balances two cards' reads by bandwidth (like kinds, a B70 beside a B60 or a B50, cards swapped).
+#include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -289,6 +293,73 @@ void mlp_columns(const m::Checkpoint &ck) {
          "mlp columns: the load's guard refuses a plan cut by another table than the Mlp reads (" + msg + ")");
 }
 
+// The tables a start's setting gives two cards: card weights to whole groups (nearest, a boundary between two groups to
+// the equal split's side, no card under the least span), and the table that balances the cards' reads by bandwidth.
+void split_tables(const m::Checkpoint &ck) {
+  std::string msg;
+  q35::Config cfg;
+  cfg.hidden = kHidden, cfg.inter = kInter;
+  const auto by_weights = [&](uint32_t card0, uint32_t card1) {
+    const std::array<uint32_t, 2> weights{card0, card1};
+    return q35::mlp_columns_by_weights(cfg, weights);
+  };
+  expect(by_weights(1, 1) == q35::mlp_even_columns(cfg, 2) && by_weights(7, 7) == groups(68, 68) && by_weights(68, 68) == groups(68, 68),
+         "split tables: equal weights are the equal split itself");
+  expect(by_weights(4, 3) == groups(78, 58) && by_weights(3, 4) == groups(58, 78) && by_weights(3, 2) == groups(82, 54) && by_weights(5, 4) == groups(76, 60) &&
+             by_weights(83, 53) == groups(83, 53) && by_weights(84, 52) == groups(84, 52),
+         "split tables: card weights to the nearest whole groups (4:3 is 77.7 groups -> 78:58, 5:4 is 75.6 -> 76:60)");
+  expect(by_weights(9, 7) == groups(76, 60) && by_weights(7, 9) == groups(60, 76),
+         "split tables: a boundary exactly between two groups goes to the equal split's side (9:7 is 76.5 groups -> 76:60)");
+  expect(by_weights(2, 1) == groups(84, 52) && by_weights(1, 2) == groups(52, 84) && by_weights(65535, 1) == groups(84, 52) && by_weights(1, 65535) == groups(52, 84) &&
+             q35::kMlpLeastColumnGroups == 52,
+         "split tables: no card under the least span (2:1 is 90.7 groups -> 84:52)");
+  bool sweep = true;
+  constexpr uint32_t kSweepWeights = 48;
+  for (uint32_t card0 = 1; card0 <= kSweepWeights && sweep; ++card0)
+    for (uint32_t card1 = 1; card1 <= kSweepWeights && sweep; ++card1) {
+      const u::CardSpans table = by_weights(card0, card1);
+      const int got = table[0].len / kGroup, least = q35::kMlpLeastColumnGroups;
+      const double exact = static_cast<double>(kGroups) * card0 / (card0 + card1);
+      const bool bounded = got >= least && kGroups - got >= least;
+      const bool nearest = exact < least ? got == least : exact > kGroups - least ? got == kGroups - least : std::abs(got - exact) <= 0.5;
+      sweep = u::card_spans_tile(table, kInter, kGroup) && bounded && nearest && by_weights(card1, card0)[0].len == table[1].len;
+      if (!sweep) msg = std::to_string(card0) + ":" + std::to_string(card1) + " -> " + q35::mlp_columns_text(table);
+    }
+  expect(sweep, "split tables: every weight pair to 48:48 tiles the columns in whole groups, within half a group of its share or at the least span, and mirrors "
+                "when the cards swap (" + msg + ")");
+  expect(q35::mlp_split_text(cfg, groups(84, 52)) == "84:52 of 136 MLP column groups" && q35::mlp_split_text(cfg, groups(68, 68)) == "68:68 of 136 MLP column groups",
+         "split tables: the text a load log and a plan name the table by");
+  q35::Config narrow = cfg;
+  narrow.inter = 100 * kGroup;
+  expect(throws([&] { const std::array<uint32_t, 2> weights{4, 3}; (void)q35::mlp_columns_by_weights(narrow, weights); }, &msg) && names(msg, {"12800", "52"}),
+         "split tables: an intermediate size without two least spans has no table by weights (" + msg + ")");
+
+  // The dense 27B's two-card store at the equal split (bytes): 6,935,856,128 a card, 4,411,883,520 of them the MLP's.
+  constexpr double kOtherCardBytes = 2523972608.0, kMlpBothCardsBytes = 8823767040.0;
+  constexpr double kB70Gbs = 608, kB60Gbs = 456, kB50Gbs = 224;  // the card table's bandwidths
+  const q35::DenseBytesByPart dense27{.other = {kOtherCardBytes, kOtherCardBytes}, .mlp = kMlpBothCardsBytes};
+  const auto balancing = [&](double card0_gbs, double card1_gbs) { return q35::mlp_columns_balancing_reads(cfg, dense27, {card0_gbs, card1_gbs}); };
+  expect(balancing(kB70Gbs, kB70Gbs) == groups(68, 68) && balancing(kB60Gbs, kB60Gbs) == groups(68, 68) && balancing(0, kB70Gbs) == groups(68, 68),
+         "split tables: cards of one bandwidth, or of none known, balance at the equal split");
+  const u::CardSpans b70_b60 = balancing(kB70Gbs, kB60Gbs);
+  const auto read_ms = [&](const u::CardSpans &table, int card, double gbs) {
+    return (dense27.other[static_cast<size_t>(card)] + dense27.mlp * table[card].len / kInter) / gbs / 1e6;
+  };
+  expect(b70_b60 == groups(83, 53) && balancing(kB60Gbs, kB70Gbs) == groups(53, 83) &&
+             std::abs(read_ms(b70_b60, 0, kB70Gbs) - read_ms(b70_b60, 1, kB60Gbs)) < std::abs(read_ms(groups(84, 52), 0, kB70Gbs) - read_ms(groups(84, 52), 1, kB60Gbs)) &&
+             std::abs(read_ms(b70_b60, 0, kB70Gbs) - read_ms(b70_b60, 1, kB60Gbs)) < std::abs(read_ms(groups(82, 54), 0, kB70Gbs) - read_ms(groups(82, 54), 1, kB60Gbs)),
+         "split tables: a B70 beside a B60 balances the dense 27B's reads at 83:53 (" + std::to_string(read_ms(b70_b60, 0, kB70Gbs)) + " and " +
+             std::to_string(read_ms(b70_b60, 1, kB60Gbs)) + " ms), nearer than its neighbours, and mirrors when the cards swap");
+  expect(balancing(kB70Gbs, kB50Gbs) == groups(84, 52) && balancing(kB50Gbs, kB70Gbs) == groups(52, 84),
+         "split tables: a balance past the least span stops at it (a B70 beside a B50)");
+  // the store's bytes by part, from the tensor headers: only the MLP's matrices here, and all of them split
+  const q35::DenseBytesByPart parts = q35::dense_bytes_by_part(ck, mlp_plan(q35::mlp_even_columns(cfg, 2)));
+  const std::vector<size_t> card_bytes = ld::dense_card_bytes(ck, mlp_plan(), 2);
+  expect(parts.other[0] == 0 && parts.other[1] == 0 && parts.mlp == static_cast<double>(card_bytes[0] + card_bytes[1]) &&
+             q35::mlp_columns_balancing_reads(cfg, parts, {kB70Gbs, kB60Gbs}) == groups(78, 58),
+         "split tables: a store of MLP matrices alone is all the table's (and balances at the bandwidths' own ratio, 78:58)");
+}
+
 }  // namespace
 
 int main() {
@@ -304,6 +375,7 @@ int main() {
     refusals(ck);
     guard(ck);
     mlp_columns(ck);
+    split_tables(ck);
   } catch (const std::exception &e) {
     expect(false, std::string("unexpected exception: ") + e.what());
   }

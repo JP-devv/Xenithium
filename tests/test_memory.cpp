@@ -4,8 +4,8 @@
 // least while experts stay cold, the hot experts after it, a pinned hot count cut, the step graphs' room kept under the
 // least once every expert is hot; the host RAM: the prefix cache pinned at start and cut to the RAM left, the pinned set
 // past the free RAM refused; a card other processes hold memory on; cards of unlike memory; the idle figures of cards
-// emulated one by one; the largest values a refusal names; the JSON a front end reads back, the split by card; the
-// words every front end prints.
+// emulated one by one; the largest values a refusal names; the JSON a front end reads back, the split by card; a dense
+// load whose cards hold parts of unlike bytes; the words every front end prints.
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -445,6 +445,77 @@ void test_by_card() {
         "by_card_json: two cards with their pci and every part, the pool, the experts, the host RAM (%s)", xenithium::json::dump(v).substr(0, 160).c_str());
 }
 
+// A dense load whose cards hold weights of unlike bytes (Demand::card_each: an MLP split unevenly between two cards):
+// the pool is sized for the card with the least room past its own parts, the old keys keep that card's figures, and
+// each card's figures are listed beside them. Parts that are alike on both cards plan as the one-figure demand did.
+void test_cards_own_parts() {
+  constexpr double kB60IdleGib = 23.85;
+  constexpr int64_t kTokensPerGib = 65536;  // 16 KiB a token: a GiB of room is 1,024 one-MiB pages of 64 tokens
+  mem::Available pair = idle_cards(2);  // a larger card and a smaller one
+  pair.cards[1].free_gib = pair.cards[1].idle_free_gib = kB60IdleGib;
+  const mem::Demand one = dense(mem::PoolSizing::vram_left, 16, 131072);
+  const auto with_weights = [&](double card0_gib, double card1_gib) {
+    mem::Demand d = one;
+    mem::CardDemand card0 = one.card, card1 = one.card;
+    card0.weights_gib = card0_gib, card1.weights_gib = card1_gib;
+    d.card_each = {card0, card1};
+    d.split = {.requested = "auto", .effective = "84:52 of 136 MLP column groups"};
+    return d;
+  };
+  const mem::Plan plain = mem::fit(one, pair), alike = mem::fit(with_weights(10, 10), pair);
+  std::string alike_json = mem::to_json(alike), plain_json = mem::to_json(plain);
+  for (const char *key : {"per_card", "tight_card", "tp_split", "tp_split_effective"}) alike_json = without_member(alike_json, key), plain_json = without_member(plain_json, key);
+  CHECK(alike.kv_tokens == plain.kv_tokens && alike.tight_card == 1 && alike.card_gib == plain.card_gib && alike.vram_used_gib() == plain.vram_used_gib() &&
+            alike.vram_used_gib_on(0) == plain.vram_used_gib() && alike_json == plain_json,
+        "cards' own parts, alike on both: the plan of the one-figure demand (%lld tokens)", static_cast<long long>(alike.kv_tokens));
+  const st::Finding *unlike_alike = finding_of(alike, st::EngineRule::cards_unlike);
+  CHECK(unlike_alike && has(unlike_alike->message, "every card holds the same parts, sized for the smallest, so that memory stays unused"),
+        "cards' own parts, alike on both: the unlike-cards text every card set had");
+  // the wider part on the larger card: the smaller card holds a GiB less and bounds the pool with a GiB more room
+  const mem::Plan wide_on_large = mem::fit(with_weights(11, 9), pair);
+  CHECK(wide_on_large.tight_card == 1 && wide_on_large.card_gib == kB60IdleGib && wide_on_large.demand.card.weights_gib == 9 &&
+            wide_on_large.kv_tokens == plain.kv_tokens + kTokensPerGib,
+        "the wider part on the larger card: the smaller card bounds the pool with its own weights (%lld tokens against %lld)",
+        static_cast<long long>(wide_on_large.kv_tokens), static_cast<long long>(plain.kv_tokens));
+  CHECK(wide_on_large.card_demand(0).weights_gib == 11 && wide_on_large.vram_used_gib_on(1) == wide_on_large.vram_used_gib() &&
+            std::fabs(wide_on_large.vram_used_gib_on(0) - (wide_on_large.vram_used_gib() + 2)) < 1e-9 && wide_on_large.vram_used_gib_on(0) < kIdleGib,
+        "each card's VRAM in use is its own: 2 GiB more on the wider card (%.3f and %.3f GiB)", wide_on_large.vram_used_gib_on(0),
+        wide_on_large.vram_used_gib_on(1));
+  // the wider part on the smaller card costs the pool that GiB; on like cards the card that holds more bounds it
+  const mem::Plan wide_on_small = mem::fit(with_weights(9, 11), pair), like_cards = mem::fit(with_weights(11, 9), idle_cards(2));
+  CHECK(wide_on_small.tight_card == 1 && wide_on_small.kv_tokens == plain.kv_tokens - kTokensPerGib && like_cards.tight_card == 0 &&
+            like_cards.demand.card.weights_gib == 11 && like_cards.card_gib == kIdleGib,
+        "the wider part on the smaller card shrinks the pool; on like cards the card holding more bounds it");
+  // a card's own runtime part
+  mem::Demand runtime_apart = with_weights(11, 9);
+  runtime_apart.card_each[0].runtime_gib += 0.5;
+  const mem::Plan apart = mem::fit(runtime_apart, pair);
+  CHECK(apart.runtime_gib_on(1) == apart.runtime_gib && std::fabs(apart.runtime_gib_on(0) - (apart.runtime_gib + 0.5)) < 1e-12 &&
+            std::fabs(apart.vram_used_gib_on(0) - (wide_on_large.vram_used_gib_on(0) + 0.5)) < 1e-9,
+        "a card's own runtime part shows in its runtime figure and its VRAM in use");
+  // the JSON: the old keys keep the tightest card's figures, per_card lists each card, and they read back
+  const std::string json = mem::to_json(apart);
+  CHECK(has(json, "\"weights_gib\":9.000") && has(json, "\"tight_card\":1") && has(json, "\"tp_split\":\"auto\"") &&
+            has(json, "\"tp_split_effective\":\"84:52 of 136 MLP column groups\"") && has(json, "\"per_card\":[{\"weights_gib\":11.0,\"state_gib\":1.0,\"scratch_gib\":2.25,") &&
+            has(json, "{\"weights_gib\":9.0,\"state_gib\":1.0,\"scratch_gib\":1.75,"),
+        "to_json: the tightest card's figures in the old keys, each card's under per_card (%s)", json.substr(json.find("\"tight_card\""), 260).c_str());
+  mem::Plan back;
+  const bool read = mem::from_json(json, back);
+  CHECK(read && back.tight_card == 1 && back.demand.card_each.size() == 2 && back.card_demand(0).weights_gib == 11 && back.card_demand(1).weights_gib == 9 &&
+            std::fabs(back.runtime_gib_on(0) - apart.runtime_gib_on(0)) < 2e-3 && back.runtime_gib_on(1) == back.runtime_gib &&
+            std::fabs(back.vram_used_gib_on(0) - apart.vram_used_gib_on(0)) < 4e-3 && std::fabs(back.vram_used_gib_on(1) - apart.vram_used_gib()) < 4e-3,
+        "from_json: each card's parts read back (card 0 in use %.3f GiB, written %.3f)", back.vram_used_gib_on(0), apart.vram_used_gib_on(0));
+  const mem::CardParts wide_parts = mem::card_parts(apart, 0), tight_parts = mem::card_parts(apart, 1), shown = mem::card_parts(apart);
+  CHECK(wide_parts.weights_gib == 11 && tight_parts.weights_gib == 9 && shown.weights_gib == 9 && std::fabs(wide_parts.buffers_gib - (tight_parts.buffers_gib + 0.5)) < 1e-12 &&
+            wide_parts.kv_pool_gib == tight_parts.kv_pool_gib,
+        "card parts per card: each card's own weights and buffers, one pool");
+  // the words: the unlike-cards warning names the split and the card that bounds the pool
+  const st::Finding *unlike = finding_of(wide_on_large, st::EngineRule::cards_unlike);
+  CHECK(unlike && has(unlike->message, "card 0 has 8.0 GiB more than card 1") && has(unlike->message, "unequal parts of the weights (84:52 of 136 MLP column groups") &&
+            has(unlike->message, "XEN_TP_SPLIT auto") && has(unlike->message, "card 1 bounds the KV pool") && !has(unlike->message, "stays unused"),
+        "unlike cards with an uneven weight split: the split and the bounding card (%s)", unlike ? unlike->message.c_str() : "none");
+}
+
 void test_words() {
   CHECK(mem::kv_capacity_text(1112000, 524288, 16) == "2 requests at the full 524,288-token max context, or all 16 slots at 69,440 tokens each",
         "kv_capacity_text: full contexts, or every slot at once");
@@ -471,6 +542,7 @@ int main() {
   test_json();
   test_by_card();
   test_uneven_expert_split();
+  test_cards_own_parts();
   test_words();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
   return g_failures ? 1 : 0;

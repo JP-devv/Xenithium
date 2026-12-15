@@ -127,10 +127,12 @@ std::vector<int> setup_cards(const ReadOptions &opt) {
 // (util::card_view: the nominal GB difference), and an idle card of its kind has the emulated card's free memory.
 CardMemory measured_card(const SysmanCard &c, const util::CardSpec *emu) {
   const util::CardSpec *phys = util::card_by_pci(c.pci_id);
-  CardMemory m{.pci = pci_text(c), .free_gib = c.free_gib, .idle_free_gib = phys ? phys->free_gib : c.size_gib, .source = Source::measured};
+  CardMemory m{.pci = pci_text(c), .kind = phys ? phys->key : "", .free_gib = c.free_gib, .idle_free_gib = phys ? phys->free_gib : c.size_gib,
+               .source = Source::measured};
   if (emu && emu != phys) {
     const int phys_gb = util::nominal_vram_gb(phys, static_cast<uint64_t>(c.size_gib * kGiB));
     const double cut_gib = std::max(0, phys_gb - emu->vram_gb);
+    m.kind = emu->key;
     m.free_gib = std::max(0.0, m.free_gib - cut_gib);
     m.idle_free_gib = emu->free_gib;
   }
@@ -158,8 +160,8 @@ Available read_available(const ReadOptions &opt) {
     if (index >= 0 && static_cast<size_t>(index) < found.size()) {
       a.cards.push_back(measured_card(found[static_cast<size_t>(index)], emu));
     } else {  // the card table's idle figure: the card it is emulated as, else this machine's card in sysfs
-      const double table_gib = emu ? emu->free_gib : util::sysfs_card().free_gib;
-      a.cards.push_back({.free_gib = table_gib, .idle_free_gib = table_gib, .source = Source::card_table});
+      const util::CardSpec &table_card = emu ? *emu : util::sysfs_card();
+      a.cards.push_back({.kind = table_card.key, .free_gib = table_card.free_gib, .idle_free_gib = table_card.free_gib, .source = Source::card_table});
     }
   }
   return a;

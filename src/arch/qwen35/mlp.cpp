@@ -18,7 +18,14 @@ size_t out_bytes(int rows, int hidden) { return static_cast<size_t>(rows) * stat
 int ipc_of(const util::CardSpans &columns, int card) { return static_cast<int>(util::card_range(columns, card).size()); }
 
 std::string shape_text(int n, int k) { return "[" + std::to_string(n) + "][" + std::to_string(k) + "]"; }
+
+constexpr int kPfShapeByRows = -1;  // the many-row GEMM's launch shape left to the call's rows (w4a16_gemm_pf_swiglu)
 }  // namespace
+
+// One k split of gate | up for every card: an intermediate column's dot product then sums its k groups in the same
+// order whichever card holds the column. The device's own split of the equal split's width, as the kernel picks it
+// for that width when asked for none; a decode step and a short prompt call (the decode GEMM's) both take it.
+int Mlp::gate_up_step_ksplit(int c) { return kernels::w4a16_auto_ksplit(fab_.compute(static_cast<size_t>(c)), gate_up_ksplit_n_, hidden_); }
 
 size_t MlpBytes::total() const {
   return card_alloc_bytes(gate_up) + card_alloc_bytes(h) + card_alloc_bytes(part) + card_alloc_bytes(out) + card_alloc_bytes(silu) +
@@ -182,7 +189,7 @@ void Mlp::gate_up_rows(int c, int lo, int rows, const bf16 *x, const MlpWeights 
   kernels::w4a16_pf_set_h_codes_only(!(w.lora && w.lora->down.present()));
   ev_[static_cast<size_t>(c)].gu = ev_[static_cast<size_t>(c)].silu =
       kernels::w4a16_gemm_pf_swiglu(fab_.compute(static_cast<size_t>(c)), rows, x + static_cast<size_t>(lo) * hidden_, hidden_, w.gate_up.w, w.gate_up.scales,
-                                    r.h + static_cast<size_t>(lo) * ipc, ipc, ipc, hidden_);
+                                    r.h + static_cast<size_t>(lo) * ipc, ipc, ipc, hidden_, kPfShapeByRows, gate_up_step_ksplit(c));
   kernels::w4a16_pf_set_h_codes_only(false);
 }
 
@@ -209,7 +216,8 @@ void Mlp::run_rows(int m, const std::vector<const bf16 *> &x, const std::vector<
       // from a row that is a multiple of 4). A down delta reads the bf16 h: written in full then.
       const bool codes_only = (!send || (m / 2) % 4 == 0) && !dn_lora;
       kernels::w4a16_pf_set_h_codes_only(codes_only);
-      ev_[c].gu = ev_[c].silu = kernels::w4a16_gemm_pf_swiglu(q, m, x[c], hidden_, w[c].gate_up.w, w[c].gate_up.scales, r.h, ipc, ipc, hidden_);
+      ev_[c].gu = ev_[c].silu = kernels::w4a16_gemm_pf_swiglu(q, m, x[c], hidden_, w[c].gate_up.w, w[c].gate_up.scales, r.h, ipc, ipc, hidden_, kPfShapeByRows,
+                                                              gate_up_step_ksplit(static_cast<int>(c)));
       kernels::w4a16_pf_set_h_codes_only(false);
     } else {
       gate_up_unfused(static_cast<int>(c), 0, m, x[c], w[c]);
@@ -268,10 +276,7 @@ void Mlp::run(int rows, const std::vector<const bf16 *> &x, const std::vector<Ml
     Card &k = cards_[c];
     auto &q = fab_.compute(c);
     const int ipc = this->ipc(static_cast<int>(c));
-    // One k split of gate | up for every card: an intermediate column's dot product then sums its k groups in the
-    // same order whichever card holds the column. The device's own split of the equal split's width, as the kernel
-    // picks it for that width when asked for none.
-    const int gate_up_ks = gu_ksplit > 0 ? gu_ksplit : kernels::w4a16_auto_ksplit(q, gate_up_ksplit_n_, hidden_);
+    const int gate_up_ks = gu_ksplit > 0 ? gu_ksplit : gate_up_step_ksplit(static_cast<int>(c));
     const MlpLora *lora = w[c].lora;
     if (fused_ && !(lora && lora->gate_up())) {  // swiglu in the gate|up epilogue (same bits); a LoRA gate | up needs the fp32 gu
       ev_[c].gu = ev_[c].silu = kernels::w4a16_gemm_rows_swiglu(q, rows, x[c], w[c].gate_up.w, w[c].gate_up.scales, k.silu, k.h, ipc, hidden_, gate_up_ks);

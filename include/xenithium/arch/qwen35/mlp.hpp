@@ -155,6 +155,9 @@ class Mlp {
 
  private:
   void gate_up_unfused(int c, int lo, int rows, const bf16 *x, const MlpWeights &w);
+  // The k split card c's decode step runs gate | up at when the caller names none, and with it a short prompt call's
+  // (the decode GEMM's): its device's split of gate_up_ksplit_n(), not of the card's own width.
+  [[nodiscard]] int gate_up_step_ksplit(int c);
   // Card c's many-row fp32 gate | up, [rows_max][2 ipc(c)].
   [[nodiscard]] float *alloc_rows_gate_up(int c);
   // Throws unless every card's slices have the shapes of its columns (it cannot see WHICH columns a slice holds:
