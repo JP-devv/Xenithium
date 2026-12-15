@@ -31,6 +31,7 @@
 #include "xenithium/core/batch_engine.hpp"
 #include "xenithium/core/sampler.hpp"
 #include "xenithium/core/stub_engine.hpp"
+#include "xenithium/server/request_timings.hpp"
 #include "xenithium/server/server.hpp"
 #include "xenithium/text/chat.hpp"
 #include "xenithium/text/json_constraint.hpp"
@@ -6298,6 +6299,172 @@ void test_requests_log(const std::string &tokdir) {
   expect(ticks >= 2 && ids_hidden && !saw_request, "console: a remote events client gets ticks without request ids or clients, and no request events");
 }
 
+// timings_of on clocks made by hand (no server, no sleeps): the prompt time leaves the slot wait out, the decode rate
+// counts the tokens after each choice's first, a whole cached prompt or a single token gives a 0 rate, a slot wait
+// longer than the time to first token never gives a negative prompt time, nothing before a first token, draft
+// counts only when there were drafts.
+void test_request_timings_math() {
+  using xenithium::server::RequestClock;
+  using xenithium::server::RequestTimings;
+  using xenithium::server::timings_of;
+  using std::chrono::milliseconds;
+  const RequestClock::time_point t0{};
+  const auto near = [](double a, double b) { return std::fabs(a - b) <= 1e-9 * std::max(1.0, std::fabs(b)); };
+  const RequestClock base{.submitted = t0, .first_token = t0 + milliseconds(300), .last_token = t0 + milliseconds(1300), .queue_s = 0.1,
+                          .prompt_tokens = 100, .cached_tokens = 20, .completion_tokens = 51, .choices_with_tokens = 1, .steps = 20,
+                          .drafted_tokens = 30, .accepted_tokens = 20};
+  const std::optional<RequestTimings> t = timings_of(base);
+  expect(t && t->cached_tokens == 20 && t->computed_prompt_tokens == 80 && near(t->ttft_ms, 300) && near(t->prompt_ms, 200) &&
+             near(t->prompt_tokens_per_s, 400) && t->generated_tokens == 51 && near(t->decode_ms, 1000) && near(t->decode_tokens_per_s, 50) &&
+             t->drafts && t->drafts->drafted_tokens == 30 && t->drafts->accepted_tokens == 20,
+         "timings: 80 computed prompt tokens in 200 ms after a 100 ms wait = 400/s; 50 tokens after the first in 1 s = 50/s");
+  const json::Value v = t ? xenithium::server::to_json(*t) : json::Value();
+  expect(num_at(v, {"cache_n"}) == 20 && num_at(v, {"prompt_n"}) == 80 && near(num_at(v, {"prompt_ms"}), 200) && near(num_at(v, {"prompt_per_second"}), 400) &&
+             num_at(v, {"predicted_n"}) == 51 && near(num_at(v, {"predicted_ms"}), 1000) && near(num_at(v, {"predicted_per_second"}), 50) &&
+             near(num_at(v, {"ttft_ms"}), 300) && num_at(v, {"draft_n"}) == 30 && num_at(v, {"draft_n_accepted"}) == 20,
+         "timings: the JSON object carries the field names llama-swap reads: " + json::dump(v));
+  RequestClock c = base;
+  c.cached_tokens = 100;
+  const auto cached = timings_of(c);
+  expect(cached && cached->computed_prompt_tokens == 0 && cached->prompt_tokens_per_s == 0, "timings: a prompt wholly from the prefix cache has a 0 prompt rate");
+  c = base;
+  c.completion_tokens = 1;
+  c.last_token = c.first_token;
+  const auto one = timings_of(c);
+  expect(one && one->decode_ms == 0 && one->decode_tokens_per_s == 0, "timings: a single token has no decode time and a 0 decode rate");
+  c = base;
+  c.queue_s = 0.5;
+  const auto skew = timings_of(c);
+  expect(skew && skew->prompt_ms == 0 && skew->prompt_tokens_per_s == 0 && near(skew->ttft_ms, 300),
+         "timings: a slot wait past the first token's time gives prompt_ms 0, not a negative time");
+  c = base;
+  c.queue_s.reset();
+  const auto unknown_wait = timings_of(c);
+  expect(unknown_wait && near(unknown_wait->prompt_ms, 300), "timings: without a known slot wait prompt_ms is the time to first token");
+  c = base;
+  c.choices_with_tokens = 2;
+  c.completion_tokens = 10;
+  const auto two = timings_of(c);
+  expect(two && near(two->decode_tokens_per_s, 8), "timings: two choices: the tokens after both first tokens (8) over the decode time");
+  c = base;
+  c.drafted_tokens = c.accepted_tokens = 0;
+  const auto plain = timings_of(c);
+  const json::Value pv = plain ? xenithium::server::to_json(*plain) : json::Value();
+  expect(plain && !plain->drafts && !pv.get("draft_n") && !pv.get("draft_n_accepted"), "timings: no draft fields without drafts");
+  c = base;
+  c.first_token.reset();
+  c.last_token.reset();
+  expect(!timings_of(c), "timings: nothing before a first token");
+}
+
+// The `timings` object on every generation answer (a stub with a prefix cache and 3 drafts a step): its counts equal
+// the usage's, a repeated prompt computes one prompt token, ttft_ms >= prompt_ms, the rates follow from its own counts
+// and times, the drafts are summed; the requests log has the same first-token time. Streamed it comes once, on the
+// last chunk before [DONE], with or without include_usage; Responses has it in the response and on response.completed.
+void test_timings(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubEngine stub(console_stub(tok, 2, 2));
+  Running r;
+  start_server(r, stub, tok, chat.get());
+  const int port = r.srv->port();
+  const auto near = [](double a, double b) { return std::fabs(a - b) <= 1e-9 * std::max(1.0, std::fabs(b)); };
+  // the object against the answer's usage numbers; `firsts`: choices, each with a first token outside the decode rate
+  const auto timings_ok = [&](const json::Value &t, double prompt, double cached, double completion, double firsts = 1) {
+    const double prompt_n = num_at(t, {"prompt_n"}), prompt_ms = num_at(t, {"prompt_ms"}), predicted_ms = num_at(t, {"predicted_ms"});
+    const double draft_n = num_at(t, {"draft_n"}), accepted_n = num_at(t, {"draft_n_accepted"});
+    return t.is_object() && num_at(t, {"cache_n"}) == cached && prompt_n + cached == prompt && num_at(t, {"predicted_n"}) == completion &&
+           prompt_ms >= 0 && num_at(t, {"ttft_ms"}) >= prompt_ms && predicted_ms > 0 &&
+           near(num_at(t, {"prompt_per_second"}), prompt_ms > 0 ? prompt_n * 1000 / prompt_ms : 0) &&
+           near(num_at(t, {"predicted_per_second"}), (completion - firsts) * 1000 / predicted_ms) && draft_n > 0 && accepted_n >= 0 &&
+           accepted_n <= draft_n;
+  };
+  const auto usage_ok = [&](const json::Value &answer, const json::Value &t, double firsts = 1) {
+    return timings_ok(t, num_at(answer, {"usage", "prompt_tokens"}), num_at(answer, {"usage", "prompt_tokens_details", "cached_tokens"}),
+                      num_at(answer, {"usage", "completion_tokens"}), firsts);
+  };
+  const json::Value none;
+  const auto member = [&](const json::Value &v, const char *key) -> const json::Value & {
+    const json::Value *m = v.get(key);
+    return m ? *m : none;
+  };
+  const std::string body = "{\"messages\":[{\"role\":\"user\",\"content\":\"Time the prompt and the decode of this request.\"}],\"temperature\":0,\"max_tokens\":9";
+  const json::Value cold = post(r.base + "/v1/chat/completions", body + "}");
+  const json::Value warm = post(r.base + "/v1/chat/completions", body + "}");
+  const double prompt = num_at(cold, {"usage", "prompt_tokens"}), completion = num_at(cold, {"usage", "completion_tokens"});
+  expect(usage_ok(cold, member(cold, "timings")) && usage_ok(warm, member(warm, "timings")) && num_at(warm, {"timings", "prompt_n"}) == 1,
+         "timings: chat answers carry timings matching their usage; the repeat computes one prompt token (" + json::dump(member(warm, "timings")) + ")");
+  const json::Value log = json_of(raw_call(port, "GET", "/xenithium/v1/requests?limit=1"));
+  const json::Value *records = log.get_array("requests");
+  const json::Value &last = records && records->arr.size() == 1 ? records->arr[0] : none;
+  const double wait_ms = num_at(warm, {"timings", "ttft_ms"}) - num_at(warm, {"timings", "prompt_ms"});
+  expect(str_at(last, {"id"}) == str_at(warm, {"id"}) &&
+             num_at(last, {"ttft_ms"}) == static_cast<double>(std::llround(num_at(warm, {"timings", "ttft_ms"}))) &&
+             std::fabs(num_at(last, {"queue_ms"}) - wait_ms) <= 1,
+         "timings: the requests log's ttft_ms and queue_ms are the answer's ttft_ms and ttft_ms - prompt_ms");
+  // a stream's timings: (the events that carry one, whether the last of them is the last event before [DONE])
+  const auto streamed = [&](const std::string &path, const std::string &request) {
+    const auto res = xenithium::http::request("POST", r.base + path, request, 30);
+    bool done = false;
+    const std::vector<json::Value> events = sse(res.body, done);
+    std::vector<json::Value> with;
+    for (const json::Value &e : events)
+      if (e.get("timings")) with.push_back(e);
+    return std::tuple{with, done && !events.empty() && events.back().get("timings")};
+  };
+  {
+    const auto [with, at_end] = streamed("/v1/chat/completions", body + ",\"stream\":true}");
+    const json::Value &e = with.empty() ? none : with[0];
+    const json::Value *choices = e.get_array("choices");
+    expect(with.size() == 1 && at_end && choices && choices->arr.size() == 1 && !str_at(choices->arr[0], {"finish_reason"}).empty() &&
+               timings_ok(member(e, "timings"), prompt, prompt - 1, completion),
+           "timings: a chat stream without include_usage has them once, on its finishing chunk");
+  }
+  {
+    const auto [with, at_end] = streamed("/v1/chat/completions", body + ",\"stream\":true,\"stream_options\":{\"include_usage\":true}}");
+    const json::Value &e = with.empty() ? none : with[0];
+    const json::Value *choices = e.get_array("choices");
+    expect(with.size() == 1 && at_end && choices && choices->arr.empty() && usage_ok(e, member(e, "timings")),
+           "timings: a chat stream with include_usage has them once, on the usage chunk");
+  }
+  {
+    const std::string cbody = "{\"prompt\":\"Time this completion as well.\",\"max_tokens\":9,\"temperature\":0";
+    const json::Value answer = post(r.base + "/v1/completions", cbody + "}");
+    const auto [with, at_end] = streamed("/v1/completions", cbody + ",\"stream\":true}");
+    const json::Value &e = with.empty() ? none : with[0];
+    expect(usage_ok(answer, member(answer, "timings")) && with.size() == 1 && at_end &&
+               timings_ok(member(e, "timings"), num_at(answer, {"usage", "prompt_tokens"}), num_at(answer, {"usage", "prompt_tokens"}) - 1,
+                          num_at(answer, {"usage", "completion_tokens"})),
+           "timings: completions carry them, in the body and on the stream's finishing chunk");
+  }
+  {
+    const json::Value two = post(r.base + "/v1/chat/completions", body + ",\"n\":2}");
+    expect(num_at(two, {"usage", "completion_tokens"}) == 2 * completion && usage_ok(two, member(two, "timings"), 2),
+           "timings: n = 2 answers once for both choices: their tokens summed, both first tokens outside the decode rate");
+  }
+  {
+    const std::string rbody = "{\"input\":\"Time this response too.\",\"max_output_tokens\":9,\"temperature\":0";
+    const json::Value answer = post(r.base + "/v1/responses", rbody + "}");
+    const double in = num_at(answer, {"usage", "input_tokens"});
+    const bool body_ok = timings_ok(member(answer, "timings"), in, num_at(answer, {"usage", "input_tokens_details", "cached_tokens"}),
+                                    num_at(answer, {"usage", "output_tokens"}));
+    const auto res = xenithium::http::request("POST", r.base + "/v1/responses", rbody + ",\"stream\":true}", 30);
+    bool done = false;
+    json::Value completed;
+    int with = 0;
+    for (const json::Value &e : sse(res.body, done)) {
+      with += e.get("timings") != nullptr;
+      if (str_at(e, {"type"}) == "response.completed") completed = e;
+    }
+    const json::Value &top = member(completed, "timings");
+    expect(body_ok && with == 1 && timings_ok(top, in, in - 1, num_at(answer, {"usage", "output_tokens"})) &&
+               json::dump(top) == json::dump(member(member(completed, "response"), "timings")),
+           "timings: /v1/responses has them in the response, and streamed on response.completed and in its response");
+  }
+}
+
 // The event stream: state first, ticks at the interval (clamped) with loop seconds adding up to it, slots with the
 // request while it runs, a request event when it finishes; a bad interval gets 400.
 void test_events_stream(const std::string &tokdir) {
@@ -6909,6 +7076,8 @@ int main() {
   test_console_status(dir);
   test_console_plan_floor(dir);
   test_requests_log(dir);
+  test_request_timings_math();
+  test_timings(dir);
   test_events_stream(dir);
   test_drain(dir);
   test_loopback_admin(dir);
