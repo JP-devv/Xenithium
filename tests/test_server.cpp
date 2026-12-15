@@ -3382,12 +3382,14 @@ struct RecEngine final : core::Engine {
   core::StubEngine &stub;
   std::mutex mu;
   std::vector<std::pair<std::vector<int32_t>, int32_t>> got;  // (prompt, prefix_mark)
+  core::SteerParams steer;  // the last request's
   void start(core::EventSink *sink) override { stub.start(sink); }
   void stop() override { stub.stop(); }
   void submit(uint64_t id, std::vector<int32_t> prompt, const core::SamplingParams &p) override {
     {
       std::lock_guard<std::mutex> lk(mu);
       got.push_back({prompt, p.prefix_mark});
+      steer = p.steer;
     }
     stub.submit(id, std::move(prompt), p);
   }
@@ -4283,6 +4285,51 @@ void test_thinking_default() {
     expect(status == 200 && expected_status == 200 && prompt == expected_prompt && (reasoning == "Let me think.") == cs.thinks,
            "server: " + label + (cs.thinks ? " thinks" : " does not think") + " (status " + std::to_string(status) + ", reasoning \"" + reasoning +
                "\", prompt ends \"" + prompt.substr(prompt.size() > 30 ? prompt.size() - 30 : 0) + "\")");
+  }
+}
+
+// The request field "steering" with a bundle loaded and without one, and what reaches the engine.
+void test_steering(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  for (const bool bundle : {true, false}) {
+    core::StubConfig sc;
+    sc.model.name = "test-model";
+    sc.model.max_model_len = 4096;
+    sc.model.steering = bundle;
+    if (bundle) sc.model.steering_profiles = {"default", "agentic-safe"};
+    sc.script = tok.encode("ok");
+    sc.script.push_back(tok.token_id("<|im_end|>"));
+    sc.eos_ids = {tok.token_id("<|im_end|>")};
+    sc.step_ms = 1;
+    core::StubEngine stub(sc);
+    RecEngine rec(stub);
+    Running r;
+    start_server(r, rec, tok, chat.get());
+    auto ask = [&](const std::string &fields, int &status) {
+      post(r.base + "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":8" + fields + "}", &status);
+      std::lock_guard<std::mutex> lk(rec.mu);
+      return rec.steer;
+    };
+    const std::string with = bundle ? "server: steering, with a bundle: " : "server: steering, without a bundle: ";
+    int st = 0;
+    auto s = ask("", st);
+    expect(st == 200 && s.on == bundle && s.profile.empty(), with + "a request that says nothing");
+    s = ask(",\"steering\":false", st);
+    expect(st == 200 && !s.on, with + "false is off");
+    s = ask(",\"steering\":null", st);
+    expect(st == 200 && s.on == bundle, with + "null is the default");
+    const size_t before = rec.got.size();
+    ask(",\"steering\":\"nope\"", st);
+    expect(st == 400 && rec.got.size() == before, with + "an unknown profile is refused");
+    ask(",\"steering\":3", st);
+    expect(st == 400 && rec.got.size() == before, with + "a number is refused");
+    s = ask(",\"steering\":true", st);
+    expect(st == (bundle ? 200 : 400) && (!bundle || s.on), with + "true");
+    s = ask(",\"steering\":\"agentic-safe\",\"reasoning_effort\":\"low\"", st);
+    expect(st == (bundle ? 200 : 400) && (!bundle || (s.on && s.profile == "agentic-safe" && s.effort == "low")), with + "a profile by name");
   }
 }
 
@@ -6904,6 +6951,7 @@ int main() {
   test_chat_tool_recovery(dir);
   test_chat_special_markup();
   test_thinking_default();
+  test_steering(dir);
   test_cached_usage(dir);
   test_prepare(dir);
   test_console_status(dir);

@@ -177,6 +177,24 @@ everything:
 
 The prompt path's held-out perplexity is the same in both (2.7977).
 
+## Activation steering
+
+`--steering FILE` (`XEN_STEERING`) loads an OpenCAST bundle (`.ocast`, versions as `src/model/ocast.cpp` reads them): a set
+of directions that nudge the residual streams after some layers while a reply is written. The weights stay as they are.
+
+- **What runs.** The last prompt row picks a route (the kind of task). On every generated row the route's experts and the
+  token gates then move the four streams (`hc_steer`, one launch per steered layer, inside the recorded step graph). A
+  bundle with a think exit also raises the logit of `</think>` when a thinking block runs in circles.
+- **Per request.** `"steering": false` switches it off, `"steering": "NAME"` picks a profile of the bundle, `true` or
+  nothing lets the request's tools and `reasoning_effort` pick it. A server without a bundle answers 400 to a request
+  that asks for steering.
+- **Speculation.** Draft rows are steered along their own branch of the tree, and the gates' state moves on only with the
+  rows that were accepted. The drafter itself is not steered, so it may guess less well.
+- **Limits.** One card only. Prompts are read unsteered, and so are the tokens of a preempted reply when it resumes.
+  Not supported from the reference plugin: several streams with a vote, temperature scaling, entropy back-off.
+- **Fit.** The loader checks the bundle's layers and sizes against the checkpoint, not whether its directions suit it. A
+  bundle made for one fine-tune may not help another: measure it.
+
 ## Gates
 
 | gate | what it checks |

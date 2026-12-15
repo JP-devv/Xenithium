@@ -151,6 +151,8 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.gdn_w4 = o.gdn_w4 == "int4" ? 3 : o.gdn_w4 == "int4-qkvz" ? 1 : 0;
   mo.gdn_pf_a8 = o.prefill_w4 == "a8";  // the int4 GDN's prompt reads (--prefill-w4 exact / dequant: W4A16)
   mo.threads = o.threads;
+  mo.steering = o.steering;
+  if (!mo.steering.empty() && o.tp != 1) throw serve::OptionError(backend_rule(BackendRule::steering), "--steering runs on one card (XEN_Q38_TP 1)");
   mo.mtp_dir = mtp_dir_of(o);
   // --drafter-model DIR = the DFlash 2 block drafter instead of the MTP layer (with --drafter-defer / --drafter-cut);
   // its depth is the block's 7 (adaptive below). With --mtp too and --drafter-mtp-from N > 0, both drafters: DFlash
@@ -286,6 +288,11 @@ memory::Demand demand(const serve::Options &o, const model::ModelConfig &cfg, st
   }
   if (mo.prefill_dense_onednn > 0)  // the oneDNN route's repack slots at the largest int8 matrix (the PLE kv)
     runtime_gib += static_cast<double>(kernels::onednn_dense_scratch_bytes(static_cast<size_t>(c.hc + 1) * c.hidden * c.ple_dim)) / G;
+  if (!mo.steering.empty()) {  // the steering bundle's directions on the card, fp16 (steer.cpp)
+    size_t values = 0;
+    for (const auto &[name, t] : model::Ocast::load(mo.steering).tensors) values += t.data.size();
+    runtime_gib += static_cast<double>(values) * 2 / G;
+  }
   // the KV pool in 64-token pages (Model::kv_pool_pages_for): a pool of a set size holds at most every slot's context
   constexpr int64_t kPage = 64;
   const int64_t all_tokens = static_cast<int64_t>(o.slots) * ((o.context + kPage - 1) / kPage) * kPage;
@@ -380,6 +387,12 @@ class Backend final : public serve::Backend {
     if (o_.prefill_graphs)  // --prefill-graphs
       std::fprintf(stderr, "server: prompt calls of fewer than %d rows replay recorded graphs (a shape recorded on its run %d, up to %d kept)\n", kPfGraphMaxRows,
                    kPfGraphRecordAt, kPfGraphsMax);
+    if (const model::Ocast *s = m.steering()) {
+      std::string names;
+      for (const auto &r : s->route_names) names += (names.empty() ? "" : ", ") + r;
+      std::fprintf(stderr, "server: steering %s: %d routes (%s) read after layer %d, %d experts on layers %d-%d, %zu token gates; %.1f MiB on the card (--steering)\n",
+                   o_.steering.c_str(), s->routes, names.c_str(), s->router_layer, s->experts, s->first, s->last, s->gates.size(), m.steering_mib());
+    }
     adapter_ = std::make_unique<StepModelAdapter>(*model_);
     adapter_->set_depth(o_.mtp_depth);
     adapter_->set_step_rows(step_rows_of(o_));  // --step-rows / XEN_STEP_ROWS, 0 = this setup's default

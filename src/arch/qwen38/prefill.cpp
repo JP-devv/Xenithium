@@ -32,6 +32,7 @@
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/rt/card.hpp"  // launch_profile (the stamps' clock)
 #include "model_internal.hpp"
+#include "steer.hpp"
 #include "xenithium/util/env.hpp"
 
 namespace xenithium::arch::qwen38 {
@@ -1067,6 +1068,7 @@ void Model::pf_layers(int count) {
           k::hc_combine(q, hs_.shape, m, st, blk);
           blk = nullptr;
         }
+        if (steer_ && steer_->routes_at(l)) steer_->submit_route_row(q, st.residual(), m - 1);
         // the position and the slot's ring from slice 0's record (a recorded call replays at any position, any slot)
         k::ple_rows(q, ps_.shape, m, pos0, reinterpret_cast<const bf16 *>(pf_ple_), ps_.w[c], K.ple_st, K.pf.ple, st.residual(), K.pf.words);
       }
@@ -1081,6 +1083,8 @@ void Model::pf_layers(int count) {
       Card &K = *cards_[static_cast<size_t>(c)];
       const bf16 *blk = l > 0 && l != ps_.layer ? K.pf.ym : nullptr;
       pf_mix_rows(c, blk, hs_.attn[c][l], K.pf.xa);
+      if (steer_ && l != ps_.layer && steer_->routes_at(l))  // the last row's streams after the router layer, for its route
+        steer_->submit_route_row(fab_.compute(c), cs[static_cast<size_t>(c)].residual(), m - 1);
       if (dflash_ && df_feat_at_[static_cast<size_t>(l)] >= 0) {  // a drafter feature of every chunk row
         const int feature = df_feat_at_[static_cast<size_t>(l)];
         if (df_feature_xa())
@@ -1674,6 +1678,7 @@ void Model::pf_finish() {
   sq.pos += m;
   sq.last_rows = 0;  // every GDN layer committed its rows: the next step replays nothing
   sq.pf_committed = true;  // a snapshot may be taken now
+  if (steer_ && next_after < 0) steer_->track.prompt_row(R.slot, {steer_->route_pin, static_cast<size_t>(W)});  // (the head's wait is behind)
   pf_run_.reset();
 }
 

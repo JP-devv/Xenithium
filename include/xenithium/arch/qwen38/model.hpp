@@ -41,6 +41,7 @@
 #include "xenithium/arch/common/dflash.hpp"
 #include "xenithium/arch/qwen38/head.hpp"
 #include "xenithium/arch/qwen38/moe.hpp"
+#include "xenithium/model/ocast.hpp"
 #include "xenithium/model/route_counts.hpp"
 #include "xenithium/model/route_record.hpp"
 #include "xenithium/arch/qwen38/ple.hpp"
@@ -282,6 +283,9 @@ struct ModelOptions {
   // right after layer id + 1's attention mixer combined it), 1 = one layer earlier (after layer id's attention mixer).
   // The checkpoint's features are completed, zero-based layer outputs: 0.
   int dflash_feat_shift = 0;
+  // Activation steering of the replies (server --steering): an OpenCAST bundle's path, empty = none. One card. The
+  // requests that ask for it (steer_begin) are steered; the others keep their bits.
+  std::string steering;
   // What a feature is at that point (DFlashFeature). The drafter only: the target's verify decides every token either way.
   DFlashFeature dflash_feature = DFlashFeature::stream_mean;
   // Both drafters: with dflash_dir AND mtp_dir set, the DFlash drafter drafts steps of fewer than mtp_from sequences
@@ -572,6 +576,15 @@ class Model {
   // A fresh sequence at position 0 on the current slot: zeroes its GDN states; the caches need no
   // reset (every position is written before any row reads it). With a shared KV pool its pages go back.
   void begin_sequence();
+  // ---- activation steering (ModelOptions::steering; without it these do nothing) ----
+  // steer_begin: the request on a slot and how it is steered, before its prompt's last call (model::SteerTracker).
+  // replied: the tokens at the prompt's end it wrote itself (a preempted request). steer_end(keep): it leaves the slot.
+  const model::Ocast *steering() const;
+  double steering_mib() const;  // its tensors on the card
+  void steer_begin(int slot, uint64_t id, const model::SteerRequest &r, std::span<const int32_t> replied = {});
+  void steer_end(int slot, bool keep);
+  model::SteerTracker::View steer_view(int slot) const;
+  struct Steer;
   // ---- the KV pages (ModelOptions:kv_pool_tokens) ----
   // kv_reserve(slot, tokens): positions [0, tokens) of the slot's sequence hold pages (all or nothing; false = the pool
   // cannot now, nothing changed; the fixed layout: true up to the capacity). kv_release: the slot's pages back. Every
@@ -1370,6 +1383,10 @@ class Model {
   int batch_code_ = 0;  // its seg_rows code (rows.hpp; negative = unequal segments)
   std::vector<int> run_slots_;      // the last verify's slots, kept past its commit (the drafter's pass 1)
   std::unique_ptr<Mtp> mtp_;
+  std::unique_ptr<Steer> steer_;  // steer.hpp
+  void steer_plan(const std::vector<SeqRows> &segs);  // the step's records
+  void steer_commit(const std::vector<int> &n, const std::vector<const int *> *paths);
+  void commit_rows(const std::vector<int> &n);  // commit_batch without the steering's state
   // the DFlash 2 drafter; df_feat_at_[l] = the feature captured after layer l's attention mixer (-1 none); its prefill
   // context pass borrows pf.xa / pf.xm / pf.pw and has its own fp32 rows
   std::unique_ptr<arch::DFlash> dflash_;

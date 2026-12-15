@@ -1,0 +1,191 @@
+// Host gate for activation steering (model/ocast.hpp): the file's checks, routes, profiles, the think exit, the loop
+// detector, and the per-sequence state over chains, trees, rejected drafts and a preemption.
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <functional>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "ocast_bundle.hpp"
+#include "xenithium/model/ocast.hpp"
+
+namespace {
+namespace k = xenithium::kernels;
+namespace m = xenithium::model;
+int g_failures = 0;
+void expect(bool ok, const std::string &what) {
+  std::printf("[%s] %s\n", ok ? "PASS" : "FAIL", what.c_str());
+  if (!ok) ++g_failures;
+}
+bool refuses(const std::function<void()> &f, const std::string &word) {
+  try {
+    f();
+  } catch (const std::exception &e) {
+    return std::string(e.what()).find(word) != std::string::npos;
+  }
+  return false;
+}
+constexpr int S = 4, H = 32, L = 3;
+constexpr int kOpen = 900, kClose = 901;
+
+using Outs = std::vector<k::SteerGateOut>;
+Outs outs(int rows, float tag) {  // what the gates "read": a recognisable state per row
+  Outs o(static_cast<size_t>(rows) * k::kSteerMaxGates);
+  for (int r = 0; r < rows; ++r)
+    for (int g = 0; g < k::kSteerMaxGates; ++g) {
+      auto &x = o[static_cast<size_t>(r * k::kSteerMaxGates + g)];
+      x.score = tag * 37.f + static_cast<float>(r * 11 % 7), x.I = 0.01f * (tag + static_cast<float>(r)), x.e = 0.001f * (tag + static_cast<float>(r));
+    }
+  return o;
+}
+m::SteerRequest request() {
+  m::SteerRequest r;
+  r.on = true, r.think_open = kOpen, r.think_close = kClose, r.in_think = true, r.max_tokens = 1000;
+  return r;
+}
+
+void test_file() {
+  const auto w = xenithium::test::small_bundle(S, H, L);
+  const std::string good = w.bytes();
+  const auto o = m::Ocast::parse(good, "t.ocast");
+  expect(o.streams == S && o.hidden == H && o.routes == 2 && o.experts == 3 && o.gates.size() == 2 && o.rank == 2 && o.first == L && o.last == L + 1 &&
+             o.last_layer() == L + 1 && o.gates_read(L) && !o.gates_read(L + 1) && o.steers(L + 1) && !o.steers(L + 2),
+         "the bundle's shape, layers and gates");
+  expect(o.gates[0].cfg.kp == 0.6f && o.gates[0].cfg.i_max == 4.f && o.gates[0].cfg.phase_mask == 3 && o.gates[1].move.mode == k::SteerMode::norm_preserving,
+         "the gates' controllers and modes");
+  expect(o.expert_move(2, L).target == 0.2f && o.expert_move(2, L + 1).target == 0.3f && o.expert_move(0, L).target == 0.1f, "targets per layer, a low-rank expert's step");
+  std::string bad = good;
+  bad[bad.size() / 2] ^= 1;
+  expect(refuses([&] { m::Ocast::parse(bad, "t"); }, "SHA-256"), "a flipped bit is refused");
+  expect(refuses([&] { m::Ocast::parse(good.substr(0, good.size() - 100), "t"); }, "SHA-256"), "a cut file is refused");
+  expect(refuses([&] { m::Ocast::parse("GGUF" + std::string(200, 'x'), "t"); }, "not an .ocast"), "another format is refused");
+  auto w2 = w;
+  w2.tensors[0].v[3] = NAN;
+  expect(refuses([&] { m::Ocast::parse(w2.bytes(), "t"); }, "not finite"), "a NaN is refused");
+  auto w3 = w;
+  w3.tensors.pop_back(), w3.tensors.erase(w3.tensors.begin() + 1);
+  expect(refuses([&] { m::Ocast::parse(w3.bytes(), "t"); }, "router.w is missing"), "a missing tensor is refused by name");
+}
+
+void test_route_profile() {
+  auto o = m::Ocast::parse(xenithium::test::small_bundle(S, H, L).bytes(), "t");
+  const auto &mu = o.find("router.mu")->data, &w = o.find("router.w")->data;
+  const size_t W = static_cast<size_t>(S) * H;
+  std::vector<float> h(W);
+  bool ok = true;
+  for (int r = 0; r < 2; ++r) {
+    for (size_t j = 0; j < W; ++j) h[j] = mu[j] + 5 * w[static_cast<size_t>(r) * W + j];
+    const auto q = o.route(h);
+    ok &= q.route == r && q.margin > 0.5f && q.strength == 1.f;
+  }
+  expect(ok, "a row along a route's direction takes it");
+  for (size_t j = 0; j < W; ++j) h[j] = mu[j] + w[j] + w[W + j];
+  expect(o.route(h).route == -1 || o.route(h).margin >= o.min_margin, "a close call takes none");
+  o.min_margin = 3.f;
+  expect(o.route(h).route == -1, "under the margin: none");
+  expect(o.profile("", true, "")->skip_answer && o.profile("", false, "low")->alpha_scale == 0.5f && o.profile("", false, "high")->alpha_scale == 1.f &&
+             o.profile("FAST", true, "")->alpha_scale == 0.5f && !o.profile("nope", false, ""),
+         "profiles: by tools, by effort, by name, unknown");
+  expect(o.exit_for("low").max_think == 20 && o.exit_for("minimal").max_think == 20 && o.exit_for("high").max_think == 100 && o.exit_for("low").min_think == 4,
+         "the think exit by effort inherits the bundle's");
+  const auto &t = o.think_exit;
+  expect(t.bias(3, 3, 1000, 9.f) == 0.f && t.bias(10, 10, 1000, 0.4f) == 0.f && t.bias(10, 10, 1000, 0.5f) == 2.f && t.bias(10, 10, 1000, 1.0f) == 7.f &&
+             t.bias(10, 10, 1000, 5.f) == 12.f && t.bias(125, 125, 1000, 0.f) == 7.f,
+         "the think exit's ramps: the controller, the thinking budget");
+  expect(t.bias(1, 990, 1000, 0.f) >= 10000.f && t.bias(60, 60, 1000, 0.f) == 0.f, "the reserved output closes the block");
+}
+
+void test_loop() {
+  std::array<float, 128> r{};
+  bool ok = true;
+  for (int p : {1, 2, 3, 5, 20}) {
+    const int reps = p == 1 ? 20 : p == 2 ? 12 : p <= 4 ? 8 : 6;
+    int hit = -1;
+    for (int n = 0; n < 128; ++n) {
+      r[static_cast<size_t>(n)] = static_cast<float>(n % p) * 100.f;
+      if (hit < 0 && m::steer_loop(r, n + 1)) hit = n + 1;
+    }
+    ok &= hit == p * reps;
+  }
+  expect(ok, "a period repeated often enough is a loop, at its last token");
+  for (int n = 0; n < 128; ++n) r[static_cast<size_t>(n)] = static_cast<float>(n * n % 127) * 50.f;
+  expect(!m::steer_loop(r, 128), "text that does not repeat is none");
+}
+
+void test_tracker() {
+  const auto o = m::Ocast::parse(xenithium::test::small_bundle(S, H, L).bytes(), "t");
+  const auto &mu = o.find("router.mu")->data, &w = o.find("router.w")->data;
+  std::vector<uint16_t> h(static_cast<size_t>(S) * H);
+  for (size_t j = 0; j < h.size(); ++j) {
+    const float v = mu[j] + 5 * w[j];
+    uint32_t b;
+    std::memcpy(&b, &v, 4);
+    h[j] = static_cast<uint16_t>(b >> 16);
+  }
+  m::SteerTracker t(o, 2, 16);
+  k::SteerRow row[16];
+  t.begin(0, 7, request());
+  t.prompt_row(0, h);
+  const int32_t a[4] = {1, 2, 3, 4};
+  t.plan(0, a, 4, nullptr, 2, row);
+  expect(row[0].parent == -1 && row[1].parent == 2 && row[3].parent == 4 && row[0].phase == 2 && row[1].phase == 2 && row[2].phase == 3 && row[0].expert == 0 &&
+             row[2].expert == 1 && row[0].gate_scale == 1.f,
+         "a chain: parents in step rows, the first thinking phase ends after think_after tokens");
+  auto g = outs(6, 1.f);
+  t.commit(0, g.data(), 2, nullptr);  // 2 of 4 kept
+  t.plan(0, a, 1, nullptr, 0, row);
+  expect(t.view(0).think == 2 && row[0].I[0] == g[3 * 8].I && row[0].e[1] == g[3 * 8 + 1].e, "rejected rows leave nothing behind");
+  t.commit(0, outs(1, 2.f).data(), 1, nullptr);
+  // a tree: 0 -> {1, 2}, 1 -> 3 (close), 2 -> 4
+  const int32_t b[5] = {5, 6, 7, kClose, 8};
+  const int par[5] = {-1, 0, 0, 1, 2};
+  t.plan(0, b, 5, par, 0, row);
+  expect(row[3].phase == 4 && row[3].expert == 2 && row[4].phase == 3 && row[3].parent == 1 && row[4].parent == 2, "a tree: each row's phase follows its path");
+  const int kept[3] = {0, 1, 3};
+  t.commit(0, outs(5, 3.f).data(), 3, kept);
+  expect(!t.view(0).thinking && t.view(0).out == 6, "the kept path is committed");
+  t.end(0, true);
+  const int32_t wrote[6] = {1, 2, 1, 5, 6, kClose};  // the engine hands back what the request wrote: its prompt holds it now
+  t.begin(1, 7, request(), wrote);
+  expect(t.view(1).out == 6 && t.view(1).think == 5 && !t.view(1).thinking && t.view(1).route == 0 && !t.on(0), "a preempted request goes on in another slot");
+  t.plan(1, a, 1, nullptr, 0, row);
+  expect(row[0].phase == 4 && row[0].I[0] == outs(5, 3.f)[3 * 8].I, "a resumed request keeps its phase and its controllers");
+  t.begin(0, 8, request());
+  t.prompt_row(0, h);
+  expect(t.view(0).out == 0, "a new request starts fresh");
+  // a periodic run in the thinking block: the loop raises the close bias
+  bool raised = false;
+  for (int i = 0; i < 30; ++i) {
+    t.plan(0, a, 1, nullptr, 0, row);
+    raised |= i < 20 && t.bias(0, 0).add > 0;
+    t.commit(0, outs(1, 1.f).data(), 1, nullptr);
+  }
+  t.plan(0, a, 1, nullptr, 0, row);
+  expect(t.view(0).looped && !raised && t.bias(0, 0).token == kClose && t.bias(0, 0).add > 2.f && row[0].I[0] == 4.f, "a loop in the thinking raises </think>");
+  auto tools = request();
+  tools.tools = true;
+  t.begin(0, 9, tools);
+  t.prompt_row(0, h);
+  const int32_t c[2] = {kClose, 5};
+  t.plan(0, c, 2, nullptr, 0, row);
+  expect(row[0].phase == 4 && row[0].expert == -1 && row[0].gate_scale == 1.f, "the tools profile leaves the answer's experts out, not the gates");
+  t.begin(0, 10, m::SteerRequest{});
+  t.plan(0, a, 2, nullptr, 0, row);
+  t.commit(0, g.data(), 2, nullptr);
+  expect(row[0].phase == 0 && row[1].gate_scale == 0.f && t.bias(0, 0).add == 0.f, "a request without steering has none");
+  auto wrong = request();
+  wrong.profile = "nope";
+  expect(refuses([&] { t.begin(0, 11, wrong); }, "nope"), "an unknown profile is refused");
+}
+}  // namespace
+
+int main() {
+  test_file();
+  test_route_profile();
+  test_loop();
+  test_tracker();
+  std::printf("%s\n", g_failures ? "FAILED" : "all passed");
+  return g_failures ? 1 : 0;
+}

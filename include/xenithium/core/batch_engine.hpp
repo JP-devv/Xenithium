@@ -78,6 +78,11 @@ class StepModel {
   virtual int seg_rows_max() const { return max_rows(); }
   virtual int prefill_chunk() const = 0;    // most prompt tokens per prefill call
   virtual void begin(int slot) = 0;         // a fresh sequence on the slot (position 0)
+  // Activation steering. steer_begin: the request on a slot, before its prompt's calls (replied: the tokens at the
+  // prompt's end it wrote before a preemption); steer_end: it leaves the slot (keep: it comes back under the same id).
+  virtual bool steering(std::vector<std::string> &profiles) const { (void)profiles; return false; }
+  virtual void steer_begin(int slot, uint64_t id, const SamplingParams &p, std::span<const int32_t> replied) { (void)slot, (void)id, (void)p, (void)replied; }
+  virtual void steer_end(int slot, bool keep) { (void)slot, (void)keep; }
   // Optional model metadata; does not influence admission, matching or batching.
   virtual void note_prompt(int,int64_t,int64_t) {}  // slot, input length, logical restored length
   // n prompt tokens (1..prefill_chunk) on the slot after what it holds; then prefill_pick /

@@ -53,6 +53,9 @@ class StepModelAdapter final : public core::StepModel {
   }
   int prefill_chunk() const override { return m_.prefill_chunk(); }
   void begin(int slot) override;
+  bool steering(std::vector<std::string> &profiles) const override;
+  void steer_begin(int slot, uint64_t id, const core::SamplingParams &p, std::span<const int32_t> replied) override;
+  void steer_end(int slot, bool keep) override { m_.steer_end(slot, keep); }
   void prefill(int slot, const int32_t *tokens, int n, int32_t next) override;
   void prefill_ahead(int slot, const int32_t *cur, int n_cur, const int32_t *ahead, int n_ahead) override { m_.prefill_ahead(slot, cur, n_cur, ahead, n_ahead); }
   int prefill_layers() const override { return m_.config().layers; }

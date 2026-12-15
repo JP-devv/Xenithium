@@ -154,6 +154,7 @@ struct Options {
 
   // ---- adapters ----
   std::string lora;  // a PEFT LoRA adapter directory (adapter_model.safetensors + adapter_config.json); qwen35 / llama only
+  std::string steering;  // an OpenCAST activation-steering bundle (.ocast); qwen38 on one card only
 
   // ---- prefix cache ----
   int prefix_cache = 1;

@@ -117,6 +117,7 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
   if (cfg_.model.max_model_len <= 0 || cfg_.model.max_model_len > m_.capacity())
     cfg_.model.max_model_len = static_cast<int32_t>(m_.capacity());
   cfg_.model.prompt_logprobs = m_.prompt_logprobs();
+  cfg_.model.steering = m_.steering(cfg_.model.steering_profiles);
   for (auto &row : step_n_)  // each shape's first steps record its graphs, untimed
     for (int &n : row) n = -kWarmSteps;
   for (auto &a : ver_n_)
@@ -1314,6 +1315,7 @@ void BatchEngine::retire(size_t i, Finish f) {
                  r.dec_steps ? static_cast<double>(r.dec_peers) / r.dec_steps : 0.0, static_cast<int>(f));
   }
   if (r.slot >= 0) {
+    m_.steer_end(r.slot, false);
     if (pc_on_) pc_park(r, f);           // the slot keeps its sequence (pages, live state, snapshots)
     else if (kv_shared_) m_.kv_release(r.slot);  // the pages back to the pool
     free_slots_.push_back(r.slot);
@@ -2167,6 +2169,7 @@ void BatchEngine::loop() {
       r.tier = tier;
       r.prefilled = static_cast<size_t>(start);
       r.pos = start;
+      m_.steer_begin(slot, r.id, r.params, r.resumed ? std::span<const int32_t>(r.out) : std::span<const int32_t>());
       if (!r.resumed) r.cached = static_cast<size_t>(start);  // preempted inside its prompt: its first token comes from this prefill
       active_.push_back(std::move(resume_.front()));
       resume_.pop_front();
@@ -2280,6 +2283,7 @@ void BatchEngine::loop() {
         r->prompt_lps[0].logprob = std::numeric_limits<float>::quiet_NaN();
       }
       r->slot = slot;
+      m_.steer_begin(slot, r->id, r->params, {});
       r->tier = tier;
       r->prefilled = static_cast<size_t>(start);
       r->cached = static_cast<size_t>(start);
@@ -2810,6 +2814,7 @@ void BatchEngine::loop() {
         auto r = std::move(active_[i]);
         active_.erase(active_.begin() + static_cast<std::ptrdiff_t>(i));
         free_slots_.push_back(r->slot);  // its pages went back in kv_ensure
+        m_.steer_end(r->slot, true);
         r->slot = -1;
         r->preempt = false;
         if (r->generated > 0) {  // recompute the prompt + every emitted token; the next token then comes from that prefill

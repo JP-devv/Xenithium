@@ -44,6 +44,17 @@ class ConstraintSpec {
   virtual std::unique_ptr<TokenConstraint> start() const = 0;
 };
 
+// Activation steering of a reply (a server started with --steering; ModelInfo::steering). Off: the reply is the plain
+// model's.
+struct SteerParams {
+  bool on = false;
+  std::string profile;  // one of the bundle's, empty = by the request's tools and effort
+  bool tools = false;
+  std::string effort;   // reasoning_effort, empty = not given
+  int32_t think_open = -1, think_close = -1;  // the thinking block's tokens, -1 = none
+  bool in_think = false;  // the prompt ends inside an open thinking block
+};
+
 struct SamplingParams {
   float temperature = 1.0f;  // 0 = greedy
   float top_p = 1.0f;
@@ -64,6 +75,7 @@ struct SamplingParams {
   // Prefix cache: a prompt position worth a snapshot of the sequence state (the server sets it to
   // where a chat request's generation prompt starts: the conversation's next turn shares everything before it). -1 = none.
   int32_t prefix_mark = -1;
+  SteerParams steer;
 
   // Plain greedy decoding: the device's own picks, no logits leave the cards.
   bool greedy() const {
@@ -252,6 +264,8 @@ struct ModelInfo {
   int32_t max_model_len = 0;
   SamplingParams default_sampling;  // generation_config.json defaults
   bool prompt_logprobs = true;      // the engine can return the prompt's logprobs (echo + logprobs)
+  bool steering = false;            // the model holds a steering bundle (SamplingParams::steer)
+  std::vector<std::string> steering_profiles;
 };
 
 class Engine {

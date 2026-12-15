@@ -14,6 +14,7 @@
 #include "xenithium/arch/common/lm_mat.hpp"
 #include "xenithium/arch/qwen38/arch.hpp"
 #include "xenithium/kernels/residual/hc.hpp"
+#include "xenithium/kernels/residual/hc_steer_data.hpp"
 #include "xenithium/kernels/head/head.hpp"
 #include "xenithium/load/dense_store.hpp"
 #include "xenithium/rt/fabric.hpp"
@@ -89,7 +90,8 @@ class Head {
   void final_mix_own(int rows, const std::vector<bf16 *> &block);
   kernels::HcState &state(int c) { return cards_[static_cast<size_t>(c)].st; }
   bf16 *residual(int c) const { return cards_[static_cast<size_t>(c)].st.residual(); }
-  void lm_pick(int rows);
+  // bias: null, or each row's addition to one token's logit before the pick (device memory, one card).
+  void lm_pick(int rows, const kernels::SteerRowBias *bias = nullptr);
   // lm_head + pick on other inputs (the MTP drafter's final mixer output): in[c] bf16 [buf_rows][hidden]
   // (all rows finite), tokens[c] device int32 [rows], logits[c] fp32 [buf_rows][logits_floats() / buf_rows]
   // (the caller's: the target's logits stay readable for host sampling).

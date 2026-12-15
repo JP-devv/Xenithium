@@ -1,4 +1,4 @@
-// Xenithium · the catalog's "Adapters" settings: LoRA adapters.
+// Xenithium · the catalog's "Adapters" settings: LoRA adapters, activation steering.
 // One entry per setting: the field it fills, its bounds and its description (the help panel and the docs row of
 // docs/server-env.md); the default is the field's initialiser.
 #include "entries.hpp"
@@ -8,6 +8,8 @@ namespace xenithium::settings::entries {
 namespace {
 
 constexpr Choice kLoraAdapterNames[] = {{"", "off"}};
+
+constexpr Choice kSteeringNames[] = {{"", "off"}};
 
 constexpr Setting kEntries[] = {
     {.key = "XEN_LORA_ADAPTER", .flag = "--lora", .label = "LoRA adapter", .group = Group::adapters, .kind = Kind::path, .bounds = {.empty_ok = true},
@@ -30,6 +32,24 @@ constexpr Setting kEntries[] = {
          "KV context: the adapter's VRAM comes out of the auto KV pool.\n"
          "Output: changes (the adapted model's replies). The drafters stay the base model's: every reply is still exactly the adapted model's, "
          "fewer guesses may land."},
+    {.key = "XEN_STEERING", .flag = "--steering", .label = "Activation steering", .group = Group::adapters, .kind = Kind::path, .bounds = {.empty_ok = true},
+     .names = kSteeringNames, .bind = bind<&serve::Options::steering>(), .value_hint = "FILE", .needs = {Capability::arch_listed},
+     .unsupported = Unsupported::refused, .output = Output::numerics, .path = PathRole::file,
+     .brief = "An OpenCAST activation-steering bundle (`.ocast`) for the served model: while a reply is written, directions from the bundle nudge the model's "
+         "internal state after some layers, chosen by the kind of prompt (code, maths, ...) and by whether the model is thinking or answering; the weights "
+         "stay as they are.\n"
+         "\n"
+         "`empty`  no steering: nothing is read or booked for it, the server runs exactly as without the setting\n"
+         "\n"
+         "- qwen38 on one card (`XEN_Q38_TP=1`).\n"
+         "- The bundle must be made for the served checkpoint (its layers and sizes are checked, its fit is not): measure it on your own requests.\n"
+         "- The prompt is read as without steering. Every request is steered unless it sends `\"steering\": false`; `\"steering\": \"NAME\"` picks one of "
+         "the bundle's profiles, else the request's tools and `reasoning_effort` pick it.\n"
+         "- A bundle with a think exit also ends a thinking block that runs in circles or spends the tokens kept for the answer.\n"
+         "\n"
+         "Gives: what the bundle was made for (fewer loops and shorter thinking, for instance).\n"
+         "Takes: - decode speed: a few small kernels per steered layer. - VRAM: about the bundle's size.\n"
+         "Output: changes for steered requests; a request with `\"steering\": false` writes what it would without the setting."},
 };
 
 }  // namespace
