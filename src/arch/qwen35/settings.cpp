@@ -14,6 +14,10 @@ namespace st = settings;
 
 namespace {
 
+// What this runtime answers XEN_TP_SPLIT with: its cards take equal parts of every matrix, so only `even` runs.
+constexpr std::string_view kEvenSplitOnly =
+    "this runtime splits every matrix evenly between its cards (an uneven split is built for qwen38's routed experts): set XEN_TP_SPLIT even";
+
 // The rows of a step and of a sequence's segment as this runtime runs them: XEN_STEP_ROWS 0 / unset = 32, XEN_SEG_ROWS
 // unset = 16; flint's steps and segments hold 8 rows.
 int step_rows(const st::View &v, bool fixed) {
@@ -220,6 +224,7 @@ void refuse_dense27_features(st::Profile &p) {
       {.key = "XEN_PREFILL_GEMM", .values = {"onednn-all"}, .why = "every int4 prefill GEMM on oneDNN is built for the dense 27B (onednn or esimd here)"},
       {.key = "XEN_DECODE_W4", .values = {"a8"}, .why = "the W4A8 decode GEMMs are built for the dense 27B (exact here)"},
       {.key = "XEN_DECODE_ATTN", .values = {"fast", "int8", "int8-fast"}, .why = "the decode attention numerics are built for the dense 27B's heads (exact here)"},
+      {.key = "XEN_TP_SPLIT", .why = kEvenSplitOnly},
   };
 }
 
@@ -231,6 +236,7 @@ st::Profile settings_profile(const model::ModelConfig *) {
            C::onednn_prefill, C::vision, C::kv_lend, C::dense_step, C::gqa_prefill, C::adapters, C::yarn};
   p.reads = {"XEN_DRAFTER_INT4", "XEN_PREFILL_MERGE"};
   p.narrow = {{.key = "XEN_SLOTS", .lo = 1, .hi = 16}, {.key = "XEN_DRAFTER_MTP_FROM", .lo = 0, .hi = 16}};
+  p.refuses_unread.push_back({.key = "XEN_TP_SPLIT", .why = kEvenSplitOnly});
   std::vector<st::Rule> rules = dense27_rules();
   rules.insert(rules.end(), p.rules.begin(), p.rules.end());
   p.rules = std::move(rules);

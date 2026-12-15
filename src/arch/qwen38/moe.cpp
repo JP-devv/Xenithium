@@ -3,6 +3,8 @@
 #include "xenithium/arch/qwen38/runtime_vram.hpp"
 #include "xenithium/kernels/moe/moe_fp8.hpp"
 
+#include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -18,6 +20,38 @@ kernels::MoeBlobLayout moe_blob_layout(const ExpertLayout &lay) {
 }
 
 util::CardSpans expert_spans(const Config &cfg, int cards) { return kernels::moe_even_spans(cfg.moe_inter, cards); }
+
+int expert_span_piece(const Config &cfg) { return cfg.fp8_experts() ? kernels::kMoeSpanGroup : kernels::kMoeSpanHalf; }
+
+util::CardSpans expert_spans_by_weights(const Config &cfg, std::span<const uint32_t> weights) {
+  constexpr size_t kPair = 2;
+  if (weights.size() != kPair)
+    throw std::invalid_argument("qwen38 moe: a split of the expert columns by card weights is two cards', got " + std::to_string(weights.size()) + " weights");
+  if (util::card_weights_equal(weights)) return expert_spans(cfg, static_cast<int>(kPair));
+  return util::card_spans(cfg.moe_inter, expert_span_piece(cfg), kExpertSpanLeast, weights);
+}
+
+std::vector<util::CardSpans> legal_expert_spans(const Config &cfg) {
+  const int piece = expert_span_piece(cfg), inter = cfg.moe_inter;
+  const util::CardSpans even = expert_spans(cfg, 2);
+  std::vector<int> firsts;  // card 0's columns in every uneven table
+  for (int first = (kExpertSpanLeast + piece - 1) / piece * piece; inter - first >= kExpertSpanLeast; first += piece)
+    if (first != even[0].len) firsts.push_back(first);
+  // by growing distance from the equal split, the wider card 0 before the narrower at one distance
+  std::ranges::sort(firsts, [&even](int a, int b) {
+    const int away_a = std::abs(a - even[0].len), away_b = std::abs(b - even[0].len);
+    return away_a != away_b ? away_a < away_b : a > b;
+  });
+  std::vector<util::CardSpans> tables{even};
+  for (const int first : firsts) tables.push_back({.of = {{{0, first}, {first, inter - first}}}, .cards = 2});
+  return tables;
+}
+
+std::string expert_spans_text(const Config &cfg, const util::CardSpans &spans) {
+  std::string text;
+  for (int card = 0; card < spans.cards; ++card) text += (card ? ":" : "") + std::to_string(spans[card].len);
+  return text + " of " + std::to_string(cfg.moe_inter) + " expert columns";
+}
 
 kernels::MoeBlobLayout expert_card_layout(const Config &cfg, const kernels::MoeShape &shape, size_t *stride) {
   if (cfg.fp8_experts()) {

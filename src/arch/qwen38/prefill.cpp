@@ -242,7 +242,12 @@ void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::func
     }
     R.moe_lanes = static_cast<int>(m < kPfMoeTwoCallRows ? R.lanes.size() : (R.lanes.size() + 1) / 2);
     const Card &K0 = *cards_[0];
-    R.moe_routed = opt_.prefill_moe_a8 && K0.pf.moe.blk && K0.pf.moe.blk_n && k::moe_rows_blk8_shape(ms_.shape_of(0));
+    // by owner rows only where every card runs the W4A8 blocks: their instances are per column count
+    const auto runs_w4a8_blocks = [this](const std::unique_ptr<Card> &card) {
+      const int c = static_cast<int>(&card - cards_.data());
+      return card->pf.moe.blk && card->pf.moe.blk_n && k::moe_rows_blk8_shape(ms_.shape_of(c));
+    };
+    R.moe_routed = opt_.prefill_moe_a8 && std::ranges::all_of(cards_, runs_w4a8_blocks);
     R.gdn_owner = K0.pf.gx_q != nullptr;
   }
   const int32_t *tk = R.tokens.data();

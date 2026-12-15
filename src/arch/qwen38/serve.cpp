@@ -9,8 +9,10 @@
 #include <cstdlib>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <span>
 #include <sstream>
+#include <string>
 #include <string_view>
 #include <tuple>
 
@@ -30,9 +32,11 @@
 #include "xenithium/kernels/moe/moe_rows.hpp"
 #include "xenithium/load/dense_layout.hpp"
 #include "xenithium/memory/demand.hpp"
+#include "xenithium/memory/plan.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/vision.hpp"
+#include "xenithium/serve/tp_split.hpp"
 #include "xenithium/util/host_mem.hpp"
 
 namespace xenithium::arch::qwen38 {
@@ -53,6 +57,16 @@ int step_rows_cap_of(const serve::Options &o) {
   return rows > kernels::kStepRows32 ? kernels::row_shape(rows) : 0;
 }
 
+// Whether every card's span of the expert columns has the W4A8 block kernels' form: their instances are per column
+// count, and the cards of one call must all run one form (the forms' int8 groups differ).
+bool every_card_runs_w4a8_blocks(const Config &c, int cards, const util::CardSpans &expert_spans) {
+  kernels::MoeShape shape = moe_shape(c, cards, true, expert_spans);
+  shape.rot = c.w_rotate;
+  for (shape.card = 0; shape.card < cards; ++shape.card)
+    if (!kernels::moe_rows_blk8_shape(shape)) return false;
+  return true;
+}
+
 // The prefill experts' form when --prefill-moe is auto. Four cards take W4A8: their block kernels read int8 x and h on
 // s8 x s4 DPAS (prompt read +3.1..3.4 % over w4a16 at 32K-128K, KL to the reference 0.038 against w4a16's 0.047). One
 // card takes it where the W4A8 block kernels serve its expert columns (Qwen4-35B-A3B's 512: prompt read +9.2 % over the
@@ -62,9 +76,7 @@ int step_rows_cap_of(const serve::Options &o) {
 std::string_view prefill_moe_of(const serve::Options &o, const Config &c, const util::CardSpans &expert_spans) {
   if (o.prefill_moe != "auto") return o.prefill_moe;
   if (c.fp8_experts()) return "w4a16";
-  kernels::MoeShape card = moe_shape(c, o.tp, true, expert_spans);
-  card.rot = c.w_rotate;
-  const bool a8_blocks = o.tp == 4 || (o.tp == 1 && kernels::moe_rows_blk8_shape(card));
+  const bool a8_blocks = o.tp == 4 || (o.tp == 1 && every_card_runs_w4a8_blocks(c, o.tp, expert_spans));
   return a8_blocks ? "w4a8" : "w4a16";
 }
 
@@ -107,7 +119,9 @@ void qsa_prefill_options(const serve::Options &o, const Config &c, ModelOptions 
   mo.qsa_prefill = kernels::QsaPrefillAttn::xmx;
 }
 
-ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cfg) {
+// The load's options with the routed experts on `spans` (ModelOptions::expert_spans): what model_options hands the
+// load and the plan once it resolved the table, and what --tp-split auto plans each legal table with.
+ModelOptions model_options_at(const serve::Options &o, const model::ModelConfig &cfg, const util::CardSpans &spans) {
   ModelOptions mo;
   mo.slots = o.slots;
   mo.step_rows_cap = step_rows_cap_of(o);  // 64- or 128-row steps (four cards)
@@ -126,9 +140,9 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.ple_ram = o.ple_ram;
   mo.ple_read_ahead = o.ple_read_ahead && !o.ple_ram;  // (in RAM: nothing to read ahead)
   mo.prefill_chunk = o.prefill_chunk > 0 ? o.prefill_chunk : 4096;
-  // The routed experts' columns per card, resolved here once for the load and its plan (the equal split): every shape,
-  // blob layout and size below reads this table.
-  mo.expert_spans = expert_spans(Config::parse(cfg), o.tp);
+  // The routed experts' columns per card, resolved once for the load and its plan (expert_spans_of): every shape, blob
+  // layout and size below reads this table.
+  mo.expert_spans = spans;
   mo.prefill_moe_a8 = prefill_moe_of(o, Config::parse(cfg), mo.expert_spans) == "w4a8";
   mo.prefill_moe_bias = o.prefill_moe == "w4a16-fast";
   mo.prefill_dense_a8 = o.prefill_dense == "w8a8" || o.prefill_dense == "w8a8-row";
@@ -229,8 +243,8 @@ int64_t cold_set_aside_blobs(const Config &c, const ModelOptions &mo, int cards,
 // scales by 2 / cards, TP1 is that extrapolation, not measured here).
 // Host RAM: the pinned set (cold experts, embedding, the prefix cache), and while the load runs the early expert
 // reader's layers read ahead of their packing plus the packing's staging per card, fitted to the same loads
-// (MemAvailable sampled every 0.2 s through each load).
-memory::Demand demand(const serve::Options &o, const model::ModelConfig &cfg, std::string_view) {
+// (MemAvailable sampled every 0.2 s through each load). `mo`: the load's options, their expert table among them.
+memory::Demand demand_at(const serve::Options &o, const model::ModelConfig &cfg, const ModelOptions &mo) {
   constexpr double G = memory::kGiB;
   const int cards = o.tp;  // TP1, TP2 or TP4
   const double split = 2.0 / cards;  // a TP2 card's share of what splits over the cards
@@ -247,9 +261,6 @@ memory::Demand demand(const serve::Options &o, const model::ModelConfig &cfg, st
   constexpr Unsized kTargetUnsized{.whole_gib = 0.323, .split_gib = 0.0}, kMtpUnsized{.whole_gib = 0.0, .split_gib = 0.116},
                     kDFlashUnsized{.whole_gib = 0.050, .split_gib = 0.0};
   constexpr double kLoadStagingGibPerCard = 1.8;  // host staging of the experts' packing and upload, per card
-  serve::Options oo = o;
-  oo.hot_rank.clear();  // the ranking does not move the counts
-  const ModelOptions mo = model_options(oo, cfg);
   const auto c = Config::parse(cfg);
   const auto ck = model::Checkpoint::open(o.model_dir);
   const auto arch = model::open_arch(cfg);
@@ -306,6 +317,7 @@ memory::Demand demand(const serve::Options &o, const model::ModelConfig &cfg, st
           .cards = cards,
           .slots = o.slots,
           .context = o.context,
+          .split = {.requested = o.tp_split, .effective = mo.moe_tp ? expert_spans_text(c, mo.expert_spans) : std::string()},
           .card = {.weights_gib = weights_gib, .state_gib = state_gib, .runtime_gib = runtime_gib, .reserve_gib = o.reserve_gib},
           .kv = {.sizing = sizing,
                  .bytes_per_token = b.kv_bytes_per_token,
@@ -335,6 +347,85 @@ memory::Demand demand(const serve::Options &o, const model::ModelConfig &cfg, st
           .decode_step_bytes = model::least_decode_step_bytes(*arch, ck, p)};
 }
 
+// --tp-split auto: the legal table that keeps the most routed experts hot on the setup's two cards, by the plan's own
+// fit of this load at each table (memory::fit over demand_at): the equal split unless another table holds more. The
+// cards count as idle cards of their kinds (what the card table gives each kind, an emulated card as the card it runs
+// as), not by what other processes hold on them now: the split moves the output's last bits, so two starts on one
+// pair of cards must resolve alike. Cards of one kind take the equal split without a fit.
+util::CardSpans most_hot_expert_spans(const serve::Options &o, const model::ModelConfig &cfg) {
+  const Config c = Config::parse(cfg);
+  const util::CardSpans even = expert_spans(c, o.tp);
+  memory::Available cards = memory::read_available({.cards = o.tp, .first_card = o.card, .emu_card = o.emu_card});
+  if (!memory::cards_differ_in_memory(cards)) return even;
+  for (memory::CardMemory &card : cards.cards) card.free_gib = card.idle_free_gib;
+  util::CardSpans most_hot = even;
+  int64_t most_hot_fit = -1;
+  for (const util::CardSpans &table : legal_expert_spans(c)) {  // the equal split first: a later table must hold more
+    const int64_t hot_fit = memory::fit(demand_at(o, cfg, model_options_at(o, cfg, table)), cards).hot_fit;
+    if (hot_fit > most_hot_fit) most_hot = table, most_hot_fit = hot_fit;
+  }
+  return most_hot;
+}
+
+// The routed experts' table of a load (--tp-split), resolved in this one place for the server's load and its plan:
+// the equal split, the legal table nearest the given card weights, or auto's pick. Anything but `even` is two cards'
+// (the settings profile refuses the other card counts before a backend is asked).
+util::CardSpans expert_spans_of(const serve::Options &o, const model::ModelConfig &cfg) {
+  const Config c = Config::parse(cfg);
+  const std::optional<serve::TpSplit> split = serve::parse_tp_split(o.tp_split);
+  if (!split) throw serve::OptionError(backend_rule(BackendRule::tp_split), serve::tp_split_form_refusal(o.tp_split));
+  if (split->mode == serve::TpSplit::Mode::even) return expert_spans(c, o.tp);
+  if (o.tp != serve::kTpSplitCards)
+    throw serve::OptionError(backend_rule(BackendRule::tp_split),
+                             "--tp-split " + o.tp_split + ": a split other than even is built for two cards, and --tp is " + std::to_string(o.tp) +
+                             ": set --tp-split even, or --tp 2");
+  return split->mode == serve::TpSplit::Mode::weights ? expert_spans_by_weights(c, split->weights) : most_hot_expert_spans(o, cfg);
+}
+
+// The expert columns the uneven split is gated at: Flash-Next's int4 experts.
+constexpr int kUnevenSplitGatedColumns = 640;
+
+// What a load whose cards take unequal spans of the routed experts does not run with, and the way out (nullopt: it
+// runs). Two kinds of reason: the cards would run kernel forms that differ in bits or in their int8 groups, or the
+// combination was never run through the whole-model gates at an uneven table.
+std::optional<std::string> uneven_experts_conflict(const serve::Options &o, const Config &c, const ModelOptions &mo) {
+  const std::string first_expert_tensor = layer_experts_prefix(0) + "0.gate_proj.qweight";
+  if (!c.fp8_experts() && native_blob_dir(o.model_dir) && !model::Checkpoint::open(o.model_dir).find(first_expert_tensor))
+    return "the model directory holds its experts packed ahead as two equal halves (native/) and no expert tensors to pack another split from (no " +
+           first_expert_tensor + "): set --tp-split even";
+  if (c.fp8_experts()) return "FP8 experts are not gated at an uneven split (their kernels are checked card by card only): set --tp-split even";
+  if (c.moe_inter != kUnevenSplitGatedColumns)
+    return "an uneven split is gated on experts of " + std::to_string(kUnevenSplitGatedColumns) + " columns, and this checkpoint's have " +
+           std::to_string(c.moe_inter) + ": set --tp-split even";
+  if (c.w_rotate) return "rotated experts (a baked checkpoint) are not gated at an uneven split: set --tp-split even";
+  if (mo.prefill_moe_a8)
+    return "--prefill-moe w4a8: the W4A8 prompt kernels' forms and int8 groups would differ between the cards: take --prefill-moe w4a16 (auto on two "
+           "cards), or --tp-split even";
+  if (mo.prefill_moe_bias)
+    return "--prefill-moe w4a16-fast: its block form and the segment kernels a card of another width runs differ in bits: take --prefill-moe w4a16, or "
+           "--tp-split even";
+  if (o.decode_moe != "w4a16")
+    return "--decode-moe " + o.decode_moe + ": the W4A8 decode experts are not gated at an uneven split: take --decode-moe w4a16, or --tp-split even";
+  if (o.prefill_owner_rows) return "--prefill-owner-rows 1: prompt calls by owner rows are not gated at an uneven split: set --prefill-owner-rows 0, or --tp-split even";
+  return std::nullopt;
+}
+
+// The load's options (and the plan's): the expert table resolved, and an uneven one refused with what it cannot run with.
+ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cfg) {
+  const Config c = Config::parse(cfg);
+  const ModelOptions mo = model_options_at(o, cfg, expert_spans_of(o, cfg));
+  if (mo.expert_spans != expert_spans(c, o.tp))
+    if (const auto why = uneven_experts_conflict(o, c, mo))
+      throw serve::OptionError(backend_rule(BackendRule::tp_split), "--tp-split " + o.tp_split + " (" + expert_spans_text(c, mo.expert_spans) + "): " + *why);
+  return mo;
+}
+
+memory::Demand demand(const serve::Options &o, const model::ModelConfig &cfg, std::string_view) {
+  serve::Options unranked = o;
+  unranked.hot_rank.clear();  // the ranking does not move the counts
+  return demand_at(o, cfg, model_options(unranked, cfg));
+}
+
 class Backend final : public serve::Backend {
  public:
   Backend(const serve::Options &o, const model::ModelConfig &cfg) : o_(o) {
@@ -350,9 +441,15 @@ class Backend final : public serve::Backend {
     model_ = std::make_unique<Model>(*loader_, *fab_, o_.model_dir, mo);
     const Model &m = *model_;
     const auto &ls = m.load_stats();
+    // how a routed expert sits on the cards: whole, in equal parts, or in the cards' unequal spans (--tp-split)
+    const bool uneven_spans = mo.expert_spans != expert_spans(m.config(), m.cards());
+    const std::string expert_parts = m.cards() == 1   ? "whole on the card"
+                                     : m.cards() == 4 ? "each split over the four cards"
+                                     : uneven_spans   ? "each split " + expert_spans_text(m.config(), mo.expert_spans) + " over the two cards"
+                                                      : "each split over both cards";
     std::fprintf(stderr, "server: model loaded in %.1f s (%s); %d slots x %lld tokens, KV %s; hot experts %lld of %lld (%s); graphs %s%s%s\n",
                  ls.total_s, m.cards() == 1 ? ("TP1 on card " + std::to_string(o_.card)).c_str() : m.cards() == 4 ? "TP4" : "TP2", m.slots(), static_cast<long long>(m.capacity()), o_.kv.c_str(), static_cast<long long>(ls.hot[0]),
-                 static_cast<long long>(ls.hot[0] + ls.cold[0]), m.cards() == 1 ? "whole on the card" : m.cards() == 4 ? "each split over the four cards" : "each split over both cards", o_.graphs ? "on" : "off",
+                 static_cast<long long>(ls.hot[0] + ls.cold[0]), expert_parts.c_str(), o_.graphs ? "on" : "off",
                  m.has_dflash()  ? ("; DFlash 2 drafter " + o_.drafter_model + " (block " + std::to_string(model_->dflash()->config().block) + ")" +
                                      (m.dual_drafters() ? " + the MTP layer for steps of " + std::to_string(m.mtp_from()) + "+ sequences" : std::string())).c_str()
                  : m.has_drafter() ? ("; MTP drafter (depth " + std::to_string(o_.mtp_depth) + ")").c_str()
@@ -360,6 +457,9 @@ class Backend final : public serve::Backend {
                  m.has_dflash() && m.dflash()->draft_vocab() > 0 ? (" (draft vocabulary " + std::to_string(m.dflash()->draft_vocab()) + ")").c_str()
                  : m.mtp_draft_vocab() > 0                       ? (" (draft vocabulary " + std::to_string(m.mtp_draft_vocab()) + ")").c_str()
                                                                  : "");
+    if (o_.tp_split != "even")  // --tp-split: what was asked for and the table the load runs
+      std::fprintf(stderr, "server: routed experts split between the cards (--tp-split): %s requested, %s effective\n", o_.tp_split.c_str(),
+                   expert_spans_text(m.config(), mo.expert_spans).c_str());
     if (ls.hot_asked >= 0)
       std::fprintf(stderr, "server: --hot %lld cut to %lld: that is what the VRAM left after the KV pool, drafter and states holds minus --reserve %.2f GiB "
                            "(more would make the driver evict and page: every step many times slower)\n",

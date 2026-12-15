@@ -60,6 +60,7 @@ extern bool g_snap_prepin;  // --snap-prepin 0|1: prefix35: every snapshot id pi
 extern std::string g_lp_ab;  // --lp-ab "name:key=v....": the --ppl section once per case, one load
 extern int g_mtp_from;  // --mtp-from N: with --dflash, the MTP layer too, drafting for N+ sequences (0 = DFlash alone)
 extern int g_tp;  // --tp 1|2|4: on one card (TP1, device 0: pick it with ZE_AFFINITY_MASK), two (TP2) or four (TP4: qwen38 only)
+extern std::string g_tp_split;  // --tp-split even|A:B: qwen38 on two cards, the routed experts' columns by card weights
 // The devices of --tp N: {0}, {0, 1} or {0, 1, 2, 3}; `four` = the tool takes TP4.
 std::vector<size_t> tp_devices(const char *tool, bool four);
 extern std::string g_dec_attn;  // --dec-attn exact|fast|int8|int8-fast (gqa35)

@@ -85,6 +85,7 @@
 #include <thread>
 
 #include "warmup.hpp"
+#include "q38_flags.hpp"
 #include "xenithium/arch/qwen38/expert_store.hpp"
 #include "xenithium/load/dense_store.hpp"
 #include "xenithium/arch/qwen38/head.hpp"
@@ -1681,9 +1682,11 @@ int cmd_store(const Options &o) {
                   static_cast<long long>(b.hot_experts_fit));
     }
   }
-  // the load's one table of expert spans: the arch's resolver (the equal split), read by the store and the checks below
+  // the load's one table of expert spans (--tp-split; the equal split unless it names card weights), read by the
+  // store and the checks below
   const int store_cards = static_cast<int>(fab.size());
-  const xenithium::util::CardSpans store_spans = o.moe_tp ? q38::expert_spans(cfg, store_cards) : xenithium::util::CardSpans{};
+  if (!o.moe_tp && g_tp_split != "even") throw std::invalid_argument("--tp-split " + g_tp_split + ": expert ownership (EP) has no column split; take even");
+  const xenithium::util::CardSpans store_spans = o.moe_tp ? q38_expert_spans(cfg, store_cards) : xenithium::util::CardSpans{};
   const xenithium::kernels::MoeShape store_shape = q38::moe_shape(cfg, store_cards, o.moe_tp, store_spans);
   q38::ExpertStore store(fab, cfg, store_shape);
   q38::ExpertStoreOptions so;
@@ -1691,7 +1694,8 @@ int cmd_store(const Options &o) {
   so.pack_threads = o.threads;
   so.hash = o.verify != 0;
   if (q38::prepacked_experts_fit(cfg, o.moe_tp, store_spans)) so.native_dir = xenithium::arch::qwen38::native_blob_dir(o.model).value_or("");
-  std::printf("experts: %s, %s\n", o.moe_tp ? "TP (1/2 of every expert per card)" : "EP", so.native_dir.empty() ? "packed at load" : "prepacked (native/)");
+  std::printf("experts: %s, %s\n", o.moe_tp ? ("TP (" + q38::expert_spans_text(cfg, store_spans) + ")").c_str() : "EP",
+              so.native_dir.empty() ? "packed at load" : "prepacked (native/)");
   std::printf("placement: %.2f GiB free (live), reserve %.2f GiB, context %lld x %d slot(s), KV %s%s -> budget: %.3f GiB non-expert per card, %lld of %lld experts hot per card%s\n",
               p.vram_gib, p.reserve_gib, static_cast<long long>(p.context), p.seqs, p.kv_bytes == 1 ? "8-bit" : "bf16", p.drafter ? " + drafter" : "",
               b.resident_non_expert / 1073741824.0, static_cast<long long>(hot), static_cast<long long>(b.experts_per_card),
@@ -1957,6 +1961,7 @@ int main(int argc, char **argv) {
     else if (a == "--dflash-tree-wide") g_dflash_tree_wide = std::atoi(val);
     else if (a == "--mtp-from") g_mtp_from = std::atoi(val);
     else if (a == "--tp") g_tp = std::atoi(val);
+    else if (a == "--tp-split") g_tp_split = val;
     else if (a == "--queue-prof") g_queue_prof = std::atoi(val) != 0;
     else if (a == "--sel-kv") g_sel_kv = std::atoi(val) != 0;
     else if (a == "--attn-select") g_attn_select = std::atoi(val);

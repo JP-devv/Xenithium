@@ -72,11 +72,19 @@ struct HostDemand {
   double load_peak_gib = 0;  // taken only while the load runs, on top of what stays (read-ahead buffers)
 };
 
+// How a load divides between two cards the parts that can follow unequal card weights (--tp-split), as its plan shows
+// it: the setting's value and what the arch resolved it to.
+struct SplitDemand {
+  std::string requested = "even";  // even | auto | A:B
+  std::string effective{};  // the split each such part runs ("384:256 of 640 expert columns"); empty: no part follows the setting
+};
+
 struct Demand {
   std::string arch{};
   bool exact = false;  // the arch counts every part exactly (no fitted constant)
   int cards = 0, slots = 0;
   int64_t context = 0;  // one request's max tokens
+  SplitDemand split{};
   CardDemand card{};
   KvDemand kv{};
   std::optional<ExpertDemand> experts{};

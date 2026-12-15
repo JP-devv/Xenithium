@@ -2043,13 +2043,14 @@ double exact_down_sum_quanta(const Model &m, const std::vector<float> &x, int ro
 
 struct ExactOut {
   std::vector<uint16_t> decode;  // steps of 4, 8 and 32 rows, one after the other
-  std::vector<uint16_t> rows;    // the many-row call on the segment kernels (empty: not run)
+  std::vector<uint16_t> rows;    // the many-row call on the segment kernels
+  std::vector<uint16_t> rows_blocks;  // the same call with a block list (empty: no card's span has a block kernel)
   bool cards_agree = true, no_timeout = true;
 };
 
 // `m` on the fabric's first cards with `spans` of the expert columns (one card: the whole expert): decode steps of 4,
-// 8 and 32 rows of x and, with many_rows, one call of all M rows on the segment kernels (no block list).
-ExactOut run_exact(xenithium::Fabric &f, const Model &m, const xenithium::util::CardSpans &spans, const std::vector<uint16_t> &xb, int M, bool many_rows) {
+// 8 and 32 rows of x, then one call of all M rows on the segment kernels (no block list) and one with a block list.
+ExactOut run_exact(xenithium::Fabric &f, const Model &m, const xenithium::util::CardSpans &spans, const std::vector<uint16_t> &xb, int M) {
   const int C = spans.cards, H = m.s.hidden;
   ExactOut o;
   std::vector<Card> d;
@@ -2102,9 +2103,14 @@ ExactOut run_exact(xenithium::Fabric &f, const Model &m, const xenithium::util::
     o.decode.insert(o.decode.end(), step.begin(), step.end());
     ++parity;
   }
-  if (many_rows) {
-    for (int c = 0; c < C; ++c) k::moe_rows(f.compute(c), s_rows[c], M, x[c], d[c].w, rs[c], C > 1 ? &rw[c] : nullptr, 0, out[c], false, true);
-    o.rows = read_out(M);
+  for (int c = 0; c < C; ++c) k::moe_rows(f.compute(c), s_rows[c], M, x[c], d[c].w, rs[c], C > 1 ? &rw[c] : nullptr, 0, out[c], false, true);
+  o.rows = read_out(M);
+  // The same call with a block list on every card: a card takes the block kernels where its span has an instance and
+  // the segment kernels where it has none, so the cards of an uneven split run different forms side by side.
+  if (std::ranges::any_of(s_rows, k::moe_rows_blk_shape)) {
+    for (int c = 0; c < C; ++c) rows_blocks(f, c, s_rows[c], M, m.router_n, mem[c], rs[c]);
+    for (int c = 0; c < C; ++c) k::moe_rows(f.compute(c), s_rows[c], M, x[c], d[c].w, rs[c], C > 1 ? &rw[c] : nullptr, 1, out[c], false, true);
+    o.rows_blocks = read_out(M);
   }
   for (int c = 0; c < C && C > 1; ++c) {
     uint32_t err = 0;
@@ -2116,6 +2122,14 @@ ExactOut run_exact(xenithium::Fabric &f, const Model &m, const xenithium::util::
     free_card(f, d[c]);
   }
   return o;
+}
+
+// "card 0 segments, card 1 blocks": which prompt-path form each card of `spans` runs when handed a block list.
+std::string blocks_by_card(const k::MoeShape &model, const xenithium::util::CardSpans &spans) {
+  std::string forms;
+  for (int c = 0; c < spans.cards; ++c)
+    forms += (c ? ", card " : "card ") + std::to_string(c) + (k::moe_rows_blk_shape(card_shape(model, c, spans.cards, spans)) ? " blocks" : " segments");
+  return forms;
 }
 
 // The exact model on two cards at the equal split and at each uneven split `firsts` (card 0's columns; card 1 holds the
@@ -2134,8 +2148,10 @@ void test_uneven_spans(xenithium::Fabric &two, xenithium::Fabric &one, int H, in
     std::snprintf(what, sizeof what, "%s: every down sum is exact in any order (the largest sum of |terms| is %.0f quanta, under 2^24)", who.c_str(), quanta);
     expect(quanta < kFp32ExactQuanta, what);
   }
-  const bool many_rows = !dense_down;  // moe_rows rounds each card's y_e to bf16: exact for the one-term sums only
-  const ExactOut whole = run_exact(one, m, k::moe_even_spans(I, 1), xb, kRows, many_rows);
+  // moe_rows rounds each card's y_e to bf16, so two cards equal one card for the one-term sums only; a card's block
+  // kernels equal its segment kernels on any weights
+  const bool rows_split_exact = !dense_down;
+  const ExactOut whole = run_exact(one, m, k::moe_even_spans(I, 1), xb, kRows);
   const auto live = std::ranges::count_if(whole.decode, [](uint16_t b) { return (b & 0x7fffu) != 0; });
   std::snprintf(what, sizeof what, "%s, one card: %zu of %zu decode outputs are not 0", who.c_str(), static_cast<size_t>(live), whole.decode.size());
   expect(static_cast<size_t>(live) * 10 >= whole.decode.size() * 9, what);
@@ -2145,10 +2161,13 @@ void test_uneven_spans(xenithium::Fabric &two, xenithium::Fabric &one, int H, in
     const CardSpans spans{.of = {{{0, first}, {first, I - first}}}, .cards = 2};
     const std::string at = who + ", columns " + std::to_string(first) + " : " + std::to_string(I - first);
     try {
-      const ExactOut got = run_exact(two, m, spans, xb, kRows, many_rows);
+      const ExactOut got = run_exact(two, m, spans, xb, kRows);
       expect(got.decode == whole.decode, at + ": decode steps of 4 / 8 / 32 rows on two cards == one card's, bit for bit");
-      if (many_rows)
+      if (rows_split_exact)
         expect(got.rows == whole.rows, at + ": a " + std::to_string(kRows) + "-row call on the segment kernels on two cards == one card's, bit for bit");
+      if (!got.rows_blocks.empty())
+        expect(got.rows_blocks == got.rows, at + ": the " + std::to_string(kRows) + "-row call with a block list (" + blocks_by_card(m.s, spans) +
+                                                ") == the segment kernels on both cards, bit for bit");
       expect(got.cards_agree && got.no_timeout, at + ": both cards hold the same output, no mailbox timeout");
     } catch (const std::invalid_argument &e) {
       expect(false, at + ": refused: " + e.what());

@@ -6,6 +6,7 @@
 #include <chrono>
 #include <format>
 #include <limits>
+#include <ranges>
 #include <span>
 #include <string>
 #include <vector>
@@ -137,9 +138,13 @@ std::string Model::expert_cache_start() {
   xc_st_.on = true;
   xc_st_.slots = slots;
   xc_st_.moves += static_cast<int64_t>(filled);
-  const double slot_bytes = static_cast<double>(slots) * static_cast<double>(experts_->stride(static_cast<int>(tight - vf.begin())));
-  return std::format("on: {} blobs ({:.2f} GiB per card, {:.2f} GiB left free), {} filled from the reads so far; a round every {} decode steps, up to {} copies",
-                     slots, slot_bytes / kGiB, (free_b - slot_bytes) / kGiB, filled, std::max(1, opt_.expert_cache_period), xc_->options().budget);
+  // the cards' slots differ in bytes once their blobs do: the line then says which card its GiB figures are for
+  const int tight_card = static_cast<int>(tight - vf.begin());
+  const bool one_slot_size = std::ranges::all_of(std::views::iota(0, nc_), [this](int c) { return experts_->stride(c) == experts_->stride(0); });
+  const std::string where = one_slot_size ? "per card" : std::format("on card {}, the tighter one", tight_card);
+  const double slot_bytes = static_cast<double>(slots) * static_cast<double>(experts_->stride(tight_card));
+  return std::format("on: {} blobs ({:.2f} GiB {}, {:.2f} GiB left free), {} filled from the reads so far; a round every {} decode steps, up to {} copies",
+                     slots, slot_bytes / kGiB, where, (free_b - slot_bytes) / kGiB, filled, std::max(1, opt_.expert_cache_period), xc_->options().budget);
 }
 
 Model::CacheStats Model::cache_stats() const {

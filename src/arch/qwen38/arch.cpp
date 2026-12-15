@@ -705,7 +705,9 @@ model::Budget Qwen38::budget(const model::Checkpoint &ck, const model::DeployPar
   b.resident_non_expert = resident;
   const double vram = p.vram_gib * (1ull << 30), reserve = p.reserve_gib * (1ull << 30);
   const double room = vram - reserve - resident;
-  b.hot_experts_fit = room <= 0 ? 0 : std::min<int64_t>(b.experts_per_card, static_cast<int64_t>(room / b.expert_bytes));
+  // a card holds its share of every expert (the widest card's when the deployment names it), counted here in whole
+  // experts per card: share x cards of an expert's bytes each (one expert's at equal shares)
+  b.hot_experts_fit = room <= 0 ? 0 : std::min<int64_t>(b.experts_per_card, static_cast<int64_t>(room / (b.expert_bytes * expert_share * C)));
   b.floor_ms = (step + b.expert_step_bytes) / (p.bandwidth_gbs * 1e9) * 1e3;
   if (p.unique_experts <= 0)
     b.notes.push_back("unique experts per layer per step from independent routing (" + std::to_string(p.rows * p.seqs) +

@@ -93,8 +93,32 @@ struct Model::Graphs {
   std::map<std::tuple<int, int, int, int, int, int64_t>, Entry> map;  // rows, seg_rows, parities, bound
 };
 
+namespace {
+
+// The W4A8 and offset prompt forms of the int4 experts are block kernels with one instance per column count, and
+// where a card's span has no instance that card runs the segment kernels: other int8 groups (W4A8), other bits (the
+// offset form). A call's cards must run one form, so spans that give the cards different answers are refused.
+std::optional<std::string> prompt_form_conflict(const Config &cfg, const ModelOptions &opt) {
+  if (!opt.moe_tp || !(opt.prefill_moe_a8 || opt.prefill_moe_bias)) return std::nullopt;
+  k::MoeShape shape = moe_shape(cfg, opt.expert_spans.cards, true, opt.expert_spans);
+  shape.rot = cfg.w_rotate;
+  const auto has_blocks = [&](int card) {
+    shape.card = card;
+    return opt.prefill_moe_a8 ? k::moe_rows_blk8_shape(shape) : k::moe_rows_blk_shape(shape);
+  };
+  for (int card = 1; card < shape.cards; ++card)
+    if (has_blocks(card) != has_blocks(0))
+      return std::string(opt.prefill_moe_a8 ? "the W4A8 prompt experts (--prefill-moe w4a8)" : "the prompt experts' offset form (--prefill-moe w4a16-fast)") +
+             " need every card on one kernel form, and cards 0 and " + std::to_string(card) + " take " + std::to_string(opt.expert_spans[0].len) + " and " +
+             std::to_string(opt.expert_spans[card].len) + " of the " + std::to_string(cfg.moe_inter) +
+             " expert columns, of which only one has a block kernel: take --prefill-moe w4a16, or equal spans (--tp-split even)";
+  return std::nullopt;
+}
+
+}  // namespace
+
 std::optional<std::string> experts_option_conflict(const Config &cfg, const ModelOptions &opt) {
-  if (!cfg.fp8_experts()) return std::nullopt;
+  if (!cfg.fp8_experts()) return prompt_form_conflict(cfg, opt);
   const std::string fp8 = "FP8 experts run the W8A16 kernels only";
   if (!opt.moe_tp) return fp8 + ": they need the expert TP layout (moe_tp), not EP";
   if (const auto fault = kernels::moe_spans_fault(opt.expert_spans, cfg.moe_inter, kernels::kFp8Block))

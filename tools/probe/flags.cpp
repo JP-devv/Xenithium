@@ -49,6 +49,7 @@ bool g_snap_prepin = false;  // --snap-prepin 0|1: prefix35: every snapshot id p
 std::string g_lp_ab;  // --lp-ab "name:key=v....": the --ppl section once per case, one load
 int g_mtp_from = 0;  // --mtp-from N: with --dflash, the MTP layer too, drafting for N+ sequences (0 = DFlash alone)
 int g_tp = 2;  // --tp 1|2|4: model35 on one card (TP1, device 0: pick it with ZE_AFFINITY_MASK) or two (TP2)
+std::string g_tp_split = "even";  // --tp-split even|A:B: qwen38 on two cards, the routed experts' columns by card weights (q38_flags.hpp)
 std::vector<size_t> tp_devices(const char *tool, bool four) {
   if (g_tp == 1) return {0};
   if (g_tp == 2) return {0, 1};

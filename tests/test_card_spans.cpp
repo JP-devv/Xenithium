@@ -6,6 +6,7 @@
 // cards)). For a pair's rows: every pair of the card table, every call of up to 8,192 rows - the halves for like
 // cards, no card under a quarter of the rows, and a card's rows never shrink when the call grows (what sizes its
 // buffers from the largest call).
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -105,6 +106,43 @@ int main() {
     CHECK(refused(100, 64, 0, nine_to_one) && refused(63, 1, 32, nine_to_one) && refused(64, 1, 0, with_zero) && refused(64, 1, 0, five) &&
               refused(64, 1, 0, std::span<const uint32_t>{}) && refused(-1, 1, 0, nine_to_one),
           "refused: a size that is not whole pieces, a size under the cards' minimum, a weight of 0, five cards, no card, a negative size");
+  }
+  {
+    // a pair's split of 640 columns in 64-column pieces, no card under 128 (the routed experts' rule): every weight
+    // pair's table against the nearest piece written out here, a boundary exactly between two pieces on the equal
+    // split's side, the minimum against lopsided weights, equal weights the halves
+    constexpr int kColumns = 640, kPiece = 64, kLeast = 128, kHalf = kColumns / 2;
+    int wrong = 0, malformed = 0;
+    for (uint32_t a = 1; a <= 40; ++a)
+      for (uint32_t b = 1; b <= 40; ++b) {
+        const uint32_t weights[] = {a, b};
+        const u::CardSpans s = u::card_spans(kColumns, kPiece, kLeast, weights);
+        malformed += !well_formed(s, kColumns, kPiece, kLeast);
+        // the exact boundary 640 a / (a + b) in pieces, twice over to keep halves whole: nearest, a tie towards 320
+        const uint32_t twice = 2 * (kColumns / kPiece) * a, whole = a + b;
+        int first = static_cast<int>(twice / (2 * whole)) * kPiece;
+        const uint32_t rest = twice % (2 * whole);
+        if (rest > whole || (rest == whole && first < kHalf)) first += kPiece;
+        first = std::clamp(first, kLeast, kColumns - kLeast);
+        wrong += s[0].len != first || s[1].start != first;
+      }
+    CHECK(wrong == 0 && malformed == 0, "640 columns by 64, at least 128 a card: every weight pair up to 40 : 40 gives the nearest legal table (%d wrong, %d malformed)",
+          wrong, malformed);
+    const auto first_of = [](uint32_t a, uint32_t b) {
+      const uint32_t weights[] = {a, b};
+      return u::card_spans(kColumns, kPiece, kLeast, weights)[0].len;
+    };
+    CHECK(first_of(4, 3) == 384 && first_of(3, 2) == 384 && first_of(3, 4) == 256 && first_of(2, 1) == 448 && first_of(1, 2) == 192 && first_of(7, 3) == 448,
+          "4:3 and 3:2 give 384:256, 3:4 gives 256:384, 2:1 and 7:3 give 448:192, 1:2 gives 192:448");
+    CHECK(first_of(11, 9) == 320 && first_of(9, 11) == 320 && first_of(13, 7) == 384 && first_of(7, 13) == 256 && first_of(3, 1) == 448 && first_of(1, 3) == 192,
+          "a boundary exactly between two pieces goes to the equal split's side (11:9 stays 320:320, 13:7 is 384:256, 3:1 is 448:192)");
+    CHECK(first_of(9, 1) == 512 && first_of(1, 9) == 128 && first_of(65535, 1) == 512 && first_of(1, 65535) == 128,
+          "no card under 128 columns, whatever the weights (9:1 and 65535:1 give 512:128)");
+    CHECK(first_of(1, 1) == 320 && first_of(7, 7) == 320 && first_of(65535, 65535) == 320, "equal weights are the halves");
+    const uint32_t three_to_two[] = {3, 2};
+    CHECK(u::card_spans(512, 128, 128, three_to_two)[0].len == 256 && u::card_spans(512, 64, 128, three_to_two)[0].len == 320 &&
+              refused(640, 64, 384, three_to_two),
+          "512 columns: 128-column pieces keep 3:2 at the halves (307 is nearer 256 than 384), 64-column pieces give 320:192; a minimum two cards cannot both hold is refused");
   }
   {
     // the rows of a pair: every pair of the card table

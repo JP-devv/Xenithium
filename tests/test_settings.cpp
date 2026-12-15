@@ -6,11 +6,13 @@
 // fitting the setting's kind and its fallback the stated default); settings files read without a shell; the resolver's
 // layers in a scratch project folder.
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <charconv>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -20,7 +22,10 @@
 
 #include <unistd.h>
 
+#include "xenithium/arch/qwen38/settings.hpp"
 #include "xenithium/model/arch.hpp"
+#include "xenithium/serve/options.hpp"
+#include "xenithium/serve/tp_split.hpp"
 #include "xenithium/settings/catalog.hpp"
 #include "xenithium/settings/check.hpp"
 #include "xenithium/settings/docs.hpp"
@@ -293,6 +298,57 @@ void test_unsupported() {
   expect(slots0 && slots0->message == "between 1 and 8", "a value off the catalog's range shows the arch's range");
 }
 
+// XEN_TP_SPLIT: the value's forms (one parser, serve/tp_split.hpp), the default, and who refuses what.
+void test_tp_split() {
+  using xenithium::serve::TpSplit;
+  namespace serve = xenithium::serve;
+  const st::Setting *s = st::catalog().find("XEN_TP_SPLIT");
+  expect(s && s->flag == "--tp-split" && s->output == st::Output::numerics && s->moves_memory && st::catalog().default_of(*s) == "even",
+         "XEN_TP_SPLIT: a numerics setting the memory plan reads, default even");
+  expect(xenithium::serve::Options{}.tp_split == "even", "the option's initialiser is the default: even");
+  const std::optional<TpSplit> even = serve::parse_tp_split("even"), by_part = serve::parse_tp_split("auto"), weights = serve::parse_tp_split("4:3");
+  const std::array<uint32_t, 2> four_to_three = {4, 3};
+  expect(even && even->mode == TpSplit::Mode::even && by_part && by_part->mode == TpSplit::Mode::by_part && weights &&
+             weights->mode == TpSplit::Mode::weights && weights->weights == four_to_three,
+         "parse: even, auto and A:B");
+  for (const std::string_view bad : {"", "Even", "3", "3:", ":2", "0:1", "1:0", "03:2", "3:2:1", "3 : 2", "-3:2", "65536:1", "1.5:1", "8GiB:6GiB", "auto:1"})
+    expect(!serve::parse_tp_split(bad), "parse: \"" + std::string(bad) + "\" is none of the forms");
+  // the settings check: quiet at the default and for every form, the form's refusal otherwise
+  for (const char *good : {"even", "auto", "4:3", "1:1", "65535:1"})
+    expect(!finding_on(check_on("qwen38", {{"XEN_TP_SPLIT", good}, {"XEN_Q38_TP", "2"}}), "XEN_TP_SPLIT"), std::string("qwen38 on two cards takes ") + good);
+  expect(!finding_on(check_on("qwen38", {}), "XEN_TP_SPLIT"), "quiet at the defaults");
+  const st::Report malformed = check_on("qwen38", {{"XEN_TP_SPLIT", "4/3"}, {"XEN_Q38_TP", "2"}});
+  const st::Finding *form = finding(malformed, "tp-split.form");
+  expect(form && form->severity == st::Severity::error && form->value == "4/3" && form->message == serve::kTpSplitForms,
+         "a value of no form is refused with the forms it takes");
+  // one and four cards take even only
+  for (const char *cards : {"1", "4"})
+    for (const char *split : {"auto", "3:2"}) {
+      const st::Report r = check_on("qwen38", {{"XEN_TP_SPLIT", split}, {"XEN_Q38_TP", cards}});
+      const st::Finding *f = finding(r, "tp-split.two-cards");
+      expect(f && f->severity == st::Severity::error && f->message.find("built for two cards") != std::string::npos &&
+                 f->message.find("XEN_TP_SPLIT even") != std::string::npos,
+             std::string("qwen38 on ") + cards + " card(s) refuses " + split + " and names the fix");
+    }
+  expect(!finding_on(check_on("qwen38", {{"XEN_TP_SPLIT", "even"}, {"XEN_Q38_TP", "4"}}), "XEN_TP_SPLIT") &&
+             !finding_on(check_on("qwen38", {{"XEN_TP_SPLIT", "even"}, {"XEN_Q38_TP", "1"}}), "XEN_TP_SPLIT"),
+         "even is taken on one and four cards");
+  // the runtime without an uneven split refuses any value but even, saying what it takes
+  for (const char *arch : {"qwen35", "llama", "flint"}) {
+    for (const char *split : {"auto", "3:2", "nonsense"}) {
+      const st::Report r = check_on(arch, {{"XEN_TP_SPLIT", split}});
+      const st::Finding *f = finding_on(r, "XEN_TP_SPLIT");
+      expect(f && f->severity == st::Severity::error && f->rule == "unused." + std::string(arch) && f->message.find("set XEN_TP_SPLIT even") != std::string::npos,
+             std::string(arch) + " refuses XEN_TP_SPLIT " + split + ": even only");
+    }
+    expect(!finding_on(check_on(arch, {{"XEN_TP_SPLIT", "even"}}), "XEN_TP_SPLIT"), std::string(arch) + " takes even");
+  }
+  // the backend's own refusal (an uneven table against the checkpoint and the options) is declared for the docs
+  const st::Rule &declared = xenithium::arch::qwen38::backend_rule(xenithium::arch::qwen38::BackendRule::tp_split);
+  expect(declared.id == "tp-split.uneven-experts" && declared.backend_checked && declared.keys.front() == "XEN_TP_SPLIT",
+         "the backend's uneven-split refusal is a declared rule");
+}
+
 void test_unread_flags() {
   const st::Values values = {{"XEN_ATTN_SELECT", "512"}, {"XEN_DECODE_ATTN", "fast"}, {"XEN_SLOTS", "4"}};
   const std::vector<std::string> given = {"XEN_ATTN_SELECT", "XEN_SLOTS"};
@@ -537,6 +593,7 @@ int main() {
   test_needs();
   test_refuses_and_warns();
   test_unsupported();
+  test_tp_split();
   test_unread_flags();
   test_flag_spelling();
   test_snapshot();

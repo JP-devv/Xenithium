@@ -282,8 +282,12 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
                 moe_dn_ks > 0 ? std::to_string(moe_dn_ks).c_str() : "default");
   if (!mo.w4_tensors.empty())
     std::printf("model: numerics switch (engine round 122): %d dense matrices int8 -> int4 g128 RTN (--w4 %s)\n", ls.w4_overrides, g_w4_tensors.c_str());
+  namespace q38 = xenithium::arch::qwen38;
+  const bool uneven_spans = moe_tp && mo.expert_spans != q38::expert_spans(cfg, g_tp);
+  const std::string uneven_balance = uneven_spans ? "expert TP (" + q38::expert_spans_text(cfg, mo.expert_spans) + ": --tp-split " + g_tp_split + ")" : std::string();
   std::printf("model: MoE card balance: %s\n", g_tp == 1 ? "TP1 (every expert whole on the one card)"
                                                 : g_tp == 4 ? "TP4 (each card 1/4 of every expert, 32-column quarters)"
+                                                : uneven_spans ? uneven_balance.c_str()
                                                 : moe_tp    ? "expert TP (each card 1/2 of every expert)"
                                                             : "EP2 (each card owns half the experts)");
   int rc = 0;
@@ -358,8 +362,11 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
       std::fprintf(stderr, "model: --pf-route-trace needs expert TP (the many-row MoE's routing)\n");
       return 2;
     }
-    // the trace's byte figures use card 0's blob at two cards' equal halves of the expert columns
-    const size_t stride = xenithium::kernels::moe_tp_stride(cfg.hidden, cfg.moe_inter, xenithium::kernels::moe_even_spans(cfg.moe_inter, 2)[0]);
+    // the trace's byte figures use the blob of the card that reads the most of an expert on two cards: the widest
+    // span of --tp-split's table (the equal halves by default)
+    const xenithium::util::CardSpans trace_spans = q38_expert_spans(cfg, 2);
+    const xenithium::util::CardSpan widest = trace_spans[trace_spans[0].len >= trace_spans[1].len ? 0 : 1];
+    const size_t stride = xenithium::kernels::moe_tp_stride(cfg.hidden, cfg.moe_inter, widest);
     std::FILE *f = std::fopen(g_pf_route_trace.c_str(), "wb");
     if (!f) throw std::runtime_error("model: cannot write " + g_pf_route_trace);
     const uint32_t magic = 0x31414C58u;  // 'XLA1'

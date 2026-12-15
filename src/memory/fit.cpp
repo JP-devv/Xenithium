@@ -70,6 +70,11 @@ st::Finding kv_exceeds_card(std::string_view what, double need_gib, double free_
 
 int64_t pages_of(int64_t tokens, int64_t page) { return (tokens + page - 1) / page; }
 
+// Whether the cards hold parts of one expert that differ in bytes (an uneven split of its columns between them).
+bool expert_parts_differ(const ExpertDemand &e) {
+  return std::ranges::adjacent_find(e.card_bytes_each, std::ranges::not_equal_to()) != e.card_bytes_each.end();
+}
+
 // The pool's pages and its refusal, for a load that books its pool before anything that fills the rest of the card
 // (PoolSizing fixed / per_slot / vram_left). Sets p.kv_tokens / kv_gib; false = refused (the finding is in p).
 bool fit_pool(const Demand &d, double card_gib, Plan &p) {
@@ -173,19 +178,22 @@ void fit_experts(const Demand &d, std::span<const double> free_gib, Plan &p) {
     for (size_t c = 0; c < rooms.size(); ++c) {
       const double aside = static_cast<double>(e.cold_set_aside(e.total - hot_before, static_cast<int>(c))) * rooms[c].bytes_each;
       rooms[c].room_bytes -= aside;
+      p.set_aside_gib.push_back(aside / kGiB);
       if (static_cast<int>(c) == p.tight_card) p.runtime_gib += aside / kGiB;  // (it shows in the VRAM total)
     }
     fit = pieces_every_card_holds(rooms, e.total);
   }
+  p.hot_bound_card = card_bounding_pieces(rooms, e.total);
   p.hot_fit = fit;
   p.hot_experts = e.pinned_hot ? std::min(*e.pinned_hot, fit) : fit;
   p.hot_gib = static_cast<double>(p.hot_experts) * p.expert_card_bytes() / kGiB;
   p.cold_gib = static_cast<double>(e.total - p.hot_experts) * e.host_bytes_each / kGiB;
   if (e.pinned_hot && *e.pinned_hot > fit && fit < e.total)
     p.findings.push_back(finding(st::EngineRule::hot_cut, st::Severity::warning,
-                                 std::format("only ~{} of these {} hot experts fit the VRAM left (after the KV pool, drafter, scratch and the reserve): the "
+                                 std::format("only ~{} of these {} hot experts fit the VRAM left (after the KV pool, drafter, scratch and the reserve){}: the "
                                              "load cuts the count to that; auto (empty) does the same",
-                                             st::with_commas(fit), st::with_commas(*e.pinned_hot))));
+                                             st::with_commas(fit), st::with_commas(*e.pinned_hot),
+                                             expert_parts_differ(e) ? std::format(", card {} bounds them", p.hot_bound_card) : std::string())));
 }
 
 // The host RAM: what stays pinned must fit the free RAM with the process's other RAM, the system's share and the load's
@@ -230,7 +238,10 @@ void note_busy_cards(Plan &p) {
 
 // Cards of unlike kinds: every card holds the same parts, sized for the tightest, so a larger card's extra memory
 // stays free. Judged on the idle figures, so a card another process holds memory on is not taken for a smaller kind.
-void note_unlike_cards(Plan &p) {
+// Routed experts whose parts differ between the cards (--tp-split) are the one part that follows the cards: the text
+// then names the split and the card that bounds the hot experts. The finding goes in at `at`, where the plan's
+// findings about the cards stand, though it is written once the experts are placed.
+void note_unlike_cards(Plan &p, size_t at) {
   const std::vector<CardMemory> &cards = p.available.cards;
   if (cards.empty()) return;
   const auto smallest = std::ranges::min_element(cards, {}, &CardMemory::idle_free_gib);
@@ -240,25 +251,60 @@ void note_unlike_cards(Plan &p) {
     if (extra_gib >= kUnlikeCardGib) larger += std::format("{}card {} has {} GiB more", larger.empty() ? "" : ", ", i, gib_text(extra_gib));
   }
   if (larger.empty()) return;
-  p.findings.push_back(finding(st::EngineRule::cards_unlike, st::Severity::warning,
-                               std::format("the cards differ in memory: {} than card {}; every card holds the same parts, sized for the smallest, so "
-                                           "that memory stays unused",
-                                           larger, smallest - cards.begin())));
+  const bool experts_follow = p.demand.experts && expert_parts_differ(*p.demand.experts);
+  const std::string parts =
+      experts_follow ? std::format("the routed experts are split {} between the cards (XEN_TP_SPLIT {}) and card {} bounds how many stay in VRAM; every "
+                                   "other part is the same on each card, sized for the smallest",
+                                   p.demand.split.effective, p.demand.split.requested, p.hot_bound_card)
+                     : std::string("every card holds the same parts, sized for the smallest, so that memory stays unused");
+  p.findings.insert(p.findings.begin() + static_cast<std::ptrdiff_t>(std::min(at, p.findings.size())),
+                    finding(st::EngineRule::cards_unlike, st::Severity::warning,
+                            std::format("the cards differ in memory: {} than card {}; {}", larger, smallest - cards.begin(), parts)));
 }
 
 }  // namespace
 
+bool cards_differ_in_memory(const Available &a) {
+  if (a.cards.empty()) return false;
+  const auto [least, most] = std::ranges::minmax_element(a.cards, {}, &CardMemory::idle_free_gib);
+  return most->idle_free_gib - least->idle_free_gib >= kUnlikeCardGib;
+}
+
 double Plan::vram_used_gib() const { return demand.card.weights_gib + kv_gib + demand.card.state_gib + runtime_gib + hot_gib; }
+
+// A card whose part of an expert is the tightest card's size holds the plan's own hot_gib (to the bit, also in a plan
+// read back from JSON, whose figure is rounded); a part of another size is counted in its own bytes.
+double Plan::hot_gib_on(int card) const {
+  if (!demand.experts || demand.experts->card_bytes(card) == expert_card_bytes()) return hot_gib;
+  return static_cast<double>(hot_experts) * demand.experts->card_bytes(card) / kGiB;
+}
+
+double Plan::set_aside_gib_on(int card) const { return set_aside_gib.empty() ? 0.0 : set_aside_gib.at(static_cast<size_t>(card)); }
+
+namespace {
+
+// runtime_gib as `card` holds it: with its own set-aside for the cold experts in place of the tightest card's (a card
+// whose set-aside is the same holds runtime_gib itself, to the bit).
+double runtime_gib_on(const Plan &p, int card) {
+  const double tight_aside = p.set_aside_gib_on(p.tight_card), own_aside = p.set_aside_gib_on(card);
+  return own_aside == tight_aside ? p.runtime_gib : p.runtime_gib - tight_aside + own_aside;
+}
+
+}  // namespace
+
+double Plan::vram_used_gib_on(int card) const { return demand.card.weights_gib + kv_gib + demand.card.state_gib + runtime_gib_on(*this, card) + hot_gib_on(card); }
 
 double Plan::pinned_gib() const { return cold_gib + demand.host.embed_gib + prefix_gib; }
 
-CardParts card_parts(const Plan &p) {
-  // runtime_gib holds the reserve (the plan's "scratch"): shown apart, at most what the runtime part holds
-  const double reserve = std::min(p.demand.card.reserve_gib, p.runtime_gib);
+CardParts card_parts(const Plan &p) { return card_parts(p, p.tight_card); }
+
+CardParts card_parts(const Plan &p, int card) {
+  // the runtime part holds the reserve (the plan's "scratch"): shown apart, at most what the runtime part holds
+  const double runtime_gib = runtime_gib_on(p, card), reserve = std::min(p.demand.card.reserve_gib, runtime_gib);
   return {.weights_gib = p.demand.card.weights_gib,
           .slot_state_gib = p.demand.card.state_gib,
-          .buffers_gib = std::max(0.0, p.runtime_gib - reserve),
-          .hot_experts_gib = p.hot_gib,
+          .buffers_gib = std::max(0.0, runtime_gib - reserve),
+          .hot_experts_gib = p.hot_gib_on(card),
           .kv_pool_gib = p.kv_gib,
           .reserve_gib = reserve};
 }
@@ -309,10 +355,11 @@ Plan fit(const Demand &d, const Available &a) {
          .tight_card = static_cast<int>(std::ranges::min_element(free_gib) - free_gib.begin()),
          .runtime_gib = d.card.runtime_gib + d.card.reserve_gib};
   note_busy_cards(p);
-  note_unlike_cards(p);
+  const size_t unlike_cards_at = p.findings.size();
   const bool pool_ok = d.kv.sizing == PoolSizing::after_experts ? fit_pool_after_experts(d, p.card_gib, free_gib, p) : fit_pool(d, p.card_gib, p);
   if (pool_ok) fit_experts(d, free_gib, p);
   else if (d.experts) p.cold_gib = static_cast<double>(d.experts->total) * d.experts->host_bytes_each / kGiB;  // none placed: all cold
+  note_unlike_cards(p, unlike_cards_at);
   fit_host(d, p);
   return p;
 }

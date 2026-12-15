@@ -78,6 +78,16 @@ const st::Finding *finding_of(const mem::Plan &p, st::EngineRule r) {
   return nullptr;
 }
 
+// `json` without one member ("key": a number, a string or an array without arrays inside) and the comma before it.
+std::string without_member(std::string json, const std::string &key) {
+  const std::string lead = ",\"" + key + "\":";
+  const size_t at = json.find(lead);
+  if (at == std::string::npos) return json;
+  const size_t value = at + lead.size();
+  const size_t end = json[value] == '[' ? json.find(']', value) + 1 : json[value] == '"' ? json.find('"', value + 1) + 1 : json.find_first_of(",}", value);
+  return json.erase(at, end - at);
+}
+
 void test_dense_pool() {
   // room = 31.85 - 10 - 1 - 1.5 = 19.35 GiB; the auto pool keeps the reserve: 19.1 GiB = 19,558 pages of 1 MiB
   const mem::Plan p = mem::fit(dense(mem::PoolSizing::vram_left, 8, 262144), idle_cards(2));
@@ -227,11 +237,12 @@ void test_expert_bytes_per_card() {
   const mem::Plan grown = mem::fit(with_bytes(0.5 * kMiB, 0.25 * kMiB), pair);
   CHECK(grown.hot_experts == 24576 && grown.pool_keeps_graph_room && grown.kv_tokens == static_cast<int64_t>(10.1 * 2048) * 64,
         "every expert hot: the pool takes the least room over the cards (%lld tokens)", static_cast<long long>(grown.kv_tokens));
-  // the plan's JSON keeps one expert size, the tightest card's
+  // the plan's JSON keeps the tightest card's expert size in its old key and lists each card's own beside it
   mem::Plan back;
-  CHECK(mem::from_json(mem::to_json(wide_on_large), back) && back.demand.experts->card_bytes_each == std::vector<double>(2, kMiB) &&
+  const std::vector<double> each_card = {1.5 * kMiB, kMiB};
+  CHECK(mem::from_json(mem::to_json(wide_on_large), back) && back.demand.experts->card_bytes_each == each_card && back.expert_card_bytes() == kMiB &&
             back.demand.experts->host_bytes_each == 2.5 * kMiB && back.hot_experts == 12902,
-        "the JSON carries the tightest card's expert bytes and every card's pinned bytes");
+        "the JSON carries each card's expert bytes, the tightest card's in the old key, and every card's pinned bytes");
 }
 
 void test_host() {
@@ -323,6 +334,93 @@ void test_json() {
         "the decode step's bytes read back, and stay unset when the runtime counts none");
 }
 
+// A split of every expert that gives the cards parts of unlike bytes (--tp-split): each card's own figures, the card
+// that bounds the hot count, the split in the plan's words and JSON, and the table a pair of unlike cards holds the most
+// experts at.
+void test_uneven_expert_split() {
+  constexpr double kB60IdleGib = 23.85;
+  mem::Available pair = idle_cards(2);  // a larger card and a smaller one: 20.6 GiB and 12.6 GiB of room for the experts
+  pair.cards[1].free_gib = pair.cards[1].idle_free_gib = kB60IdleGib;
+  auto split_at = [](double card0_mib, double card1_mib, std::optional<int64_t> pinned_hot = std::nullopt) {
+    mem::Demand d = moe(pinned_hot);
+    d.experts->card_bytes_each = {card0_mib * kMiB, card1_mib * kMiB};
+    d.experts->host_bytes_each = (card0_mib + card1_mib) * kMiB;
+    d.split = {.requested = "3:2", .effective = "384:256 of 640 expert columns"};
+    return d;
+  };
+  // which cards count as unlike: by what an idle card of each kind has free, never by what a process holds now
+  mem::Available busy = idle_cards(2);
+  busy.cards[1].free_gib = kB60IdleGib;
+  CHECK(mem::cards_differ_in_memory(pair) && !mem::cards_differ_in_memory(idle_cards(2)) && !mem::cards_differ_in_memory(busy) &&
+            !mem::cards_differ_in_memory(mem::Available{}),
+        "cards differ in memory by their kinds' idle figures: an unlike pair, not like cards (idle or busy), not without a reading");
+  // the count per table of parts, as a resolver ranks them: on the unlike pair 1.5 : 1 holds the most, like cards
+  // hold the most at equal parts
+  const int64_t pair_even = mem::fit(split_at(1.25, 1.25), pair).hot_fit, pair_wide = mem::fit(split_at(1.5, 1), pair).hot_fit;
+  const int64_t pair_wider = mem::fit(split_at(1.75, 0.75), pair).hot_fit, pair_narrow = mem::fit(split_at(1, 1.5), pair).hot_fit;
+  CHECK(pair_even == 10321 && pair_wide == 12902 && pair_wider == 12053 && pair_narrow == 8601,
+        "an unlike pair: 1.5 : 1 holds the most experts (%lld; equal parts %lld, 1.75 : 0.75 %lld, 1 : 1.5 %lld)", static_cast<long long>(pair_wide),
+        static_cast<long long>(pair_even), static_cast<long long>(pair_wider), static_cast<long long>(pair_narrow));
+  const int64_t like_even = mem::fit(split_at(1.25, 1.25), idle_cards(2)).hot_fit, like_wide = mem::fit(split_at(1.5, 1), idle_cards(2)).hot_fit;
+  CHECK(like_even == 16875 && like_wide == 14062, "like cards: equal parts hold the most (%lld against %lld)", static_cast<long long>(like_even),
+        static_cast<long long>(like_wide));
+  // the card that bounds the count is not always the tightest: 2 : 0.5 MiB leaves card 1 room for every expert, and
+  // card 0 holds 20.6 GiB / 2 MiB
+  const mem::Plan lopsided = mem::fit(split_at(2, 0.5), pair);
+  CHECK(lopsided.tight_card == 1 && lopsided.hot_bound_card == 0 && lopsided.hot_experts == 10547, "2 : 0.5 MiB: card 0 bounds %lld hot, card 1 is the tightest",
+        static_cast<long long>(lopsided.hot_experts));
+  const mem::Plan wide = mem::fit(split_at(1.5, 1), pair);
+  CHECK(wide.tight_card == 1 && wide.hot_bound_card == 1, "1.5 : 1 MiB: the smaller card bounds the count");
+  // each card's own figures: the tightest card's are the plan's scalars to the bit, the other card counts its own bytes
+  CHECK(lopsided.hot_gib_on(1) == lopsided.hot_gib && lopsided.vram_used_gib_on(1) == lopsided.vram_used_gib() &&
+            std::fabs(lopsided.hot_gib_on(0) - 10547 * 2 / 1024.0) < 1e-12 &&
+            std::fabs(lopsided.vram_used_gib_on(0) - (lopsided.vram_used_gib() - lopsided.hot_gib + lopsided.hot_gib_on(0))) < 1e-9,
+        "per card: card 1's figures are the scalars, card 0 holds %.3f GiB of hot experts", lopsided.hot_gib_on(0));
+  // the set-aside per card in the card's own bytes: 100 blobs of 1.5 MiB on card 0, 200 of 1 MiB on card 1
+  mem::Demand aside = split_at(1.5, 1);
+  aside.experts->cold_set_aside = [](int64_t, int card) { return card == 0 ? int64_t{100} : int64_t{200}; };
+  const mem::Plan set_aside = mem::fit(aside, pair);
+  const mem::CardParts wide_card = mem::card_parts(set_aside, 0), tight_card = mem::card_parts(set_aside, 1), plain = mem::card_parts(set_aside);
+  const double wide_sum = wide_card.weights_gib + wide_card.slot_state_gib + wide_card.buffers_gib + wide_card.hot_experts_gib + wide_card.kv_pool_gib + wide_card.reserve_gib;
+  CHECK(std::fabs(set_aside.set_aside_gib_on(0) - 150 / 1024.0) < 1e-12 && std::fabs(set_aside.set_aside_gib_on(1) - 200 / 1024.0) < 1e-12 &&
+            std::fabs(wide_sum - set_aside.vram_used_gib_on(0)) < 1e-9 && tight_card.buffers_gib == plain.buffers_gib &&
+            tight_card.hot_experts_gib == plain.hot_experts_gib && std::fabs(wide_card.buffers_gib - (plain.buffers_gib - 50 / 1024.0)) < 1e-9,
+        "card parts per card: each card's own set-aside and hot experts, adding up to its VRAM used (%.4f GiB on card 0)", wide_sum);
+  // the JSON: the old keys keep the tightest card's figures, the new ones list each card and the split, and they read back
+  const std::string json = mem::to_json(set_aside);
+  CHECK(has(json, "\"expert_card_bytes\":1048576") && has(json, "\"tp_split\":\"3:2\"") && has(json, "\"tp_split_effective\":\"384:256 of 640 expert columns\"") &&
+            has(json, "\"tight_card\":1") && has(json, "\"hot_bound_card\":1") && has(json, "\"per_card\":[{\"expert_bytes\":1572864"),
+        "to_json: the split, the tightest and the bounding card, each card's figures (%s)", json.substr(json.find("\"tight_card\""), 220).c_str());
+  mem::Plan back;
+  const bool read = mem::from_json(json, back);
+  const std::vector<double> want_bytes = {1.5 * kMiB, kMiB};
+  CHECK(read && back.demand.experts->card_bytes_each == want_bytes && back.tight_card == 1 && back.hot_bound_card == 1 && back.demand.split.requested == "3:2" &&
+            back.demand.split.effective == "384:256 of 640 expert columns" && std::fabs(back.vram_used_gib_on(0) - set_aside.vram_used_gib_on(0)) < 2e-3 &&
+            std::fabs(back.hot_gib_on(0) - set_aside.hot_gib_on(0)) < 1e-9 && back.expert_card_bytes() == kMiB,
+        "from_json: each card's expert bytes and set-aside, the split and the cards read back");
+  // a plan written before the per-card keys: the tightest card's figure for every card, the split even
+  std::string older = json;
+  for (const char *key : {"per_card", "tight_card", "hot_bound_card", "tp_split", "tp_split_effective"}) older = without_member(older, key);
+  mem::Plan before;
+  CHECK(mem::from_json(older, before) && before.demand.experts->card_bytes_each == std::vector<double>(2, kMiB) && before.tight_card == 0 &&
+            before.demand.split.requested == "even" && before.vram_used_gib_on(1) == before.vram_used_gib(),
+        "from_json: a plan without the per-card keys holds the one figure for every card (%s)", older.substr(older.find("\"hot_fit\""), 120).c_str());
+  // the words: the unlike-cards warning names the split and the bounding card, a cut pinned count the card that bounds it
+  const st::Finding *unlike = finding_of(wide, st::EngineRule::cards_unlike);
+  CHECK(unlike && has(unlike->message, "card 0 has 8.0 GiB more than card 1") && has(unlike->message, "split 384:256 of 640 expert columns") &&
+            has(unlike->message, "XEN_TP_SPLIT 3:2") && has(unlike->message, "card 1 bounds") && !has(unlike->message, "stays unused"),
+        "unlike cards with an uneven split: the split and the bounding card (%s)", unlike ? unlike->message.c_str() : "none");
+  const mem::Plan even_parts = mem::fit(moe(), pair), cut_plan = mem::fit(split_at(2, 0.5, 20000), pair), cut_even_plan = mem::fit(moe(20000), pair);
+  const st::Finding *unlike_even = finding_of(even_parts, st::EngineRule::cards_unlike);
+  CHECK(unlike_even && has(unlike_even->message, "every card holds the same parts, sized for the smallest, so that memory stays unused"),
+        "unlike cards with equal parts: the text every card set had");
+  const st::Finding *cut = finding_of(cut_plan, st::EngineRule::hot_cut);
+  const st::Finding *cut_even = finding_of(cut_even_plan, st::EngineRule::hot_cut);
+  CHECK(cut && has(cut->message, "only ~10,547 of these 20,000 hot experts") && has(cut->message, ", card 0 bounds them") && cut_even &&
+            !has(cut_even->message, "bounds them"),
+        "a pinned count cut at an uneven split names the bounding card (%s)", cut ? cut->message.c_str() : "none");
+}
+
 // The split by card every front end shows: the parts add up to the VRAM the plan uses, the reserve apart from the
 // runtime; each card's usable VRAM is its reading, or the tightest figure for every card of the setup without one.
 void test_by_card() {
@@ -372,6 +470,7 @@ int main() {
   test_read_available_emulated();
   test_json();
   test_by_card();
+  test_uneven_expert_split();
   test_words();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
   return g_failures ? 1 : 0;

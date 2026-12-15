@@ -654,7 +654,9 @@ MoeRowsSizes moe_rows_sizes(const MoeShape &s, int rows_max, int router_n) {
   z.xq = R * s.hidden;
   z.xs = R * (s.hidden / kGroup);
   z.hq = A * s.inter_local();
-  z.hs = A * std::max(s.inter_local() / kHalf, 2);  // (the TP4 W4A8 blocks: two segments per row)
+  // one scale per (list row, 64-k half) for the segment kernels; the W4A8 blocks write one per (list row, 128-k
+  // segment of the card's span) into the same rows, and a 160-column span has more segments than halves
+  z.hs = A * std::max(s.inter_local() / kHalf, moe_rows_blk8_hsegs(s));
   z.xr = R * s.hidden;
   z.blk = static_cast<size_t>(moe_rows_max_blks(s, rows_max)) * 4;
   return z;

@@ -6,6 +6,9 @@
 // the experts live (ExpertStore, or a probe's own single-layer upload).
 #pragma once
 
+#include <cstdint>
+#include <span>
+#include <string>
 #include <vector>
 
 #include "xenithium/arch/qwen38/arch.hpp"
@@ -17,10 +20,24 @@ namespace xenithium::arch::qwen38 {
 
 kernels::MoeBlobLayout moe_blob_layout(const ExpertLayout &lay);
 // Every card's span of the routed experts' intermediate columns under expert TP on `cards` cards: the equal split
-// (kernels::moe_even_spans). The arch's one resolver: whoever builds a load's options calls it once and carries the
-// table in ModelOptions::expert_spans (the serving backend's model_options; a tool beside its own options). No shape,
-// layout or size function calls it: they read the table they are handed.
+// (kernels::moe_even_spans), or a pair's split by card weights. These are the arch's resolvers: whoever builds a
+// load's options calls one once and carries the table in ModelOptions::expert_spans (the serving backend's
+// model_options, which also picks among legal_expert_spans for `auto`; a tool beside its own options). No shape,
+// layout or size function calls them: they read the table they are handed.
 [[nodiscard]] util::CardSpans expert_spans(const Config &cfg, int cards);
+// A split between two cards is in whole pieces of expert_span_piece columns and leaves no card fewer than
+// kExpertSpanLeast: 64-column pieces keep the int4 experts' 64-k halves whole on both cards (W4A8 decode, the
+// rotated basis and the CPU path read halves; 32-column pieces would also change the decode down k split), FP8
+// experts' 128 x 128 scale blocks may not be cut, and 128 columns is the narrowest span the kernels are tested at.
+inline constexpr int kExpertSpanLeast = 128;
+[[nodiscard]] int expert_span_piece(const Config &cfg);
+// Two cards' spans nearest to the weights (card 0's first) among the legal ones; a boundary exactly between two
+// pieces goes to the equal split's side, and equal weights give expert_spans(cfg, 2) itself (util::card_spans).
+[[nodiscard]] util::CardSpans expert_spans_by_weights(const Config &cfg, std::span<const uint32_t> weights);
+// Every legal table of two cards, the equal split first, then by growing distance from it (card 0 the wider first).
+[[nodiscard]] std::vector<util::CardSpans> legal_expert_spans(const Config &cfg);
+// "384:256 of 640 expert columns": a table as the load log and the plan name it.
+[[nodiscard]] std::string expert_spans_text(const Config &cfg, const util::CardSpans &spans);
 // The routed experts' blob on the card `shape` is for (MoeSet::shape_of) and its stride: the TP blob of the card's span
 // (int4: kernels::moe_tp_layout; FP8, Config::fp8_experts: kernels::fp8_expert_layout, TP only) or the EP owner's full
 // int4 blob.
