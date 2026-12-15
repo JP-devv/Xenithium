@@ -17,6 +17,7 @@
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/config.hpp"
 #include "xenithium/settings/profile.hpp"
+#include "xenithium/util/card_spans.hpp"
 #include "xenithium/util/cards.hpp"
 
 namespace xenithium::model {
@@ -147,6 +148,12 @@ struct DenseSpec {
   // taken, in order, as one matrix of their total count, split over the cards in contiguous 1/cards (the total must
   // divide by the cards). Empty = every row.
   std::vector<std::pair<int64_t, int64_t>> row_ranges;
+  // Each card's span of the dimension the split divides, in place of its contiguous 1/cards: under Split::rows the
+  // rows of this tensor and the same rows of every appended tensor (which must have as many rows); under Split::cols
+  // the k columns. One span per card that together tile the dimension, in whole 16-row tiles or, for an int4 matrix's
+  // k, whole 128-k groups (util::card_spans_tile). No table (cards 0) = the equal parts. A row split by spans takes
+  // no sections, row_ranges, append_heads or peer rows.
+  util::CardSpans spans{};
   std::string key;  // the store's name for it (empty = name): one tensor stored twice under two names
   bool w4_mse = false;  // w4r: the scale by an MSE clip search (alpha 0.70..1.0 of the RTN scale), not plain RTN
   int dense_bytes = 2;  // w4d only: the dense precision 1 = int8 per row, 2 = bf16

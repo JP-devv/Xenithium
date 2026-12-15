@@ -170,7 +170,10 @@ int64_t slot_capacity(const ModelOptions &opt) { return (std::max<int64_t>(opt.c
 bool draft_rows_w4(const ModelOptions &opt) { return opt.draft_head < 0 ? opt.head_w4 : opt.draft_head == 1; }
 
 std::vector<model::DenseSpec> dense_plan_of(const model::Checkpoint &ck, const model::Arch &arch, const ModelOptions &opt) {
+  if (opt.mlp_columns.cards < 1)
+    throw std::invalid_argument("qwen35 model: dense_plan_of needs the MLP's columns per card (ModelOptions::mlp_columns: mlp_columns_of for the load's cards)");
   auto plan = arch.dense_plan(ck, model::DeployParams{});
+  stamp_mlp_columns(plan, opt.mlp_columns);
   if (!opt.head_w4) return plan;
   std::vector<model::DenseSpec> extra;
   for (auto &sp : plan)
@@ -270,11 +273,14 @@ std::optional<MlpRowsSetup> mlp_rows_setup(const ModelOptions &opt, int cards) {
 
 int prefill_a8_max_k(const Config &cfg) { return std::max(cfg.hidden, cfg.inter); }
 
-int prefill_aff_max_k(const Config &cfg, int cards) { return std::max({cfg.hidden, cfg.inter / cards, cfg.q_heads * cfg.head_dim / cards}); }
+int prefill_aff_max_k(const Config &cfg, const util::CardSpans &mlp_columns) {
+  return std::max({cfg.hidden, util::widest_card_span(mlp_columns), cfg.q_heads * cfg.head_dim / mlp_columns.cards});
+}
 
-int decode_a8_max_k(const Config &cfg, int cards) {
+int decode_a8_max_k(const Config &cfg, const util::CardSpans &mlp_columns) {
+  const int cards = mlp_columns.cards;
   // qkv and gate | up read the hidden width; o, the GDN out projection and down read this card's heads / columns
-  return std::max({cfg.hidden, cfg.q_heads / cards * cfg.head_dim, cfg.lin_v_heads / cards * cfg.lin_v_dim, cfg.inter / cards});
+  return std::max({cfg.hidden, cfg.q_heads / cards * cfg.head_dim, cfg.lin_v_heads / cards * cfg.lin_v_dim, util::widest_card_span(mlp_columns)});
 }
 
 ModelDims model_dims(const Config &cfg, const ModelOptions &opt, int cards, bool eight_rows) {
@@ -350,7 +356,7 @@ size_t PfArenaBytes::total() const {
   return std::max({gdn, pf_arena_aligned(attn_y) + pf_arena_aligned(attn_part) + pf_arena_aligned(attn_o), pf_arena_aligned(mlp_h)});
 }
 
-PfArenaBytes pf_arena_bytes(const Config &cfg, const GdnSet &gdn, const AttnSet &attn, int cards, int card, int rows) {
+PfArenaBytes pf_arena_bytes(const Config &cfg, const GdnSet &gdn, const AttnSet &attn, const util::CardSpans &mlp_columns, int card, int rows) {
   const k::GqaShape as = attn.shape_of(card);
   const size_t R = static_cast<size_t>(rows);
   const auto gdn_set = [&] {  // the pieces Model's constructor carves for the many-row GDN, in its order
@@ -365,7 +371,8 @@ PfArenaBytes pf_arena_bytes(const Config &cfg, const GdnSet &gdn, const AttnSet 
           .attn_y = R * static_cast<size_t>(as.qkv_n()) * 4,
           .attn_part = k::gqa_part_floats(as, k::kGqaRowsBatch) * 4,
           .attn_o = R * static_cast<size_t>(as.o_k()) * 2,
-          .mlp_h = *Mlp::rows_bytes_of(cfg, cards, rows, {.lent_h = false, .lent_wire = false, .gate_up = false}).h};  // the MLP's h, as it allocates it
+          // the MLP's h on this card, as it allocates it
+          .mlp_h = *Mlp::rows_bytes_of(cfg, mlp_columns, card, rows, {.lent_h = false, .lent_wire = false, .gate_up = false}).h};
 }
 
 int prefill_codes_ld(int prefill_chunk) { return (prefill_chunk + kPfPadRows + 31) / 32 * 32; }
@@ -393,7 +400,7 @@ ModelPrefillBytes model_prefill_bytes(const Config &cfg, const ModelOptions &opt
     const k::GqaShape as = attn.shape_of(card);
     const bool split = dims.cards > 1;  // the two-card sums: split sum (recv, its bf16 stage, flags, sequence table) and the chunk mailbox
     return ModelRowsPathBytes{
-        .arena = pf_arena_bytes(cfg, gdn, attn, dims.cards, card, R).total(),
+        .arena = pf_arena_bytes(cfg, gdn, attn, opt.mlp_columns, card, R).total(),
         .partial = static_cast<size_t>(R) * H * 4,
         .q = static_cast<size_t>(R) * static_cast<size_t>(as.hq()) * k::kQsaDim * 2,
         .sdpa = bytes_if(opt.prefill_attn == k::kGqaAttnSdpa, [&] { return k::gqa_sdpa_scratch_bytes(as, R, cap); }),  // oneDNN's attention
@@ -487,6 +494,9 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
   apply_arch_options(llama, flint);
   const int C = static_cast<int>(fab.size());
   if (C < 1 || C > 2) throw std::runtime_error("qwen35 model: runs on one card (TP1) or two (TP2)");
+  // the MLP's columns per card, fixed here for the whole load: the store's plan, Mlp, the adapter and every size below
+  // read opt_.mlp_columns (a load given no table runs the equal split)
+  opt_.mlp_columns = mlp_columns_of(cfg_, opt.mlp_columns, C);
   // every card's share, or none: a card past the list would keep no room for the tower and pass the KV checks
   if (!opt.later_bytes.empty() && opt.later_bytes.size() != fab.size())
     throw std::invalid_argument("qwen35 model: later_bytes names " + std::to_string(opt.later_bytes.size()) + " cards, the model runs on " + std::to_string(C) +
@@ -566,17 +576,20 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
   const bool draft_w4 = draft_rows_w4(opt);
   if ((opt.head_w4 || draft_w4) && !ck.find("lm_head.qweight"))
     throw std::runtime_error("qwen35 model: an int4 lm_head but " + dir + " has no lm_head.qweight (xenithium-bake head4-calib)");
-  dense_->load(ck, dense_plan_of(ck, *arch, opt), opt.threads);
-  if (!opt.lora_dir.empty()) lora_ = std::make_unique<LoraSet>(fab, cfg_, opt.lora_dir, opt.prefill_chunk);  // weights + scratch, before any VRAM fit
+  const std::vector<model::DenseSpec> dense_plan = dense_plan_of(ck, *arch, opt_);
+  check_mlp_slices(ck, dense_plan, cfg_, opt_.mlp_columns);  // gate, up and down of a card name the same columns
+  dense_->load(ck, dense_plan, opt.threads);
+  // weights + scratch, before any VRAM fit
+  if (!opt.lora_dir.empty()) lora_ = std::make_unique<LoraSet>(fab, cfg_, opt.lora_dir, opt_.mlp_columns, opt.prefill_chunk);
   head_ = std::make_unique<Head>(fab, *dense_, cfg_, opt.head_rescore > 0, rows_cap_);
   cands_ = std::make_unique<HeadCands>(fab, head_->vocab_per_card(), rows_cap_);  // device scratch before any VRAM fit
   if (opt.head_rescore > 0) head_->set_mode(HeadMode::rescore, opt.head_rescore);
-  mlp_ = std::make_unique<Mlp>(fab, cfg_, rows_cap_);
+  mlp_ = std::make_unique<Mlp>(fab, cfg_, opt_.mlp_columns, rows_cap_);
   // (its many-row scratch after the cards' stage arenas, h inside them)
   if (cfg_.flint) moe_ = std::make_unique<arch::flint::MoeSet>(fab, ck, *dense_, cfg_, opt.threads);
   if (cfg_.flint && !opt_.prefill_slices) {  // the many-row MoE's scratch and the affine GEMMs' row sums
     moe_->reserve_rows(opt.prefill_chunk);
-    for (int c = 0; c < C; ++c) k::w4a16_pf_aff_reserve(fab.compute(static_cast<size_t>(c)), opt.prefill_chunk, prefill_aff_max_k(cfg_, C));
+    for (int c = 0; c < C; ++c) k::w4a16_pf_aff_reserve(fab.compute(static_cast<size_t>(c)), opt.prefill_chunk, prefill_aff_max_k(cfg_, opt_.mlp_columns));
   }
   if (opt_.prefill_w4_a8)  // the W4A8 prefill's activation scratch (set_prefill_options reserves it late)
     for (int c = 0; c < C; ++c) k::w4a16_pf_a8_reserve(fab.compute(static_cast<size_t>(c)), opt.prefill_chunk, prefill_a8_max_k(cfg_));
@@ -727,7 +740,7 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
         // allocation: the largest set's bytes instead of their sum (pf_arena_bytes). The GDN and attention partials
         // ([R][hidden] fp32 both) are one buffer too: consecutive GDN layers rewrite one partial, an attention layer
         // between them is the same order.
-        const PfArenaBytes parts = pf_arena_bytes(cfg_, gdn_, attn_, C, c, R);
+        const PfArenaBytes parts = pf_arena_bytes(cfg_, gdn_, attn_, opt_.mlp_columns, c, R);
         auto *arena = static_cast<uint8_t *>(dev(pr.arena));
         cd->pf_arena = arena;
         size_t off = 0;
@@ -1186,7 +1199,7 @@ void Model::a8_rows_init() {
       add(mw.gate_up.w, mw.gate_up.n, mw.gate_up.k), add(mw.down.w, mw.down.n, mw.down.k);
     }
   if (!ok || mats.empty()) return;
-  const int reserved_k = decode_a8_max_k(cfg_, static_cast<int>(C));  // the size the memory plan counts
+  const int reserved_k = decode_a8_max_k(cfg_, opt_.mlp_columns);  // the size the memory plan counts
   if (max_k > reserved_k)
     throw std::logic_error("qwen35 model: a W4A8 decode matrix reads k " + std::to_string(max_k) + " past decode_a8_max_k's " + std::to_string(reserved_k));
   for (const uint8_t *w : mats) k::w4a8_rows_register(w);
@@ -2161,8 +2174,9 @@ void Model::submit_layers(int rows, int seg_rows, int pb, StepEvents *sev) {
   std::vector<MlpWeights> mw(C);
   const bool pr = sev != nullptr;
   const int sel_pages = tree_attn_ ? 0 : attn_select();  // a tree step is under the page budget (verify_batch): the dense launch
-  // gate|up's own k split (StepOptions::w4_items_gu; TP1: 8), 0 = the auto split of w4_items
-  const int gu_ks = gate_up_items() > 0 ? k::w4a16_ksplit_for(2 * mlp_->ipc(), H, gate_up_items()) : 0;
+  // gate|up's own k split (StepOptions::w4_items_gu; TP1: 8), 0 = the auto split of w4_items; either way the split of
+  // the equal split's gate | up width on every card (Mlp::gate_up_ksplit_n)
+  const int gu_ks = gate_up_items() > 0 ? k::w4a16_ksplit_for(mlp_->gate_up_ksplit_n(), H, gate_up_items()) : 0;
   const bool q_hook = attn_q_fn_ && rows == 1;  // on_attn_q
   std::vector<sycl::event> q_ready(C);
   size_t attn_row = 0;  // the attention layers before layer l

@@ -157,6 +157,8 @@ int cmd_moe_flint(const std::string &model, int layer, int iters);  // flint.cpp
 int cmd_w4pf_llama(const std::string &model, const std::string &layers, const std::string &rows, int iters, int threads, int tp);  // llama.cpp
 int cmd_head35(const std::string &model, int iters, int threads);  // qwen35.cpp
 int cmd_mlp35(const std::string &model, const std::string &layers, int rows, int iters, int threads);  // qwen35.cpp
+// the MLP at --tp-split A:B against the unsplit matrices; rows_max: the largest many-row call
+int cmd_mlp35_split(const std::string &model, const std::string &layers, int rows, int rows_max, int threads);  // qwen35_mlp_split.cpp
 int cmd_gdn35(const std::string &model, const std::string &layers, int iters, int threads);  // qwen35_gdn.cpp
 int cmd_head35x(const std::string &model, const std::string &ppl, int generate, int threads);  // qwen35_headx.cpp
 int cmd_model35(const std::string &model, const std::string &ppl, const std::string &rows, int generate, int64_t at, int64_t context, int kv_bytes,

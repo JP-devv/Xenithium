@@ -29,6 +29,9 @@
 // (1 + w) norm -> lm_head (int8) -> greedy pick across the cards, vs host references, then per-stage times
 // mlp35 --model DIR [--layers 0,3] [--rows N] [--iters I] qwen35: the dense SwiGLU MLP (gate | up W4 -> swiglu -> down
 // -> mailbox all-reduce) per layer on both cards vs dense_mlp_ref on independent host slices, then per-stage times
+// mlp35split --model DIR --tp-split A:B [--layers 0,3] [--rows N] [--pf-chunk M] qwen35: the same MLP with its
+// intermediate columns split unevenly between the cards (whole 128-column groups nearest A:B), decode and many-row
+// calls vs dense_mlp_ref over the unsplit matrices, h against the equal split's, a mis-cut down as the control
 // gdn35 --model DIR [--layers 0,1,2,62] [--iters I] qwen35: the Gated DeltaNet decode block (W4 qkv|z and out_proj, swish
 // gate) on real weights, both cards: steps of 1-4 rows / accept 0-4 vs the host reference, then chained timing
 // gqa35 --model DIR [--layers 3,31,63] [--kv-bytes 1|2] [--kv-v4 0|1] [--context N] [--iters I] [--dec-attn exact|fast|int8|int8-fast] qwen35: the gated full-attention
@@ -2024,6 +2027,9 @@ int main(int argc, char **argv) {
     if (cmd == "head35x") return cmd_head35x(o.model, o.ppl, o.generate > 0 ? o.generate : 128, o.threads);
     if (cmd == "head35") return cmd_head35(o.model, o.iters, o.threads);
     if (cmd == "mlp35") return cmd_mlp35(o.model, o.layers == "0,24,47" ? "0,3" : o.layers, o.rows == "1,4" ? 4 : std::stoi(o.rows), o.iters, o.threads);
+    if (cmd == "mlp35split")
+      return cmd_mlp35_split(o.model, o.layers == "0,24,47" ? "0,3" : o.layers, o.rows == "1,4" ? 4 : std::stoi(o.rows), o.pf_chunk > 0 ? static_cast<int>(o.pf_chunk) : 2048,
+                             o.threads);
     if (cmd == "gdn35") return cmd_gdn35(o.model, o.layers == "0,24,47" ? "0,1,2,62" : o.layers, o.iters, o.threads);
     if (cmd == "model35") return cmd_model35(o.model, o.ppl, o.rows, o.generate, o.at, o.context_set ? o.context : 0, o.kv_bytes_set ? o.kv_bytes : 1, o.threads, o.lp_out, o.lp_ref, o.pf_chunk, o.pf_slices, o.pf_attn_slices, o.pf_attn, o.pf_p_lo, o.pf_w4dq, o.pf_split, o.pf_ab, o.pf_reps, [&] {
       std::vector<int> v;

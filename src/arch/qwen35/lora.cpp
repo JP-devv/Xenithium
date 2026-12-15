@@ -57,10 +57,12 @@ bool any(const MlpLora &m) { return m.gate_up() || m.down.present(); }
 
 }  // namespace
 
-LoraSet::LoraSet(Fabric &fab, const Config &cfg, const std::string &dir, int m_max) : fab_(fab), layers_(cfg.layers), m_max_(m_max) {
+LoraSet::LoraSet(Fabric &fab, const Config &cfg, const std::string &dir, const util::CardSpans &mlp_columns, int m_max)
+    : fab_(fab), layers_(cfg.layers), m_max_(m_max) {
   if (m_max < 1) throw std::invalid_argument("qwen35 lora: m_max >= 1");
+  if (mlp_columns.cards != static_cast<int>(fab.size())) throw std::invalid_argument("qwen35 lora: one span of MLP columns per card of the fabric");
   const model::Adapter adapter = model::Adapter::open(dir, cfg.prefix + "layers.");
-  plan_ = lora_plan(cfg, adapter, static_cast<int>(fab.size()));
+  plan_ = lora_plan(cfg, adapter, mlp_columns);
   name_ = adapter.name(), base_model_ = adapter.base_model();
   const int C = plan_.cards, r = plan_.rank, r16 = plan_.rank16;
 
@@ -105,8 +107,9 @@ LoraSet::LoraSet(Fabric &fab, const Config &cfg, const std::string &dir, int m_m
       const std::vector<uint16_t> b = pad2(rows_slice(adapter.read_bf16(*p.b), r, p.b_row0, p.out), p.out, r, p.out, r16);
       for (int c = 0; c < C; ++c) {
         // by rows: A whole, B the card's output rows; by columns: A the card's input columns, B whole
-        const std::vector<uint16_t> a_card = p.by_rows ? a : cols_slice(a, r16, p.in, c * p.k, p.k);
-        const std::vector<uint16_t> b_card = p.by_rows ? rows_slice(b, r16, c * p.n, p.n) : b;
+        const int start = plan_.slice_start(p, c);
+        const std::vector<uint16_t> a_card = p.by_rows ? a : cols_slice(a, r16, p.in, start, p.k);
+        const std::vector<uint16_t> b_card = p.by_rows ? rows_slice(b, r16, start, p.n) : b;
         uint8_t *h = host[static_cast<size_t>(c)].data();
         kernels::pack_dense_bf16(a_card.data(), r16, p.k, reinterpret_cast<uint16_t *>(h + spans[i].a));
         kernels::pack_dense_bf16(b_card.data(), p.n, r16, reinterpret_cast<uint16_t *>(h + spans[i].b));

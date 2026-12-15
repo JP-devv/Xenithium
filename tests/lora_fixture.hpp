@@ -18,6 +18,7 @@
 
 #include "xenithium/arch/qwen35/arch.hpp"
 #include "xenithium/kernels/pack.hpp"
+#include "xenithium/util/card_spans.hpp"
 
 namespace lora_fixture {
 
@@ -81,6 +82,12 @@ struct Geom {
     return c;
   }
 };
+
+// The equal split of the MLP's intermediate columns, as a load hands it to the adapter's placement (in single columns:
+// the placement itself refuses a slice that is not whole 16-column tiles).
+inline xenithium::util::CardSpans even_mlp_columns(const xenithium::arch::qwen35::Config &cfg, int cards) {
+  return xenithium::util::even_card_spans(cfg.inter, 1, cards);
+}
 
 struct Mod {
   const char *path;  // inside its layer: "self_attn.q_proj"

@@ -35,8 +35,11 @@ constexpr std::array<SlotName, 11> kSlots = {{{"self_attn.q_proj", LoraSlot::q},
 
 [[noreturn]] void fail(const model::TensorInfo &t, const std::string &what) { throw std::runtime_error("lora adapter: " + t.name + ": " + what); }
 
-// The slot's base Linear and where its delta starts in a card's target row.
-LoraPlacement place(const Config &cfg, LoraSlot slot, int cards) {
+bool mlp_slot(LoraSlot s) { return s == LoraSlot::gate || s == LoraSlot::up || s == LoraSlot::down; }
+
+// The slot's base Linear and where its delta starts in a card's target row. mlp: the MLP's columns on a card (the
+// plan refuses tables whose cards differ, so every card has this many).
+LoraPlacement place(const Config &cfg, LoraSlot slot, int cards, int mlp) {
   const int q_n = cfg.q_heads * (cfg.attn_output_gate ? 2 : 1) * cfg.head_dim;  // query | gate of every head
   const int kv_n = cfg.kv_heads * cfg.head_dim;
   const int lk = cfg.lin_k_heads * cfg.lin_k_dim, lv = cfg.lin_v_heads * cfg.lin_v_dim;  // the GDN's q / k and v sections
@@ -48,7 +51,7 @@ LoraPlacement place(const Config &cfg, LoraSlot slot, int cards) {
     case LoraSlot::v: p.by_rows = true, p.in = cfg.hidden, p.out = kv_n, p.out_off = (q_n + kv_n) / cards; break;
     case LoraSlot::o: p.by_rows = false, p.in = cfg.q_heads * cfg.head_dim, p.out = cfg.hidden, p.out_off = 0; break;
     case LoraSlot::gate: p.by_rows = true, p.in = cfg.hidden, p.out = cfg.inter, p.out_off = 0; break;
-    case LoraSlot::up: p.by_rows = true, p.in = cfg.hidden, p.out = cfg.inter, p.out_off = cfg.inter / cards; break;
+    case LoraSlot::up: p.by_rows = true, p.in = cfg.hidden, p.out = cfg.inter, p.out_off = mlp; break;  // after the card's gate columns
     case LoraSlot::down: p.by_rows = false, p.in = cfg.inter, p.out = cfg.hidden, p.out_off = 0; break;
     // the card's GDN projection row is [q | k | v | z] of its heads: each section starts at its share of the ones before
     case LoraSlot::gdn_q: p.by_rows = true, p.in = cfg.hidden, p.out = lk, p.out_off = 0, p.b_row0 = 0; break;
@@ -60,6 +63,7 @@ LoraPlacement place(const Config &cfg, LoraSlot slot, int cards) {
   }
   p.k = p.by_rows ? p.in : p.in / cards;
   p.n = p.by_rows ? p.out / cards : p.out;
+  if (mlp_slot(slot)) (p.by_rows ? p.n : p.k) = mlp;  // the MLP is cut by its columns' table, not by the card count
   return p;
 }
 
@@ -100,10 +104,18 @@ size_t LoraPlan::scratch_bytes(int m_max) const {
   return rows * rank16 * (4 + 2) + rows * n_max() * 4;
 }
 
-LoraPlan lora_plan(const Config &cfg, const model::Adapter &adapter, int cards) {
-  if (cards < 1) throw std::invalid_argument("lora_plan: cards >= 1");
+int LoraPlan::slice_start(const LoraPlacement &p, int card) const {
+  if (mlp_slot(p.slot)) return static_cast<int>(util::card_range(mlp_columns, card).begin);
+  return card * (p.by_rows ? p.n : p.k);
+}
+
+LoraPlan lora_plan(const Config &cfg, const model::Adapter &adapter, const util::CardSpans &mlp_columns) {
+  const int cards = mlp_columns.cards;
+  if (cards < 1) throw std::invalid_argument("lora_plan: the MLP's columns per card (one span per card of the load)");
+  const int mlp = static_cast<int>(util::card_range(mlp_columns, 0).size());
   LoraPlan plan;
   plan.cards = cards;
+  plan.mlp_columns = mlp_columns;
   plan.rank = adapter.rank();
   plan.rank16 = (adapter.rank() + kTile - 1) / kTile * kTile;
   plan.scale = adapter.scale();
@@ -119,15 +131,24 @@ LoraPlan lora_plan(const Config &cfg, const model::Adapter &adapter, int cards) 
     if (gdn_slot(name->slot) && (full || cfg.lin_v_heads < 1))
       fail(*t.a, "layer " + std::to_string(t.layer) + " is not a Gated DeltaNet layer (it has no " + t.module + ")");
     // in_proj_qkv: one A / B pair, placed as its q | k | v sections (B holds all three: 2 key widths + the value width)
-    const LoraPlacement named = place(cfg, name->slot, cards);
+    const LoraPlacement named = place(cfg, name->slot, cards, mlp);
+    // A placement is one shape for every card (LoraPlacement's n, k and out_off): an MLP target needs the cards'
+    // columns alike.
+    if (mlp_slot(name->slot) && !util::card_spans_alike(mlp_columns)) {
+      std::string counts;
+      for (int c = 0; c < cards; ++c) counts += (c ? ":" : "") + std::to_string(mlp_columns[c].len);
+      fail(*t.a, "the MLP's columns per card are " + counts + ", and an adapter's " + t.module +
+                     " slice is placed with one shape on every card; load the adapter with the MLP split evenly");
+    }
     const int b_out = name->slot == LoraSlot::gdn_q ? cfg.lin_qkv() : named.out;
     if (t.a->dim(1) != named.in) fail(*t.a, "has " + std::to_string(t.a->dim(1)) + " input columns, the base " + t.module + " has " + std::to_string(named.in));
     if (t.b->dim(0) != b_out) fail(*t.b, "has " + std::to_string(t.b->dim(0)) + " output rows, the base " + t.module + " has " + std::to_string(b_out));
     for (const LoraSlot slot : placed_slots(name->slot)) {
-      LoraPlacement p = place(cfg, slot, cards);
+      LoraPlacement p = place(cfg, slot, cards, mlp);
       p.layer = t.layer, p.a = t.a, p.b = t.b;
       // a merged slot splits by value head (no GEMM tile); an applied one in whole 16-column tiles
-      if ((p.by_rows ? p.out : p.in) % cards || (!p.merged && (p.k % kTile || p.n % kTile)))
+      const bool divides = mlp_slot(slot) ? util::card_spans_tile(mlp_columns, cfg.inter, 1) : (p.by_rows ? p.out : p.in) % cards == 0;
+      if (!divides || (!p.merged && (p.k % kTile || p.n % kTile)))
         fail(*t.a, "its slice on " + std::to_string(cards) + " card(s) is not a whole number of " + (p.merged ? "value heads" : "16-column tiles"));
       plan.at.push_back(p);
     }

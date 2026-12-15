@@ -97,8 +97,19 @@ serve::Options resolve(serve::Options o, std::string_view arch_id) {
   return o;
 }
 
-ModelOptions model_options(const serve::Options &o, bool flint) {
+// The runtime's Config of a checkpoint of any arch this runtime serves.
+Config runtime_config(const model::ModelConfig &cfg, std::string_view arch_id) {
+  return arch_id == "llama" ? arch::llama::parse_config(cfg) : arch_id == "flint" ? arch::flint::runtime_config(cfg) : Config::parse(cfg);
+}
+
+// The dense MLP's intermediate columns per card of a start (ModelOptions::mlp_columns): the one place a start's split
+// of the MLP is decided, for the memory plan and the load alike. Every start takes the equal split: the settings
+// profile answers a --tp-split other than `even` with a refusal before a start gets here.
+util::CardSpans mlp_columns_for(const Config &c, int cards) { return mlp_even_columns(c, cards); }
+
+ModelOptions model_options(const serve::Options &o, bool flint, const Config &c) {
   ModelOptions mo;
+  mo.mlp_columns = mlp_columns_for(c, cards_of(o));
   mo.slots = o.slots;
   mo.step_rows = o.step_rows_or(32);  // 32 = the default (the model runs llama / flint at 8)
   mo.context = o.context;
@@ -187,12 +198,12 @@ struct LoraVram {
   double weights_gib = 0;  // the packed A / B
   double scratch_gib = 0;  // the deltas' scratch
 };
-LoraVram lora_vram(const serve::Options &o, const Config &c, int cards, int chunk) {
+LoraVram lora_vram(const serve::Options &o, const Config &c, const util::CardSpans &mlp_columns, int chunk) {
   if (o.lora.empty()) return {};
   constexpr double G = 1073741824.0;
   try {
     const model::Adapter adapter = model::Adapter::open(o.lora, c.prefix + "layers.");
-    const LoraPlan p = lora_plan(c, adapter, cards);
+    const LoraPlan p = lora_plan(c, adapter, mlp_columns);
     // (the MLP's unfused gate | up rows the adapter needs: model_vram, Mlp::rows_bytes_of)
     return {static_cast<double>(p.weight_bytes()) / G, static_cast<double>(p.scratch_bytes(chunk)) / G};
   } catch (const std::runtime_error &e) {
@@ -212,7 +223,7 @@ memory::Demand demand_of(const serve::Options &opt, const model::ModelConfig &cf
   const double half = 2.0 / C;  // what splits over the cards by head or row: a TP2 card holds half of it
   const auto ck = model::Checkpoint::open(o.model_dir);
   const auto arch = model::open_arch(cfg);
-  const Config c = llama ? arch::llama::parse_config(cfg) : flint ? arch::flint::runtime_config(cfg) : Config::parse(cfg);
+  const Config c = runtime_config(cfg, arch_id);
   model::DeployParams p;
   p.cards = C, p.context = o.context, p.seqs = o.slots, p.kv_bytes = o.kv == "bf16" ? 2 : 1, p.kv_v4 = o.kv == "int8-v4";
   const model::Budget b = arch->budget(ck, p);
@@ -242,7 +253,7 @@ memory::Demand demand_of(const serve::Options &opt, const model::ModelConfig &cf
   } m;
   // the weights as the load reads them: the dense store's plan sized from the checkpoint's tensors, and arch flint's
   // MoE blobs (every routed expert resident)
-  const ModelOptions mo = model_options(o, flint);
+  const ModelOptions mo = model_options(o, flint, c);
   const std::vector<size_t> dense_bytes = load::dense_card_bytes(ck, dense_plan_of(ck, *arch, mo), C);
   m.weights_gib = static_cast<double>(*std::ranges::max_element(dense_bytes)) / G;
   if (flint) m.weights_gib += static_cast<double>(std::ranges::count(c.moe, true)) * arch::flint::moe_layer_card_bytes(c, C) / G;
@@ -300,7 +311,7 @@ memory::Demand demand_of(const serve::Options &opt, const model::ModelConfig &cf
   const double first_use = target_unsized.first_use_gib;
   const serve::VisionPlan vp = serve::vision_plan(o, cfg, C);
   if (vp.on) m.scratch_gib += vp.max_gib();
-  const LoraVram lora = lora_vram(o, c, C, chunk);
+  const LoraVram lora = lora_vram(o, c, mo.mlp_columns, chunk);
   m.weights_gib += lora.weights_gib, m.scratch_gib += lora.scratch_gib;
   // arch flint: the sliding layers' rings, apart from the pool's pages (Model::ring_bytes_of)
   const double rings = flint ? static_cast<double>(sliding_ring_bytes(c, mo, C)) : 0.0;
@@ -353,9 +364,10 @@ class Backend final : public serve::Backend {
   Backend(const serve::Options &opt, const model::ModelConfig &cfg, std::string_view arch_id) : o_(resolve(opt, arch_id)), arch_(arch_id) {
     const bool flint = arch_id == "flint";
     const serve::VisionPlan vp = serve::vision_plan(o_, cfg, cards_of(o_));
-    ModelOptions mo = model_options(o_, flint);
+    const Config c = runtime_config(cfg, arch_id);
+    ModelOptions mo = model_options(o_, flint, c);
     if (!o_.lora.empty())  // a bad adapter ends the start here (exit 2), before the cards are opened
-      lora_vram(o_, arch_id == "llama" ? arch::llama::parse_config(cfg) : Config::parse(cfg), cards_of(o_), mo.prefill_chunk);
+      lora_vram(o_, c, mo.mlp_columns, mo.prefill_chunk);
     loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
     fab_ = std::make_unique<Fabric>(*loader_, serve::cards_for(*loader_, o_.tp, o_.card, arch_id, true), false);  // no queue profiling
     mo.loader = loader_.get();

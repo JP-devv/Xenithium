@@ -98,6 +98,52 @@ namespace card_spans_detail {
   return out;
 }
 
+// The equal split of `size` over `cards` cards in pieces of `piece`: card_spans with every weight alike.
+[[nodiscard]] constexpr CardSpans even_card_spans(int size, int piece, int cards) {
+  if (cards < 1 || cards > kCardSpansMax) throw std::invalid_argument("even_card_spans: 1 to 4 cards");
+  constexpr std::array<uint32_t, kCardSpansMax> alike{1, 1, 1, 1};
+  return card_spans(size, piece, 0, std::span<const uint32_t>(alike.data(), static_cast<size_t>(cards)));
+}
+
+// A card's part [begin, end) of the dimension its spans divide. Every reader of a divided dimension (a loader's rows
+// and columns, a kernel shape's width, a row or column offset) takes it from here.
+struct CardRange {
+  int64_t begin = 0, end = 0;
+  [[nodiscard]] constexpr int64_t size() const { return end - begin; }
+  constexpr bool operator==(const CardRange &) const = default;
+};
+[[nodiscard]] constexpr CardRange card_range(const CardSpans &spans, int card) {
+  if (card < 0 || card >= spans.cards) throw std::invalid_argument("card_range: a card outside the spans");
+  return {.begin = spans[card].start, .end = spans[card].end()};
+}
+
+// Whether the spans cut [0, size) into one part per card, in card order, with no gap or overlap, each a whole
+// number of `piece` and none empty.
+[[nodiscard]] constexpr bool card_spans_tile(const CardSpans &spans, int64_t size, int piece) {
+  if (spans.cards < 1 || spans.cards > kCardSpansMax || piece < 1) return false;
+  int64_t next = 0;
+  for (int c = 0; c < spans.cards; ++c) {
+    if (spans[c].start != next || spans[c].len < 1 || spans[c].len % piece != 0) return false;
+    next = spans[c].end();
+  }
+  return next == size;
+}
+
+// Whether every card holds the same length (the equal split of a size that divides by the cards).
+[[nodiscard]] constexpr bool card_spans_alike(const CardSpans &spans) {
+  for (int c = 1; c < spans.cards; ++c)
+    if (spans[c].len != spans[0].len) return false;
+  return true;
+}
+
+// The longest span of the table (what a buffer shared by the cards' shapes is sized for).
+[[nodiscard]] constexpr int widest_card_span(const CardSpans &spans) {
+  int widest = 0;
+  for (int c = 0; c < spans.cards; ++c)
+    if (spans[c].len > widest) widest = spans[c].len;
+  return widest;
+}
+
 namespace card_spans_detail {
 
 inline constexpr uint32_t kEqualPair[] = {1, 1};
@@ -119,6 +165,18 @@ static_assert(card_spans(4, 1, 0, kThreeToFive) == CardSpans{.of = {{{0, 2}, {2,
 // The minimum holds against the weights (128 at 9 : 1 would be 115 : 13).
 static_assert(card_spans(128, 1, 32, kNineToOne) == CardSpans{.of = {{{0, 96}, {96, 32}}}, .cards = 2});
 static_assert(card_spans(128, 64, 1, kNineToOne) == CardSpans{.of = {{{0, 64}, {64, 64}}}, .cards = 2});
+// The equal split by name, a card's range of it, and what tiles: 17,408 columns in 128-column groups.
+static_assert(even_card_spans(17408, 128, 2) == CardSpans{.of = {{{0, 8704}, {8704, 8704}}}, .cards = 2});
+static_assert(even_card_spans(17408, 128, 1) == CardSpans{.of = {{{0, 17408}}}, .cards = 1});
+static_assert(card_range(even_card_spans(17408, 128, 2), 1) == CardRange{8704, 17408});
+inline constexpr CardSpans kWideNarrow{.of = {{{0, 10752}, {10752, 6656}}}, .cards = 2};
+static_assert(card_range(kWideNarrow, 1).size() == 6656 && widest_card_span(kWideNarrow) == 10752);
+static_assert(card_spans_tile(kWideNarrow, 17408, 128) && !card_spans_alike(kWideNarrow));
+static_assert(card_spans_alike(even_card_spans(17408, 128, 2)));
+static_assert(!card_spans_tile(kWideNarrow, 17408, 256 * 128));  // 6,656 is not a whole piece
+static_assert(!card_spans_tile(CardSpans{.of = {{{0, 10752}, {8704, 6656}}}, .cards = 2}, 17408, 128));  // an overlap
+static_assert(!card_spans_tile(CardSpans{.of = {{{0, 8704}, {8704, 8576}}}, .cards = 2}, 17408, 128));  // short of the end
+static_assert(!card_spans_tile(CardSpans{}, 17408, 128));  // no table
 
 }  // namespace card_spans_detail
 
