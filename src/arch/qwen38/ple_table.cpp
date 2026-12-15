@@ -149,6 +149,20 @@ float half_to_float(uint16_t h) {
 }
 }  // namespace
 
+void ple_int4_row_dequant(const uint8_t *row, int dim, uint16_t *emb) {
+  for (int g = 0; g < dim / quant::kPleInt4Group; ++g) {
+    uint16_t h;
+    std::memcpy(&h, row + dim / 2 + g * 2, 2);
+    const float d = half_to_float(h);
+    for (int i = g * quant::kPleInt4Group; i < (g + 1) * quant::kPleInt4Group; ++i) {
+      const float v = static_cast<float>(static_cast<int>((row[i >> 1] >> ((i & 1) * 4)) & 15u) - 8) * d;
+      uint32_t u;
+      std::memcpy(&u, &v, 4);
+      emb[i] = static_cast<uint16_t>((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+    }
+  }
+}
+
 void PleTable::dequant(const uint8_t *codes, int n, uint16_t *emb) const {
   const size_t rows = static_cast<size_t>(n) * L_.heads, hd = static_cast<size_t>(head_dim_);
   if (fmt_ == Format::fp8) {
@@ -156,22 +170,7 @@ void PleTable::dequant(const uint8_t *codes, int n, uint16_t *emb) const {
   } else if (fmt_ == Format::bf16) {
     std::memcpy(emb, codes, rows * hd * 2);
   } else if (fmt_ == Format::int4_rows) {
-    // int4 rows: bf16((c - 8) * d), d the group's fp16 scale; round to nearest even like the int8 rows
-    for (size_t r = 0; r < rows; ++r) {
-      const uint8_t *row = codes + r * row_bytes_;
-      for (size_t g = 0; g < hd / quant::kPleInt4Group; ++g) {
-        uint16_t h;
-        std::memcpy(&h, row + hd / 2 + g * 2, 2);
-        const float d = half_to_float(h);
-        for (size_t j = 0; j < static_cast<size_t>(quant::kPleInt4Group); ++j) {
-          const size_t i = g * quant::kPleInt4Group + j;
-          const float v = static_cast<float>(static_cast<int>((row[i >> 1] >> ((i & 1) * 4)) & 15u) - 8) * d;
-          uint32_t u;
-          std::memcpy(&u, &v, 4);
-          emb[r * hd + i] = static_cast<uint16_t>((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
-        }
-      }
-    }
+    for (size_t r = 0; r < rows; ++r) ple_int4_row_dequant(codes + r * row_bytes_, head_dim_, emb + r * hd);
   } else {
     // int8 rows: bf16(q * s), round to nearest even (the bake's reference rounding)
     for (size_t r = 0; r < rows; ++r) {

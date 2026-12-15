@@ -82,4 +82,8 @@ class PleTable {
 // The table's tensor names: "<layer>.ple.ple_embedding.ngram_embedding.shard_<i>.weight".
 std::string ple_prefix(int layer);
 
+// One int4 row (quant::ple_int4_rows: dim / 2 bytes of 4-bit codes, then an fp16 scale d per 32) -> dim bf16 bits:
+// bf16((c - 8) * d), round to nearest even.
+void ple_int4_row_dequant(const uint8_t *row, int dim, uint16_t *emb);
+
 }  // namespace xenithium::arch::qwen38
