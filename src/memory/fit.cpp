@@ -4,7 +4,11 @@
 #include <algorithm>
 #include <cmath>
 #include <format>
+#include <limits>
+#include <span>
+#include <vector>
 
+#include "xenithium/memory/card_fit.hpp"
 #include "xenithium/memory/largest_fitting.hpp"
 #include "xenithium/memory/pool_after_experts.hpp"
 #include "xenithium/settings/rule.hpp"
@@ -109,20 +113,26 @@ bool fit_pool(const Demand &d, double card_gib, Plan &p) {
 }
 
 // The pool of a MoE load that sizes it before its hot experts (memory::pool_after_experts): its least while experts
-// stay cold, else what every routed expert and the step graphs leave, at most every slot at the max context.
-bool fit_pool_after_experts(const Demand &d, double card_gib, Plan &p) {
+// stay cold, else what every routed expert and the step graphs leave, at most every slot at the max context. Each card
+// holds its own bytes of every expert, so the pages beside them are the least over the cards (free_gib: card_free_gib).
+bool fit_pool_after_experts(const Demand &d, double card_gib, std::span<const double> free_gib, Plan &p) {
   const KvDemand &kv = d.kv;
   const double page = kv.bytes_per_token * static_cast<double>(kv.page_tokens);
   const int64_t one_context = pages_of(d.context, kv.page_tokens), all_pages = static_cast<int64_t>(d.slots) * one_context;
-  const double experts = d.experts ? static_cast<double>(d.experts->total) * d.experts->card_bytes_each : 0.0;
   const double fixed_gib = d.card.weights_gib + d.card.state_gib + p.runtime_gib;
-  const double beside_experts = (card_gib - fixed_gib) * kGiB - experts, beside_graphs = beside_experts - kv.grown_keep_gib * kGiB;
   const auto pages_in = [&](double bytes) { return bytes > 0 ? static_cast<int64_t>(bytes / page) : int64_t{0}; };
+  int64_t beside_experts_pages = std::numeric_limits<int64_t>::max(), beside_graphs_pages = beside_experts_pages;
+  for (size_t c = 0; c < free_gib.size(); ++c) {
+    const double experts = d.experts ? static_cast<double>(d.experts->total) * d.experts->card_bytes(static_cast<int>(c)) : 0.0;
+    const double beside_experts = (free_gib[c] - fixed_gib) * kGiB - experts, beside_graphs = beside_experts - kv.grown_keep_gib * kGiB;
+    beside_experts_pages = std::min(beside_experts_pages, pages_in(beside_experts));
+    beside_graphs_pages = std::min(beside_graphs_pages, pages_in(beside_graphs));
+  }
   const PoolAfterExpertsPages pool = pool_after_experts({.least_pages = std::min(pages_of(kv.least_tokens, kv.page_tokens), all_pages),
                                                          .one_context_pages = one_context,
                                                          .all_pages = all_pages,
-                                                         .beside_experts_pages = pages_in(beside_experts),
-                                                         .beside_graphs_pages = pages_in(beside_graphs)});
+                                                         .beside_experts_pages = beside_experts_pages,
+                                                         .beside_graphs_pages = beside_graphs_pages});
   const int64_t pages = pool.pages;
   if (pool.keeps_graph_room) {
     p.runtime_gib += kv.grown_keep_gib;  // the bound-bucket graphs then take it (it shows in the VRAM total)
@@ -143,25 +153,33 @@ bool fit_pool_after_experts(const Demand &d, double card_gib, Plan &p) {
   return true;
 }
 
-// The hot experts: what the card holds after everything else (their keep too, unless the pool's graph room holds it),
-// at most every expert; a pinned count is cut to it. Once some stay cold the load sets blobs aside for them first, out
-// of the same room, sized by how many stay cold before it (ExpertDemand::cold_set_aside).
-void fit_experts(const Demand &d, double card_gib, Plan &p) {
+// The hot experts: what the cards hold after everything else (their keep too, unless the pool's graph room holds it),
+// at most every expert; a pinned count is cut to it. Each card holds its own bytes of every hot expert, so the count is
+// the least over the cards of (the card's room / its bytes of one expert): memory::pieces_every_card_holds, the load's
+// own rule. Once some stay cold the load sets blobs aside for them first, out of the same room on every card, sized by
+// how many stay cold before it (ExpertDemand::cold_set_aside). hot_gib and the set-aside in runtime_gib are the
+// tightest card's.
+void fit_experts(const Demand &d, std::span<const double> free_gib, Plan &p) {
   if (!d.experts) return;
   const ExpertDemand &e = *d.experts;
   if (!p.pool_keeps_graph_room) p.runtime_gib += e.keep_gib;  // (it shows in the VRAM total)
-  const double room = (card_gib - d.card.weights_gib - p.kv_gib - d.card.state_gib - p.runtime_gib) * kGiB;
-  const auto fit_in = [&](double bytes) { return std::clamp<int64_t>(static_cast<int64_t>(std::max(0.0, bytes) / e.card_bytes_each), 0, e.total); };
-  int64_t fit = fit_in(room);
+  std::vector<CardRoom> rooms;
+  for (size_t c = 0; c < free_gib.size(); ++c)
+    rooms.push_back({.room_bytes = (free_gib[c] - d.card.weights_gib - p.kv_gib - d.card.state_gib - p.runtime_gib) * kGiB,
+                     .bytes_each = e.card_bytes(static_cast<int>(c))});
+  int64_t fit = pieces_every_card_holds(rooms, e.total);
   const int64_t hot_before = e.pinned_hot ? std::min(*e.pinned_hot, fit) : fit;
   if (hot_before < e.total && e.cold_set_aside) {
-    const double aside = static_cast<double>(e.cold_set_aside(e.total - hot_before)) * e.card_bytes_each;
-    fit = fit_in(room - aside);
-    p.runtime_gib += aside / kGiB;  // (it shows in the VRAM total)
+    for (size_t c = 0; c < rooms.size(); ++c) {
+      const double aside = static_cast<double>(e.cold_set_aside(e.total - hot_before, static_cast<int>(c))) * rooms[c].bytes_each;
+      rooms[c].room_bytes -= aside;
+      if (static_cast<int>(c) == p.tight_card) p.runtime_gib += aside / kGiB;  // (it shows in the VRAM total)
+    }
+    fit = pieces_every_card_holds(rooms, e.total);
   }
   p.hot_fit = fit;
   p.hot_experts = e.pinned_hot ? std::min(*e.pinned_hot, fit) : fit;
-  p.hot_gib = static_cast<double>(p.hot_experts) * e.card_bytes_each / kGiB;
+  p.hot_gib = static_cast<double>(p.hot_experts) * p.expert_card_bytes() / kGiB;
   p.cold_gib = static_cast<double>(e.total - p.hot_experts) * e.host_bytes_each / kGiB;
   if (e.pinned_hot && *e.pinned_hot > fit && fit < e.total)
     p.findings.push_back(finding(st::EngineRule::hot_cut, st::Severity::warning,
@@ -269,12 +287,31 @@ const settings::Finding *Plan::vram_refusal() const {
   return it == findings.end() ? nullptr : &*it;
 }
 
+namespace {
+
+// The free VRAM of each of the demand's cards, in the server's card order: the reading's own figures when it lists
+// exactly those cards, else the tightest card's for every card (no reading: the plan then sizes every card alike).
+std::vector<double> card_free_gib(const Demand &d, const Available &a) {
+  const size_t cards = static_cast<size_t>(std::max(1, d.cards));
+  if (a.cards.size() != cards) return std::vector<double>(cards, a.tightest_free_gib());
+  std::vector<double> free_gib;
+  for (const CardMemory &c : a.cards) free_gib.push_back(c.free_gib);
+  return free_gib;
+}
+
+}  // namespace
+
 Plan fit(const Demand &d, const Available &a) {
-  Plan p{.demand = d, .available = a, .card_gib = a.tightest_free_gib(), .runtime_gib = d.card.runtime_gib + d.card.reserve_gib};
+  const std::vector<double> free_gib = card_free_gib(d, a);
+  Plan p{.demand = d,
+         .available = a,
+         .card_gib = a.tightest_free_gib(),
+         .tight_card = static_cast<int>(std::ranges::min_element(free_gib) - free_gib.begin()),
+         .runtime_gib = d.card.runtime_gib + d.card.reserve_gib};
   note_busy_cards(p);
   note_unlike_cards(p);
-  const bool pool_ok = d.kv.sizing == PoolSizing::after_experts ? fit_pool_after_experts(d, p.card_gib, p) : fit_pool(d, p.card_gib, p);
-  if (pool_ok) fit_experts(d, p.card_gib, p);
+  const bool pool_ok = d.kv.sizing == PoolSizing::after_experts ? fit_pool_after_experts(d, p.card_gib, free_gib, p) : fit_pool(d, p.card_gib, p);
+  if (pool_ok) fit_experts(d, free_gib, p);
   else if (d.experts) p.cold_gib = static_cast<double>(d.experts->total) * d.experts->host_bytes_each / kGiB;  // none placed: all cold
   fit_host(d, p);
   return p;

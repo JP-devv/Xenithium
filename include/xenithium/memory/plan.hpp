@@ -22,6 +22,9 @@ struct Plan {
   Demand demand{};
   Available available{};
   double card_gib = 0;      // the VRAM the plan fills on each card: the tightest card's free memory
+  // The tightest card (the least free VRAM, the first of equals; 0 without a reading): the per-card figures below
+  // (hot_gib, runtime_gib with the cold experts' set-aside, vram_used_gib) are this card's, in its own expert bytes.
+  int tight_card = 0;
   int64_t kv_tokens = 0;    // the KV pool, over all slots
   double kv_gib = 0;        // per card, with the rings
   double runtime_gib = 0;   // the runtime, the reserve and what a grown pool keeps free (the plan's "scratch")
@@ -35,6 +38,8 @@ struct Plan {
 
   [[nodiscard]] double vram_used_gib() const;  // per card
   [[nodiscard]] int64_t experts_total() const { return demand.experts ? demand.experts->total : 0; }  // 0 = no hot / cold split
+  // One hot expert's bytes on the tightest card (0 without routed experts): what the per-card expert figures count in.
+  [[nodiscard]] double expert_card_bytes() const { return demand.experts ? demand.experts->card_bytes(tight_card) : 0.0; }
   [[nodiscard]] double pinned_gib() const;     // host RAM pinned for the process's life: cold experts, embedding, prefix cache
   // Host RAM the pinned set may use: free now less the process's other RAM, the system's share and the load's peak.
   [[nodiscard]] double host_room_gib() const;

@@ -18,6 +18,7 @@
 //     lower expert id. Within a layer the hot blobs sit in ascending expert id.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <future>
@@ -40,7 +41,7 @@ struct ExpertStoreOptions {
   const std::vector<double> *rank = nullptr;  // routing counts [layer][expert]; null = even split
   // Prepacked TP blobs (xenithium-bake): <dir>/experts-LNN.tp2, per layer card 0's
   // [experts][tp stride] then card 1's, read as they are instead of read + packed from the GPTQ
-  // tensors. TP over 2 cards only; empty = pack at load.
+  // tensors. Two cards' equal halves only (prepacked_experts_fit: load() refuses other spans); empty = pack at load.
   std::string native_dir;
 };
 
@@ -80,7 +81,10 @@ class ExpertStore {
   int cards() const { return cards_; }
   int per_card() const { return per_card_; }      // blobs each card holds per layer (EP: owned experts; TP: all)
   bool tp() const { return tp_; }
-  size_t stride() const { return stride_; }       // bytes per blob on a card
+  // Bytes per blob on `card` (expert_card_strides): the cards' blobs differ in size when their spans do, so whoever
+  // allocates, addresses, copies or hashes a blob of `card` takes this card's stride.
+  size_t stride(int card) const { return stride_[static_cast<size_t>(card)]; }
+  size_t stride_max() const { return *std::ranges::max_element(stride_); }  // a slot that holds any card's blob
   util::CardSpan span(int card) const { return spans_[card]; }  // tp: the card's span of the expert columns
   int owner(int expert) const { return expert / per_card_; }
   // Number of hot experts of (card, layer).
@@ -98,7 +102,7 @@ class ExpertStore {
   // The pinned host region of (card, layer)'s cold blobs (bytes: its size; null when the layer has none). The live
   // exchange moves blobs within it, never out of it.
   const uint8_t *cold_region(int card, int layer, size_t *bytes) const {
-    if (bytes) *bytes = cold_[idx(card, layer)] ? static_cast<size_t>(per_card_ - hot_[idx(card, layer)]) * stride_ : 0;
+    if (bytes) *bytes = cold_[idx(card, layer)] ? static_cast<size_t>(per_card_ - hot_[idx(card, layer)]) * stride(card) : 0;
     return cold_[idx(card, layer)];
   }
   const ExpertStoreStats &stats() const { return stats_; }
@@ -106,6 +110,10 @@ class ExpertStore {
   // Reads every hot blob back from the cards and compares its hash with the one taken at pack
   // time; cold blobs are re-hashed in host memory. Needs opt.hash. Returns mismatches.
   int64_t verify(int threads = 16) const;
+  // The pack-time hash of expert (layer, e)'s blob on `card` (over the card's stride; under EP the owner's blob,
+  // whatever `card`); nullopt without opt.hash. For checks of a blob's copy somewhere else (lent, staged, fetched,
+  // cached): the copy must hash to this.
+  [[nodiscard]] std::optional<uint64_t> packed_hash(int card, int layer, int expert) const;
 
  private:
   size_t idx(int card, int layer) const { return static_cast<size_t>(card) * layers_ + layer; }
@@ -123,7 +131,7 @@ class ExpertStore {
   bool fp8_ = false;                               // Config::fp8_experts
   std::vector<kernels::MoeBlobLayout> tp_lay_;     // tp, int4 experts: [card] the blob layout of its span
   std::vector<kernels::Fp8ExpertLayout> fp8_lay_;  // tp, FP8 experts: [card] the same
-  size_t stride_ = 0;
+  std::vector<size_t> stride_;                     // [card] bytes per blob (expert_card_strides)
   int cards_ = 0, layers_ = 0, experts_ = 0, per_card_ = 0;
   std::vector<int> hot_;                 // [card][layer] hot count
   std::vector<uint8_t> is_hot_;          // [layer][expert]

@@ -64,7 +64,11 @@ mem::Demand moe(std::optional<int64_t> pinned_hot = std::nullopt) {
           .card = {.weights_gib = 3, .runtime_gib = 4, .reserve_gib = 0.25},
           .kv = {.sizing = mem::PoolSizing::after_experts, .bytes_per_token = 8192, .page_tokens = 64, .least_tokens = 524288, .first_check_keep_gib = 0.25,
                  .grown_keep_gib = 0.5},
-          .experts = mem::ExpertDemand{.total = 24576, .moe_layers = 48, .card_bytes_each = kMiB, .host_bytes_each = 2 * kMiB, .pinned_hot = pinned_hot},
+          .experts = mem::ExpertDemand{.total = 24576,
+                                       .moe_layers = 48,
+                                       .card_bytes_each = {kMiB, kMiB},
+                                       .host_bytes_each = 2 * kMiB,
+                                       .pinned_hot = pinned_hot},
           .host = {.embed_gib = 1, .prefix_gib = 8, .process_gib = 2.5, .keep_gib = 2}};
 }
 
@@ -159,7 +163,7 @@ void test_moe() {
   // before it, one blob each per 10 of them = 349 blobs (1 MiB) out of the hot experts; none while every expert is hot
   mem::Demand aside = moe();
   int64_t asked_cold = -1;
-  aside.experts->cold_set_aside = [&asked_cold](int64_t cold) { return asked_cold = cold, (cold + 9) / 10; };
+  aside.experts->cold_set_aside = [&asked_cold](int64_t cold, int) { return asked_cold = cold, (cold + 9) / 10; };
   const mem::Plan set_aside = mem::fit(aside, idle_cards(2));
   CHECK(asked_cold == 3482 && set_aside.hot_experts == 21094 - 349 && std::fabs(set_aside.runtime_gib - (4.25 + 349 / 1024.0)) < 1e-12,
         "experts cold: the set-aside is sized from the experts cold before it (%lld cold asked, %lld hot)", static_cast<long long>(asked_cold),
@@ -173,6 +177,61 @@ void test_moe() {
   CHECK(mem::pool_after_experts(kHot).pages == 95 && mem::pool_after_experts(kHot).keeps_graph_room, "every expert hot: the graphs' room under the least");
   constexpr mem::PoolAfterExpertsRoom kTiny{.least_pages = 30, .one_context_pages = 25, .all_pages = 400, .beside_experts_pages = 30, .beside_graphs_pages = 20};
   CHECK(mem::pool_after_experts(kTiny).pages == 25 && !mem::pool_after_experts(kTiny).keeps_graph_room, "never under one context");
+}
+
+// Each card holds its own bytes of every hot expert: the count is the least over the cards of (the card's room / its
+// bytes of one expert), each card with its own free memory; the per-card figures are the tightest card's.
+void test_expert_bytes_per_card() {
+  constexpr double kB60IdleGib = 23.85;
+  mem::Available pair = idle_cards(2);  // a larger card and a smaller one
+  pair.cards[1].free_gib = pair.cards[1].idle_free_gib = kB60IdleGib;
+  mem::Available tight_pair = idle_cards(2);  // two of the smaller
+  for (mem::CardMemory &c : tight_pair.cards) c.free_gib = c.idle_free_gib = kB60IdleGib;
+  // one size on both cards: the tightest card bounds the count, as on two cards of its kind (room 12.6 GiB of 1 MiB)
+  const mem::Plan even = mem::fit(moe(), pair), both_tight = mem::fit(moe(), tight_pair);
+  CHECK(even.tight_card == 1 && even.hot_experts == 12902 && even.hot_experts == both_tight.hot_experts && even.hot_gib == both_tight.hot_gib &&
+            even.kv_tokens == both_tight.kv_tokens && even.cold_gib == both_tight.cold_gib && even.runtime_gib == both_tight.runtime_gib,
+        "one expert size on unlike cards: the smaller card's plan (%lld hot, card %d)", static_cast<long long>(even.hot_experts), even.tight_card);
+  // 1.25 MiB each against 1.5 : 1 MiB with the larger part on the larger card (the same host bytes): the smaller card
+  // holds 12.6 GiB / 1.25 MiB = 10,321 or / 1 MiB = 12,902, the larger 20.6 GiB / 1.5 MiB = 14,062
+  auto with_bytes = [](double card0, double card1) {
+    mem::Demand d = moe();
+    d.experts->card_bytes_each = {card0, card1};
+    d.experts->host_bytes_each = card0 + card1;
+    return d;
+  };
+  const mem::Plan halves = mem::fit(with_bytes(1.25 * kMiB, 1.25 * kMiB), pair), wide_on_large = mem::fit(with_bytes(1.5 * kMiB, kMiB), pair);
+  CHECK(halves.hot_experts == 10321 && wide_on_large.hot_experts == 12902 && wide_on_large.hot_fit == 12902,
+        "the larger part on the larger card: the least over the cards (%lld hot against %lld at equal parts)",
+        static_cast<long long>(wide_on_large.hot_experts),
+        static_cast<long long>(halves.hot_experts));
+  CHECK(wide_on_large.expert_card_bytes() == kMiB && std::fabs(wide_on_large.hot_gib - 12902 / 1024.0) < 1e-12 &&
+            std::fabs(wide_on_large.cold_gib - (24576 - 12902) * 2.5 / 1024.0) < 1e-12,
+        "the per-card figures are the tightest card's, in its own expert bytes; a cold expert pins every card's part");
+  // the larger part on the smaller card: that card bounds the count at 12.6 GiB / 1.5 MiB
+  const mem::Plan wide_on_small = mem::fit(with_bytes(kMiB, 1.5 * kMiB), pair);
+  CHECK(wide_on_small.hot_experts == 8601, "the larger part on the smaller card: %lld hot", static_cast<long long>(wide_on_small.hot_experts));
+  // like cards: the card with the larger part bounds the count (20.6 GiB / 1.5 MiB)
+  const mem::Plan like = mem::fit(with_bytes(1.5 * kMiB, kMiB), idle_cards(2));
+  CHECK(like.hot_experts == 14062 && like.tight_card == 0, "like cards: the larger part bounds the count (%lld hot)", static_cast<long long>(like.hot_experts));
+  // the cold experts' set-aside is each card's own blobs out of its own room: 100 blobs of 1.5 MiB on card 0, 200 of
+  // 1 MiB on card 1 -> min(14,062.9 - 100, 12,902.4 - 200) hot, the tightest card's 200 MiB in the runtime
+  mem::Demand aside = with_bytes(1.5 * kMiB, kMiB);
+  aside.experts->cold_set_aside = [](int64_t, int card) { return card == 0 ? int64_t{100} : int64_t{200}; };
+  const mem::Plan set_aside = mem::fit(aside, pair);
+  CHECK(set_aside.hot_experts == 12702 && std::fabs(set_aside.runtime_gib - (4.25 + 200 / 1024.0)) < 1e-12,
+        "the set-aside per card, in the card's own bytes (%lld hot, %.4f GiB runtime)", static_cast<long long>(set_aside.hot_experts), set_aside.runtime_gib);
+  // the auto pool beside every expert: each card's own expert bytes leave it, the least over the cards. 24,576 experts
+  // of 0.5 : 0.25 MiB leave 31.85 - 7.25 - 12 = 12.6 GiB on card 0 and 23.85 - 7.25 - 6 = 10.6 GiB on card 1; the
+  // graphs' 0.5 GiB off the smaller room: 10.1 GiB of 0.5 MiB pages
+  const mem::Plan grown = mem::fit(with_bytes(0.5 * kMiB, 0.25 * kMiB), pair);
+  CHECK(grown.hot_experts == 24576 && grown.pool_keeps_graph_room && grown.kv_tokens == static_cast<int64_t>(10.1 * 2048) * 64,
+        "every expert hot: the pool takes the least room over the cards (%lld tokens)", static_cast<long long>(grown.kv_tokens));
+  // the plan's JSON keeps one expert size, the tightest card's
+  mem::Plan back;
+  CHECK(mem::from_json(mem::to_json(wide_on_large), back) && back.demand.experts->card_bytes_each == std::vector<double>(2, kMiB) &&
+            back.demand.experts->host_bytes_each == 2.5 * kMiB && back.hot_experts == 12902,
+        "the JSON carries the tightest card's expert bytes and every card's pinned bytes");
 }
 
 void test_host() {
@@ -306,6 +365,7 @@ int main() {
   test_dense_pool();
   test_dense_refusals();
   test_moe();
+  test_expert_bytes_per_card();
   test_host();
   test_busy_cards();
   test_unlike_cards();

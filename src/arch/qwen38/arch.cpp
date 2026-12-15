@@ -693,7 +693,9 @@ model::Budget Qwen38::budget(const model::Checkpoint &ck, const model::DeployPar
   b.unique_experts = p.unique_experts > 0
                          ? p.unique_experts
                          : c_.experts * (1.0 - std::pow(1.0 - static_cast<double>(c_.topk) / c_.experts, p.rows * p.seqs));
-  b.expert_step_bytes = b.unique_experts / C * c_.layers * b.expert_bytes;
+  // one card reads its share of every activated expert: the widest card's when the deployment names it
+  const double expert_share = p.expert_share > 0 ? p.expert_share : 1.0 / C;
+  b.expert_step_bytes = b.unique_experts * expert_share * c_.layers * b.expert_bytes;
 
   double resident = 0, step = 0;
   for (const auto &r : b.rows) {

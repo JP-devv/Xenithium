@@ -5,7 +5,12 @@
 // 8, off below kPfFetchAutoMin, at most kPfFetchAutoMax; one card fetches into two buffers, more cards into
 // kPfFetchBufs, and the set-aside counts them. The reads histogram (model.hpp reads_counted, reads_steer_serving) is
 // counted for the ranking or any serving feature, and kept for the serving features when the ranking file fails.
+// The routed experts' spans (ModelOptions::expert_spans): a load under expert TP without the table is refused, the
+// shapes carry the options' table, a card's blob bytes are its own span's in every size function, and the prepacked
+// two-card blobs fit the equal halves only.
 #include <cstdio>
+#include <stdexcept>
+#include <vector>
 
 #include "xenithium/arch/qwen38/model.hpp"
 #include "xenithium/arch/qwen38/runtime_vram.hpp"
@@ -47,6 +52,66 @@ q::ModelOptions auto_fetch(int cold_stage) {
   return o;
 }
 
+// `o` as a backend hands it to a load on `cards` cards: with the arch's table of expert spans (the equal split).
+q::ModelOptions on_cards(q::ModelOptions o, const q::Config &c, int cards) {
+  o.expert_spans = q::expert_spans(c, cards);
+  return o;
+}
+
+// `o` for two cards whose first card takes the expert columns [0, first) and the second the rest.
+q::ModelOptions split_at(q::ModelOptions o, const q::Config &c, int first) {
+  o.expert_spans = {.of = {{{0, first}, {first, c.moe_inter - first}}}, .cards = 2};
+  return o;
+}
+
+template <class Call>
+bool refused(Call &&call) {
+  try {
+    call();
+  } catch (const std::invalid_argument &) {
+    return true;
+  }
+  return false;
+}
+
+// One table of expert spans per load, carried in the options: every shape and size reads it, none resolves its own,
+// and a card's blob bytes follow its own span.
+void test_expert_spans(const q::Config &c, const q::ModelOptions &base) {
+  namespace k = xenithium::kernels;
+  using xenithium::util::CardSpans;
+  const CardSpans halves = q::expert_spans(c, 2);
+  const bool halves_ok = halves == CardSpans{.of = {{{0, 256}, {256, 256}}}, .cards = 2};
+  CHECK(halves_ok, "the arch's resolver gives two cards the equal halves of 512 columns");
+  // no table under expert TP: refused by the shape, the dims' shape and the cold sizes, with nothing resolved for them
+  CHECK(refused([&] { (void)q::moe_shape(c, 2, true); }) && refused([&] { (void)q::model_moe_shape(c, base, 2); }) &&
+            refused([&] { (void)q::cold_bytes(c, base, 2); }),
+        "expert TP without a table of spans is refused");
+  CHECK(refused([&] { (void)q::model_moe_shape(c, on_cards(base, c, 2), 4); }), "a table for two cards is refused on four");
+  q::ModelOptions ep = base;
+  ep.moe_tp = false;
+  CHECK(!refused([&] { (void)q::model_moe_shape(c, ep, 2); }), "EP needs no table");
+  // the shape carries the options' table as it is, equal or not
+  const q::ModelOptions even = on_cards(base, c, 2), uneven = split_at(base, c, 320);
+  CHECK(q::model_moe_shape(c, even, 2).spans == halves && q::model_moe_shape(c, uneven, 2).spans == uneven.expert_spans,
+        "the load's shape holds the options' spans");
+  // a card's blob bytes are its own span's: equal for the halves, the layout's own figure per card otherwise
+  const size_t half = k::moe_tp_stride(c.hidden, c.moe_inter, halves[0]);
+  const std::vector<size_t> even_blob = q::cold_bytes(c, even, 2).blob, uneven_blob = q::cold_bytes(c, uneven, 2).blob;
+  const std::vector<size_t> want_uneven = {k::moe_tp_stride(c.hidden, c.moe_inter, {0, 320}), k::moe_tp_stride(c.hidden, c.moe_inter, {320, 192})};
+  CHECK(even_blob == std::vector<size_t>(2, half), "equal halves: one blob size on both cards (%zu, %zu; the half is %zu)", even_blob[0], even_blob[1], half);
+  CHECK(uneven_blob == want_uneven && uneven_blob[0] > half && uneven_blob[1] < half, "320 : 192 columns: each card's own blob size (%zu, %zu)", uneven_blob[0],
+        uneven_blob[1]);
+  CHECK(q::expert_card_strides(c, q::model_moe_shape(c, uneven, 2)) == want_uneven && q::cold_vram(c, uneven, 2, 100).blob_bytes == want_uneven,
+        "the strides and the plan's set-aside read the same per-card sizes");
+  const std::vector<size_t> whole = q::cold_bytes(c, on_cards(base, c, 1), 1).blob;
+  CHECK(whole.size() == 1 && whole[0] == k::moe_tp_stride(c.hidden, c.moe_inter, {0, c.moe_inter}), "one card: the whole expert's blob");
+  // the prepacked two-card blobs: taken for the equal halves under expert TP only
+  CHECK(q::prepacked_experts_fit(c, true, halves), "the prepacked blobs fit two cards' equal halves");
+  CHECK(!q::prepacked_experts_fit(c, true, uneven.expert_spans) && !q::prepacked_experts_fit(c, false, halves) &&
+            !q::prepacked_experts_fit(c, true, q::expert_spans(c, 1)) && !q::prepacked_experts_fit(c, true, q::expert_spans(c, 4)),
+        "the prepacked blobs fit no other spans, card count or EP");
+}
+
 }  // namespace
 
 int main() {
@@ -73,7 +138,7 @@ int main() {
   q::ModelOptions f = a;
   f.prefill_fetch = 48;
   f.exchange = false;
-  const q::ColdBytes one = q::cold_bytes(c, f, 1), two = q::cold_bytes(c, f, 2);
+  const q::ColdBytes one = q::cold_bytes(c, on_cards(f, c, 1), 1), two = q::cold_bytes(c, on_cards(f, c, 2), 2);
   CHECK(one.fetch_bufs == 2 && two.fetch_bufs == q::kPfFetchBufs, "fetch buffers: %d on one card, %d on two", one.fetch_bufs, two.fetch_bufs);
   CHECK(one.blobs() == 64 + 2 * 48 && two.blobs() == 64 + q::kPfFetchBufs * 48, "the set-aside counts every buffer (%lld, %lld blobs)",
         static_cast<long long>(one.blobs()), static_cast<long long>(two.blobs()));
@@ -94,6 +159,7 @@ int main() {
     s.rank_file.clear();
     CHECK(q::reads_counted(s), "serving feature %d counts the reads without a ranking file", f);
   }
+  test_expert_spans(c, a);
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

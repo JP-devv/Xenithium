@@ -60,7 +60,7 @@ std::string more_fields(const Plan &p) {
   if (const std::optional<ExpertDemand> &e = p.demand.experts) {  // what a front end needs to price moving experts
     o.set("hot_fit", json::Value::integer(p.hot_fit));
     o.set("hot_asked", e->pinned_hot ? json::Value::integer(*e->pinned_hot) : json::Value());
-    o.set("expert_card_bytes", json::Value::real(e->card_bytes_each));
+    o.set("expert_card_bytes", json::Value::real(p.expert_card_bytes()));  // the tightest card's
     o.set("expert_host_bytes", json::Value::real(e->host_bytes_each));
   }
   json::Value findings = json::Value::array();
@@ -123,7 +123,8 @@ bool from_json(std::string_view text, Plan &p) {
     const json::Value *asked = v.get("hot_asked");
     d.experts = ExpertDemand{.total = total,
                              .moe_layers = static_cast<int>(num(v, "moe_layers")),
-                             .card_bytes_each = num(v, "expert_card_bytes"),
+                             // one figure in the JSON (the tightest card's): a plan read back holds it for every card
+                             .card_bytes_each = std::vector<double>(static_cast<size_t>(std::max(1, d.cards)), num(v, "expert_card_bytes")),
                              .host_bytes_each = num(v, "expert_host_bytes"),
                              .pinned_hot = asked && asked->is_number() ? std::optional<int64_t>(static_cast<int64_t>(asked->num)) : std::nullopt};
   }

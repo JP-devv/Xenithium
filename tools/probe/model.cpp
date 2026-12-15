@@ -184,6 +184,7 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
   mo.kv_pool_scramble = g_kv_scramble;
   mo.prefill_cold_stage = g_pf_cold_stage;
   mo.prefill_fetch = g_pf_fetch;
+  mo.expert_cache = g_expert_cache;
   mo.prefill_graphs = g_pf_graphs || g_pf_graph_gate != 0;
   if (g_pf_graph_gate > 0) mo.slots = std::max(mo.slots, 2);  // the gate's script runs two slots (< 0: the timing alone)
   mo.gdn_scan = g_gdn_scan;
@@ -229,6 +230,7 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
   const char *pq = std::getenv("XEN_PROBE_PROFILING");
   // --tp 1 = TP1 on device 0 (pick the card with ZE_AFFINITY_MASK)
   xenithium::Fabric fab(loader, tp_devices("model", true), !(pq && std::string(pq) == "0"));
+  set_q38_expert_spans(mo, model, fab.size());
   q38::Model m(loader, fab, model, mo);
   const auto &ls = m.load_stats();
   const auto &cfg = m.config();
@@ -969,6 +971,16 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
     for (double v : counts) tot += v;
     q38::write_route_counts(routes_out, L, E, counts);
     std::printf("routes: %.0f routes (%.0f row-steps x %d layers x top-%d) -> %s\n", tot, tot / (L * TK), L, TK, routes_out.c_str());
+  }
+  if (verify && m.moe_tp()) {
+    // The copies of cold experts' blobs the runs above left outside the store (lent slots, the prompt stage, the
+    // fetch buffers), and with --expert-cache the cache's slots filled now from the reads so far: each hashed over its
+    // card's own blob bytes against the store's pack-time hash.
+    if (g_expert_cache != 0) std::printf("model: expert cache %s\n", m.expert_cache_start().c_str());
+    const q38::Model::RelocatedBlobs rb = m.verify_relocated_blobs();
+    check(rb.mismatches == 0, "relocated expert blobs verified against their pack-time hashes (per card " + std::to_string(rb.lent) + " lent, " +
+                                  std::to_string(rb.staged) + " staged, " + std::to_string(rb.fetched) + " fetched, " + std::to_string(rb.cached) +
+                                  " cached; " + std::to_string(rb.mismatches) + " differ)");
   }
   return rc;
 }

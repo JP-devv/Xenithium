@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <functional>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 
 #include <sycl/ext/intel/esimd.hpp>
 
@@ -21,6 +23,15 @@ namespace xmx = esimd::xmx;
 using bf16 = moe_bf16;
 
 constexpr int kW = 16;
+
+// Why a block kernel cannot run this card's span of the expert columns: the span, what the kernel takes, what to do.
+std::string blk_refusal(std::string_view who, const MoeShape &s, std::string_view takes, std::string_view fix) {
+  return std::string(who) + ": this card holds " + std::to_string(s.inter_local()) + " expert columns (from column " + std::to_string(s.inter_start()) +
+         "); the block kernels take " + std::string(takes) + ": " + std::string(fix);
+}
+constexpr std::string_view kBlkFixSegments = "run the segment kernels (no block list)";
+constexpr std::string_view kBlk8Takes = "160, 256, 320 or 512 columns per card";
+constexpr std::string_view kBlk8Fix = "give every card one of those spans, or run the prompt path's W4A16 MoE on the segment kernels";
 constexpr int kGroup = 128;
 constexpr int kSeg = kMoeSegRows;
 
@@ -356,7 +367,7 @@ sycl::event gate_up_blk_ti(sycl::queue &q, const MoeShape &s, int max_blks, cons
     case 16: return two ? gate_up_blk<16, BIAS, 2>(q, s, max_blks, x, w, sc) : gate_up_blk<16, BIAS, 1>(q, s, max_blks, x, w, sc);
     case 20: return two ? gate_up_blk<20, BIAS, 2>(q, s, max_blks, x, w, sc) : gate_up_blk<20, BIAS, 1>(q, s, max_blks, x, w, sc);
     case 32: return two ? gate_up_blk<32, BIAS, 2>(q, s, max_blks, x, w, sc) : gate_up_blk<32, BIAS, 1>(q, s, max_blks, x, w, sc);
-    default: throw std::invalid_argument("moe_rows_gate_up_blk: tile pairs per card");
+    default: throw std::invalid_argument(blk_refusal("moe_rows_gate_up_blk", s, "128, 160, 256, 320 or 512 columns per card", kBlkFixSegments));
   }
 }
 
@@ -792,7 +803,7 @@ sycl::event moe_rows_down_blk(sycl::queue &q, const MoeShape &s, int max_blks, c
   if (PK == 32 && NP <= 5) return down_blk<32, 5>(q, s, max_blks, w, sc);
   if (PK == 64 && NP <= 5) return down_blk<64, 5>(q, s, max_blks, w, sc);
   if (PK == 64 && NP <= 10) return down_blk<64, 10>(q, s, max_blks, w, sc);
-  throw std::invalid_argument("moe_rows_down_blk: k pieces per card");
+  throw std::invalid_argument(blk_refusal("moe_rows_down_blk", s, "up to 5 pieces of 32 columns or 10 of 64", kBlkFixSegments));
 }
 
 bool moe_rows_blk8_shape(const MoeShape &s) {
@@ -802,7 +813,7 @@ bool moe_rows_blk8_shape(const MoeShape &s) {
 }
 int moe_rows_blk8_hsegs(const MoeShape &s) { return blk8_segments_of(s.span()); }
 sycl::event moe_rows_gate_up8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeWeights &w, const MoeRowsScratch &sc) {
-  if (!moe_rows_blk8_shape(s)) throw std::invalid_argument("moe_rows_gate_up8_blk: 160, 256, 320 or 512 columns per card");
+  if (!moe_rows_blk8_shape(s)) throw std::invalid_argument(blk_refusal("moe_rows_gate_up8_blk", s, kBlk8Takes, kBlk8Fix));
   const bool even = (s.hidden / kGroup) % 2 == 0;
   if (s.inter_local() / kW == 10) return even ? gate_up8_blk<10, 2>(q, s, max_blks, w, sc) : gate_up8_blk<10, 1>(q, s, max_blks, w, sc);
   if (s.inter_local() / kW == 16) return even ? gate_up8_blk<16, 2>(q, s, max_blks, w, sc) : gate_up8_blk<16, 1>(q, s, max_blks, w, sc);
@@ -810,7 +821,7 @@ sycl::event moe_rows_gate_up8_blk(sycl::queue &q, const MoeShape &s, int max_blk
   return even ? gate_up8_blk<20, 2>(q, s, max_blks, w, sc) : gate_up8_blk<20, 1>(q, s, max_blks, w, sc);
 }
 sycl::event moe_rows_down8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeWeights &w, const MoeRowsScratch &sc) {
-  if (!moe_rows_blk8_shape(s)) throw std::invalid_argument("moe_rows_down8_blk: 160, 256, 320 or 512 columns per card");
+  if (!moe_rows_blk8_shape(s)) throw std::invalid_argument(blk_refusal("moe_rows_down8_blk", s, kBlk8Takes, kBlk8Fix));
   const int p1 = blk8_first_pieces(s.span());
   if (s.inter_local() / kK8 == 16) {  // one card of 512: four whole 128-k groups (4 + 4 + 4 + 4)
     if (p1 == 4) return down8_blk<16, 4, 2 * kK8>(q, s, max_blks, w, sc);

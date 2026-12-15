@@ -229,6 +229,7 @@ int cmd_serve_run(const std::string &model, const std::string &ppl, int nseq, in
   }
   const auto loader = xenithium::l0::Loader::open();
   xenithium::Fabric fab(loader, tp_devices("serve", true));  // --tp 1 (device 0)
+  set_q38_expert_spans(mo, model, fab.size());
   q38::Model m(loader, fab, model, mo);
   q38::StepModelAdapter ad(m);
   ad.set_step_rows(g_step_rows);

@@ -11,6 +11,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -22,6 +23,7 @@
 #include "xenithium/kernels/head/logprob.hpp"
 #include "xenithium/kernels/moe/fp8_experts.hpp"
 #include "xenithium/kernels/pack.hpp"
+#include "xenithium/memory/card_fit.hpp"
 #include "xenithium/memory/pool_after_experts.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/arch/qwen38/mtp.hpp"
@@ -91,11 +93,11 @@ struct Model::Graphs {
   std::map<std::tuple<int, int, int, int, int, int64_t>, Entry> map;  // rows, seg_rows, parities, bound
 };
 
-std::optional<std::string> experts_option_conflict(const Config &cfg, const ModelOptions &opt, int cards) {
+std::optional<std::string> experts_option_conflict(const Config &cfg, const ModelOptions &opt) {
   if (!cfg.fp8_experts()) return std::nullopt;
   const std::string fp8 = "FP8 experts run the W8A16 kernels only";
   if (!opt.moe_tp) return fp8 + ": they need the expert TP layout (moe_tp), not EP";
-  if (const auto fault = kernels::moe_spans_fault(expert_spans(cfg, cards), cfg.moe_inter, kernels::kFp8Block))
+  if (const auto fault = kernels::moe_spans_fault(opt.expert_spans, cfg.moe_inter, kernels::kFp8Block))
     return fp8 + ", whose 128 x 128 scale blocks no card's share may cut: " + *fault;
   if (opt.prefill_moe_a8) return fp8 + ", not the W4A8 prefill experts (--prefill-moe w4a8; take auto or w4a16)";
   if (opt.prefill_moe_bias) return fp8 + ", not the int4 widen's offset form (--prefill-moe w4a16-fast; take auto or w4a16)";
@@ -233,7 +235,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   const auto mc = model::ModelConfig::load(dir);
   const auto arch = model::open_arch(mc);
   cfg_ = Config::parse(mc);
-  if (const auto why = experts_option_conflict(cfg_, opt, nc_)) throw std::invalid_argument("qwen38 model: " + *why);
+  if (const auto why = experts_option_conflict(cfg_, opt)) throw std::invalid_argument("qwen38 model: " + *why);
   cap_ = slot_capacity(opt);
   // with the DFlash drafter a sequence's segment carries up to 8 rows (the 7 drafts' verify): the GDN
   // pending logs hold 8 rows, its 8-row core runs the segments of more than 4 rows or accepts
@@ -274,8 +276,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   // memory is allocated: up to kExpertReadAhead layers (~1.3 GB each), at most a quarter of the available host
   // memory. The dense reads run ahead of their packing (kDenseReadAhead groups) so the drive stays busy from the
   // first read to the last.
-  // (the baked native blobs are TP2's halves: TP1 / TP4 pack from the checkpoint)
-  const bool early_reads = !opt.calib && reads_experts_ahead(dir, opt.moe_tp, static_cast<int>(fab.size()));
+  // (the baked native blobs are two cards' equal halves: every other load packs from the checkpoint)
+  const bool early_reads = !opt.calib && reads_experts_ahead(dir, cfg_, opt.moe_tp, opt.expert_spans);
   std::promise<void> dense_read;  // set by the dense reader after its last read
   dense_ = std::make_unique<load::DenseStore>(fab);
   const k::MoeShape moe_sh = model_moe_shape(cfg_, opt, nc_);  // the options' numerics, the scratch by the largest step, the cards' expert spans
@@ -810,25 +812,30 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
 
   // ---- the KV pool's pages: after everything but the routed experts, so an auto pool (kv_pool_fill) takes the VRAM
   // every expert leaves ----
-  // Blobs per card: EP = the card's experts; TP = its 1/2 of every expert (half the bytes each).
+  // Blobs per card: EP = the card's experts; TP = its span of every expert (the card's stride each).
   const int64_t per_total = static_cast<int64_t>(L) * cfg_.experts / (opt.moe_tp ? 1 : 2);
-  size_t stride = 0;
-  expert_card_layout(cfg_, ms_.shape, &stride);
+  const std::vector<size_t> strides = expert_card_strides(cfg_, ms_.shape);
   // the drafters' warm-up graphs: in the room a pool that keeps the step graphs' room leaves, else out of the hot experts
   double warm_up_keep_gib = drafter_warm_up_gib(opt);
   {
     const std::vector<double> vram_free = opt.calib ? std::vector<double>{} : vram_free_per_card(loader, fab, nc_);
     if (!vram_free.empty()) ls_.onednn_gib = onednn_cap_gib(*dense_, nc_);
-    const memory::PoolAfterExpertsPages pool = kv_pool_pages_for(vram_free, static_cast<double>(per_total) * static_cast<double>(stride));
+    std::vector<double> expert_bytes;  // every routed expert blob of each card
+    for (const size_t stride : strides) expert_bytes.push_back(static_cast<double>(per_total) * static_cast<double>(stride));
+    const memory::PoolAfterExpertsPages pool = kv_pool_pages_for(vram_free, expert_bytes);
     kv_pool_alloc(static_cast<int>(pool.pages));
     if (pool.keeps_graph_room) warm_up_keep_gib = 0;
   }
 
   // ---- calibration mode: one layer's TP blobs per card, filled by the caller ----
   if (opt.calib) {
-    if (!opt.moe_tp) throw std::invalid_argument("qwen38 model: calib needs moe_tp");
+    // The caller's regions are the bake's: two cards' equal halves of every expert, one blob size for both cards.
+    if (!prepacked_experts_fit(cfg_, opt.moe_tp, ms_.shape.spans))
+      throw std::invalid_argument(opt.moe_tp ? "qwen38 model: calib runs two cards' equal halves of every expert (the bake's blob layout); "
+                                               "ModelOptions::expert_spans holds other spans: set expert_spans(cfg, 2)"
+                                             : "qwen38 model: calib needs moe_tp");
     // a drafter may load (calib_mtp); its own experts stay where load_mtp put them
-    const size_t st = k::moe_tp_stride(cfg_.hidden, cfg_.moe_inter, ms_.shape.span());
+    const size_t st = k::moe_tp_stride(cfg_.hidden, cfg_.moe_inter, ms_.shape.span());  // (either card's: the halves are one size)
     calib_stride_ = st;
     const int per = cfg_.experts;
     for (int c = 0; c < nc_; ++c) {
@@ -857,9 +864,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   // the packing is memory-bound beside the drive's DMA: more threads pack no faster and slow the reads
   so.pack_threads = std::min(opt.threads, kExpertPackThreads);
   so.hash = opt.verify_experts;
-  // A baked model's prepacked TP blobs (native_blob_dir), when they match
-  // this load (TP over 2 cards); otherwise the GPTQ tensors are read and packed.
-  if (opt.moe_tp && nc_ == 2) so.native_dir = native_blob_dir(dir).value_or("");  // TP2's halves only
+  // A baked model's prepacked TP blobs (native_blob_dir), when they match this load (two cards' equal halves:
+  // prepacked_experts_fit); otherwise the GPTQ tensors are read and packed.
+  if (prepacked_experts_fit(cfg_, opt.moe_tp, ms_.shape.spans)) so.native_dir = native_blob_dir(dir).value_or("");
   if (!opt.hot_rank.empty()) so.rank = &opt.hot_rank;
   if (!opt.rank_file.empty()) {  // the ranking recorded by earlier runs places the hot set
     rec_ = std::make_unique<model::RouteRecord>(L, cfg_.experts, opt.rank_file, opt.rank_every_s);
@@ -876,18 +883,20 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   {
     // The VRAM left after everything else, minus the reserve: the auto count, and the cap of a pinned one. A pinned count
     // past it does not fail an allocation: the driver evicts and pages, and every step runs far slower.
+    // An expert is hot on every card or on none, each card holding its own span's blob: the count is the least over
+    // the cards of what each card's room holds in its own stride (memory::pieces_every_card_holds, the plan's rule).
     const std::vector<double> vram_free = vram_free_per_card(loader, fab, nc_);
     const bool known = !vram_free.empty();
-    const double free_now = known ? *std::min_element(vram_free.begin(), vram_free.end()) : 0.0;
     if (!known && opt.hot < 0) throw std::runtime_error("qwen38 model: sysman free VRAM unavailable; pass a hot count");
-    int64_t fit = per_total;
-    double room = 0;
+    std::vector<memory::CardRoom> rooms;  // empty when the free VRAM is unknown: every expert fits
     if (known) {
-      ls_.free_after_dense_gib = free_now / 1073741824.0;
+      ls_.free_after_dense_gib = *std::min_element(vram_free.begin(), vram_free.end()) / 1073741824.0;
       ls_.warm_up_keep_gib = warm_up_keep_gib;
-      room = free_now - (opt.reserve_gib + ls_.onednn_gib + warm_up_keep_gib) * 1073741824.0;
-      fit = std::clamp<int64_t>(static_cast<int64_t>(room / static_cast<double>(stride)), 0, per_total);
+      for (int c = 0; c < nc_; ++c)
+        rooms.push_back({.room_bytes = vram_free[static_cast<size_t>(c)] - (opt.reserve_gib + ls_.onednn_gib + warm_up_keep_gib) * 1073741824.0,
+                         .bytes_each = static_cast<double>(strides[static_cast<size_t>(c)])});
     }
+    int64_t fit = memory::pieces_every_card_holds(rooms, per_total);
     // Some experts stay cold: the prefill's cold-expert stage, the live exchange's spare blobs and the prefill's
     // layer-ahead fetch buffers, out of the hot experts (allocated now, so the count below sees them). The exchange and
     // the fetch run only without the MoE CPU path.
@@ -900,9 +909,10 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       const ColdBytes cz = cold_bytes(cfg_, fo, nc_);  // the cold experts' set-aside (cold_vram counts the same from the plan's cold count)
       for (int c = 0; c < nc_; ++c) {
         Card &K = *cards_[static_cast<size_t>(c)];
+        const size_t blob = cz.blob[static_cast<size_t>(c)];
         if (cz.stage_blobs > 0) pf_stage_alloc(c, cz);
         for (int i = 0; i < cz.spare_blobs; ++i) {
-          auto *p = static_cast<uint8_t *>(fab.alloc(c, cz.blob));
+          auto *p = static_cast<uint8_t *>(fab.alloc(c, blob));
           x_spare_mem_[c].push_back(p);
           x_spare_[c].push_back(p);
         }
@@ -913,7 +923,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
             return p;
           };
           for (int b = 0; b < cz.fetch_bufs; ++b) {
-            K.pf.fbuf[b] = static_cast<uint8_t *>(dev(cz.blob * static_cast<size_t>(cz.fetch_blobs)));
+            K.pf.fbuf[b] = static_cast<uint8_t *>(dev(blob * static_cast<size_t>(cz.fetch_blobs)));
             K.pf.ftab[b] = static_cast<const uint8_t **>(dev(cz.fetch_table));
             K.pf.fflag[b] = static_cast<uint8_t *>(dev(cz.fetch_flags));
           }
@@ -940,8 +950,11 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
           }
         }
       }
-      const double extra = static_cast<double>(static_cast<size_t>(cz.blobs()) * cz.blob);
-      if (known) fit = std::clamp<int64_t>(static_cast<int64_t>((room - extra) / static_cast<double>(stride)), 0, per_total);
+      if (known) {  // the set-aside's blobs out of each card's room, in the card's own stride
+        for (int c = 0; c < nc_; ++c)
+          rooms[static_cast<size_t>(c)].room_bytes -= static_cast<double>(static_cast<size_t>(cz.blobs()) * cz.blob[static_cast<size_t>(c)]);
+        fit = memory::pieces_every_card_holds(rooms, per_total);
+      }
     }
     so.hot_per_card = opt.hot >= 0 ? std::min(opt.hot, fit) : fit;
     if (opt.hot >= 0 && so.hot_per_card < std::min(opt.hot, per_total)) ls_.hot_asked = opt.hot;
@@ -949,7 +962,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   if (!experts_) experts_ = std::make_unique<ExpertStore>(fab, cfg_, ms_.shape);
   {  // the cold experts are pinned (never swapped): a plan past the host's RAM gets the process OOM-killed mid-load
     const util::HostMem hm = util::host_mem();
-    const double need = static_cast<double>(per_total - so.hot_per_card) * static_cast<double>(stride) * nc_;  // a blob per card
+    // a cold expert pins a blob per card, each in its card's stride
+    const double need = static_cast<double>(per_total - so.hot_per_card) * static_cast<double>(std::reduce(strides.begin(), strides.end()));
     // (the early reader's buffers are out of `available` already and stay held while the cold experts are pinned: the
     // reader frees them only after its last layer, so they count against the room, not beside it)
     const double avail = static_cast<double>(hm.available) - (util::kHostKeepGib + util::kLoadHostOverheadGib) * 1073741824.0;
@@ -1119,9 +1133,9 @@ void Model::begin_sequence() {
   kvp_.release(slot_);  // a fresh sequence holds no pages of a shared pool (the fixed layout keeps its own)
 }
 
-// The prompt's cold-expert stage on card c (MoeRowsScratch::stage): z.stage_blobs blobs of z.blob, the call's blob table
-// and the staged list. Called only when some experts stay in host RAM: with every expert in VRAM the stage would hold
-// VRAM that the KV pool or the experts could use.
+// The prompt's cold-expert stage on card c (MoeRowsScratch::stage): z.stage_blobs blobs of the card's z.blob, the
+// call's blob table and the staged list. Called only when some experts stay in host RAM: with every expert in VRAM the
+// stage would hold VRAM that the KV pool or the experts could use.
 void Model::pf_stage_alloc(int c, const ColdBytes &z) {
   Card &K = *cards_[static_cast<size_t>(c)];
   auto dev = [&](size_t b) {  // zeroed, as the rest of the prefill scratch
@@ -1131,9 +1145,10 @@ void Model::pf_stage_alloc(int c, const ColdBytes &z) {
     return p;
   };
   auto &mr = K.pf.moe;
+  const size_t blob = z.blob[static_cast<size_t>(c)];
   mr.stage_cap = z.stage_blobs;
-  mr.stage_stride = z.blob;
-  mr.stage = static_cast<uint8_t *>(dev(z.blob * static_cast<size_t>(z.stage_blobs)));
+  mr.stage_stride = blob;
+  mr.stage = static_cast<uint8_t *>(dev(blob * static_cast<size_t>(z.stage_blobs)));
   mr.tab2 = static_cast<const uint8_t **>(dev(z.stage_table));
   mr.stage_list = static_cast<int32_t *>(dev(z.stage_list));
 }
@@ -1263,7 +1278,9 @@ void Model::lend_setup(const ModelOptions &opt, const std::vector<double> *rank)
   else
     std::stable_sort(cand.begin(), cand.end(), [](const auto &a, const auto &b) { return a.second != b.second ? a.second < b.second : a.first < b.first; });
   if (cand.empty()) return refuse("every expert is in VRAM");
-  lend_ = model::KvLend(pb, PP, experts_->stride(), 1024, cand.size());
+  // One slot grid for every card (a lent slot is the same page range of both cards' pools), so a slot holds the
+  // largest card blob; each card copies its own blob's bytes into it (lend_copy).
+  lend_ = model::KvLend(pb, PP, experts_->stride_max(), 1024, cand.size());
   cand.resize(std::min(cand.size(), lend_.size()));
   lend_cand_ = std::move(cand);
   for (int c = 0; c < nc_; ++c) {
@@ -1294,14 +1311,13 @@ void Model::lend_setup(const ModelOptions &opt, const std::vector<double> *rank)
 
 void Model::lend_copy(int from, int to) {
   const int per = experts_->per_card();
-  const size_t stride = experts_->stride();
   for (int k = from; k < to; ++k) {
     const auto &sl = lend_.slots()[static_cast<size_t>(k)];
     const auto [l, i] = lend_cand_[static_cast<size_t>(k)];
     const size_t e = static_cast<size_t>(l) * per + i;
     for (int c = 0; c < nc_; ++c) {
       uint8_t *dst = lend_buf_[c][static_cast<size_t>(sl.buf)] + sl.off;
-      fab_.compute(c).memcpy(dst, experts_->blob(l, i, nullptr, c), stride);  // pinned host copy -> the free pages
+      fab_.compute(c).memcpy(dst, experts_->blob(l, i, nullptr, c), experts_->stride(c));  // pinned host copy -> the free pages
       tab_host_[c][e] = dst;
       if (!cold_host_[c].empty()) cold_host_[c][e] = 0;
     }
@@ -1426,10 +1442,10 @@ size_t Model::kv_page_bytes(int c) const {
 }
 
 // The auto pool's rule (memory::pool_after_experts, the plan's too): the pool asked for (kv_pool_tokens); with
-// kv_pool_fill, from the tightest card's free VRAM once every routed expert blob, the reserve and the oneDNN repack slots
-// are set aside: the least while experts stay cold, else what pool_fill_keep_gib (the step graphs) and the drafters'
-// warm-up graphs leave too, at most slots x context, at least one context.
-memory::PoolAfterExpertsPages Model::kv_pool_pages_for(const std::vector<double> &vram_free, double expert_bytes) const {
+// kv_pool_fill, from each card's free VRAM once its routed expert blobs (expert_bytes[card]), the reserve and the oneDNN
+// repack slots are set aside, the least over the cards: the least while experts stay cold, else what pool_fill_keep_gib
+// (the step graphs) and the drafters' warm-up graphs leave too, at most slots x context, at least one context.
+memory::PoolAfterExpertsPages Model::kv_pool_pages_for(const std::vector<double> &vram_free, std::span<const double> expert_bytes) const {
   const int asked = kvp_.pool_pages();
   if (!opt_.kv_pool_fill || !kvp_.shared() || vram_free.empty()) return {.pages = asked, .keeps_graph_room = false};
   const int64_t one_context = cap_ / k::kQsaPage, all = static_cast<int64_t>(opt_.slots) * one_context;
@@ -1438,7 +1454,7 @@ memory::PoolAfterExpertsPages Model::kv_pool_pages_for(const std::vector<double>
   int64_t beside_experts = all, beside_graphs = all;
   for (int c = 0; c < nc_; ++c) {
     const double page = static_cast<double>(kv_page_bytes(c));
-    const double left = vram_free[static_cast<size_t>(c)] - (opt_.reserve_gib + ls_.onednn_gib) * kGiB - expert_bytes;
+    const double left = vram_free[static_cast<size_t>(c)] - (opt_.reserve_gib + ls_.onednn_gib) * kGiB - expert_bytes[static_cast<size_t>(c)];
     beside_experts = std::min<int64_t>(beside_experts, left > 0 ? static_cast<int64_t>(left / page) : 0);
     beside_graphs = std::min<int64_t>(beside_graphs, left > graphs_bytes ? static_cast<int64_t>((left - graphs_bytes) / page) : 0);
   }
@@ -2829,7 +2845,8 @@ void Model::exchange_tick() {
   const auto t0 = std::chrono::steady_clock::now();
   ++x_step_;
   const int per = experts_->per_card();
-  const size_t S = experts_->stride(), spares = x_spare_mem_[0].size();
+  const size_t spares = x_spare_mem_[0].size();
+  auto blob_bytes = [&](int c) { return experts_->stride(c); };  // every copy of a card's blob moves that card's stride
   auto lent_at = [&](int k, int c) -> uint8_t * {
     const auto &sl = lend_.slots()[static_cast<size_t>(k)];
     return lend_buf_[c][static_cast<size_t>(sl.buf)] + sl.off;
@@ -2862,7 +2879,7 @@ void Model::exchange_tick() {
           x_spare_[c].pop_back();
           x.host[c] = experts_->where(w.layer, w.cold, c);
           x.vram[c] = experts_->where(w.layer, w.hot, c);
-          ops[static_cast<size_t>(c)].push_back({x.spare[c], x.host[c], S});
+          ops[static_cast<size_t>(c)].push_back({x.spare[c], x.host[c], blob_bytes(c)});
         }
         xr_.push_back(x);
       }
@@ -2899,8 +2916,8 @@ void Model::exchange_tick() {
         lend_pos_[ec] = -1;
       }
       for (int c = 0; c < nc_; ++c) {
-        if (k >= 0 && k < lend_n_) fab_.compute(static_cast<size_t>(c)).memcpy(lent_at(k, c), x.vram[c], S);
-        back[static_cast<size_t>(c)].push_back({x.host[c], x.vram[c], S});
+        if (k >= 0 && k < lend_n_) fab_.compute(static_cast<size_t>(c)).memcpy(lent_at(k, c), x.vram[c], blob_bytes(c));
+        back[static_cast<size_t>(c)].push_back({x.host[c], x.vram[c], blob_bytes(c)});
       }
     }
     for (int c = 0; c < nc_; ++c) fab_.copy(static_cast<size_t>(c)).copy_batch(back[static_cast<size_t>(c)], false);

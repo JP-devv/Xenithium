@@ -62,6 +62,9 @@ struct DeployParams {
   bool drafter = false;  // an MTP drafter layer is loaded (adds its KV and weights)
   int64_t kv_tokens = 0;  // KV tokens held in all (a shared pool); 0 = context x seqs
   double unique_experts = 0;  // routed experts touched per layer per step; 0 = independent-routing estimate
+  // The part of every routed expert the card that reads the most holds (its span of the expert's columns over all of
+  // them): the decode floor's expert bytes are that card's. 0 = 1 / cards, the equal split.
+  double expert_share = 0;
   double bandwidth_gbs = util::plan_card().floor_gbs;  // VRAM read floor (GB/s, 1e9); util/cards.hpp
   // Per card. Sysman's free device memory on an idle card of the host (util:plan_card: the emulated card, else the
   // first Battlemage card in sysfs, else the B70: 31.85 GiB free of 31.89); zeDeviceGetMemoryProperties reports 30.30,

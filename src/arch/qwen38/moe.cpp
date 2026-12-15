@@ -30,10 +30,26 @@ kernels::MoeBlobLayout expert_card_layout(const Config &cfg, const kernels::MoeS
   return moe_blob_layout(full);
 }
 
-kernels::MoeShape moe_shape(const Config &cfg, int cards, bool tp) {
+std::vector<size_t> expert_card_strides(const Config &cfg, const kernels::MoeShape &shape) {
+  std::vector<size_t> strides(static_cast<size_t>(shape.cards));
+  kernels::MoeShape on_card = shape;
+  for (int c = 0; c < shape.cards; ++c) {
+    on_card.card = c;
+    expert_card_layout(cfg, on_card, &strides[static_cast<size_t>(c)]);
+  }
+  return strides;
+}
+
+kernels::MoeShape moe_shape(const Config &cfg, int cards, bool tp, const util::CardSpans &spans) {
   kernels::MoeShape s{cfg.hidden, cfg.moe_inter, cfg.experts, cfg.topk, cfg.shared_inter, cards, 0};
   s.tp = tp;
-  if (tp) s.spans = expert_spans(cfg, cards);
+  if (tp) {
+    if (spans.cards != cards)
+      throw std::invalid_argument("qwen38 moe: expert TP on " + std::to_string(cards) + " card" + (cards == 1 ? "" : "s") + " needs every card's span of the " +
+                                  std::to_string(cfg.moe_inter) + " expert columns, and the table holds " + std::to_string(spans.cards) +
+                                  " (set ModelOptions::expert_spans where the options are built: expert_spans(cfg, cards) is the equal split)");
+    s.spans = spans;
+  }
   s.format = cfg.fp8_experts() ? kernels::MoeWeightFormat::fp8 : kernels::MoeWeightFormat::w4;  // FP8: W8A16 (kernels/moe/moe_fp8.hpp)
   return s;
 }

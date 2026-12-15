@@ -92,6 +92,22 @@ void gptq(std::mt19937 &rng, int n, int kk, float smax, std::vector<uint32_t> &q
       deq[static_cast<size_t>(r) * n + c] = static_cast<float>(q - 8) * static_cast<float>(sc[static_cast<size_t>(r / 128) * n + c]);
     }
 }
+// The expert's blob from its GPTQ tensors (gate | up codes and scales side by side, then down).
+std::vector<uint8_t> pack_expert(int H, int I, const k::MoeBlobLayout &lay, size_t stride, const std::vector<uint32_t> &qg, const std::vector<uint32_t> &qu,
+                                 const std::vector<uint32_t> &qd, const std::vector<sycl::half> &sg, const std::vector<sycl::half> &su,
+                                 const std::vector<sycl::half> &sd) {
+  std::vector<uint8_t> blob(stride, 0);
+  k::pack_w4_gptq_cat_s4(qg.data(), qu.data(), I, 2 * I, H, blob.data() + lay.gu_codes);
+  k::pack_w4_gptq(qd.data(), H, I, blob.data() + lay.dn_codes);
+  auto *gs = reinterpret_cast<sycl::half *>(blob.data() + lay.gu_scales);
+  for (int g = 0; g < H / 128; ++g)
+    for (int c = 0; c < I; ++c) {
+      gs[static_cast<size_t>(g) * 2 * I + c] = sg[static_cast<size_t>(g) * I + c];
+      gs[static_cast<size_t>(g) * 2 * I + I + c] = su[static_cast<size_t>(g) * I + c];
+    }
+  std::memcpy(blob.data() + lay.dn_scales, sd.data(), sd.size() * 2);
+  return blob;
+}
 Expert make_expert(std::mt19937 &rng, int H, int I, const k::MoeBlobLayout &lay, size_t stride) {
   Expert e;
   std::vector<uint32_t> qg, qu, qd;
@@ -99,16 +115,7 @@ Expert make_expert(std::mt19937 &rng, int H, int I, const k::MoeBlobLayout &lay,
   gptq(rng, I, H, 0.02f, qg, sg, e.ref.gate);
   gptq(rng, I, H, 0.02f, qu, su, e.ref.up);
   gptq(rng, H, I, 0.02f, qd, sd, e.ref.down);
-  e.blob.assign(stride, 0);
-  k::pack_w4_gptq_cat_s4(qg.data(), qu.data(), I, 2 * I, H, e.blob.data() + lay.gu_codes);
-  k::pack_w4_gptq(qd.data(), H, I, e.blob.data() + lay.dn_codes);
-  auto *gs = reinterpret_cast<sycl::half *>(e.blob.data() + lay.gu_scales);
-  for (int g = 0; g < H / 128; ++g)
-    for (int c = 0; c < I; ++c) {
-      gs[static_cast<size_t>(g) * 2 * I + c] = sg[static_cast<size_t>(g) * I + c];
-      gs[static_cast<size_t>(g) * 2 * I + I + c] = su[static_cast<size_t>(g) * I + c];
-    }
-  std::memcpy(e.blob.data() + lay.dn_scales, sd.data(), sd.size() * 2);
+  e.blob = pack_expert(H, I, lay, stride, qg, qu, qd, sg, su, sd);
   return e;
 }
 
@@ -185,18 +192,18 @@ T *up(xenithium::Fabric &f, int c, const std::vector<T> &v, std::vector<void *> 
   mem.push_back(p);
   return p;
 }
-// A model's shape on card c of `cards`: under TP with the equal spans of the expert columns.
-k::MoeShape card_shape(const k::MoeShape &model, int c, int cards) {
+// A model's shape on card c of `cards`: under TP with `spans` of the expert columns, the equal spans when none is given.
+k::MoeShape card_shape(const k::MoeShape &model, int c, int cards, const xenithium::util::CardSpans &spans = {}) {
   k::MoeShape s = model;
   s.cards = cards, s.card = c;
-  if (s.tp) s.spans = k::moe_even_spans(s.inter, cards);
+  if (s.tp) s.spans = spans.cards > 0 ? spans : k::moe_even_spans(s.inter, cards);
   return s;
 }
-Card make_card(xenithium::Fabric &f, int c, const Model &m, int cards) {
+Card make_card(xenithium::Fabric &f, int c, const Model &m, int cards, const xenithium::util::CardSpans &spans = {}) {
   Card d;
   d.q = &f.compute(c);
   const auto &s = m.s;
-  const k::MoeShape sh = card_shape(s, c, cards);
+  const k::MoeShape sh = card_shape(s, c, cards, spans);
   std::vector<uint16_t> rp(k::dense_packed_elems(m.router_n, s.hidden));
   k::pack_dense_bf16(m.router_bits.data(), m.router_n, s.hidden, rp.data());
   d.w.router = k::DenseWeights{up(f, c, rp, d.mem), nullptr, k::DenseKind::bf16, m.router_n, s.hidden};
@@ -1922,6 +1929,250 @@ void test_rows(xenithium::Fabric &f, const Model &m0, const char *tag, int M) {
   }
 }
 
+// ---- Uneven spans of the expert columns: an exact-input oracle ------------------------------------------------------
+// With inputs and weights chosen so that every fp32 partial sum is exact, a sum's grouping cannot change its bits: the
+// two cards' summed output at any split of the expert columns equals one card's output bit for bit, and so equals the
+// equal split's. What makes the sums exact:
+//   x       eight entries of 2 or 3 per row, the rest 0
+//   router  the experts in pairs with one row of -1 / 0 / 1 each: the two top logits tie, so the top-2 weights are
+//           exp(0) / 2 = 0.5; the shared gate's row is 0 and the shared expert's down weights are 0 (its term is +0)
+//   gate    codes 4..7 at scale 2^-1: g = 32..84 in halves, exact in bf16 (and sigmoid(g) is 1 in fp32)
+//   up      codes 4..7 at scales 2^-6 or 2^-5 by (hidden group, column): u = 1..5.25
+//   h       bf16(silu(g) u), 31.9..441: one value per expert column whichever card holds it, a multiple of 1/8
+//   down    sparse: output column j reads one expert column, (3 j + blob) mod inter, with a code of +-1, +-2, +-4 or -8
+//           at scales 2^-3 or 2^-2 by (128-column group, output column), so y_e[j] = +-h 2^n is exact in bf16 too
+//           (moe_rows rounds each card's y_e to bf16). Every expert column feeds hidden / inter outputs: a column a
+//           card skips, reads twice or reads at another card's offset changes the output.
+//           dense: codes -4..3 at the same scales, every sum of |terms| under 2^24 quanta (checked on the host from
+//           the exact g and u): the decode path's fp32 y_e over whole spans.
+constexpr int kExactTopk = 2;
+constexpr int kExactNonzeros = 8;
+constexpr double kFp32ExactQuanta = 16777216.0;  // 2^24: integers up to it are exact in fp32
+
+// GPTQ tensors (nibbles [k/8][n], fp16 scales [k/128][n]) and their dequantised values from a code (0..15, value
+// code - 8) per (k, n) and a scale per (group, n).
+template <class Code, class Scale>
+void gptq_of(int n, int kk, Code code, Scale scale, std::vector<uint32_t> &qw, std::vector<sycl::half> &sc, std::vector<float> &deq) {
+  qw.assign(static_cast<size_t>(kk / 8) * n, 0u);
+  sc.resize(static_cast<size_t>(kk / 128) * n);
+  deq.resize(static_cast<size_t>(kk) * n);
+  for (auto &v : sc) v = sycl::half(scale());
+  for (int r = 0; r < kk; ++r)
+    for (int c = 0; c < n; ++c) {
+      const int q = code(r, c);
+      qw[static_cast<size_t>(r / 8) * n + c] |= static_cast<uint32_t>(q) << (4 * (r % 8));
+      deq[static_cast<size_t>(r) * n + c] = static_cast<float>(q - 8) * static_cast<float>(sc[static_cast<size_t>(r / 128) * n + c]);
+    }
+}
+
+Expert make_exact_expert(std::mt19937 &rng, int H, int I, const k::MoeBlobLayout &lay, size_t stride, int blob, bool dense_down) {
+  Expert e;
+  std::vector<uint32_t> qg, qu, qd;
+  std::vector<sycl::half> sg, su, sd;
+  auto codes_4_to_7 = [&](int, int) { return 12 + static_cast<int>(rng() % 4); };
+  gptq_of(I, H, codes_4_to_7, [] { return 0.5f; }, qg, sg, e.ref.gate);
+  gptq_of(I, H, codes_4_to_7, [&] { return rng() % 2 ? 1.f / 64 : 1.f / 32; }, qu, su, e.ref.up);
+  static constexpr std::array<int, 7> kPowerOfTwoCodes = {9, 10, 12, 0, 7, 6, 4};  // +1, +2, +4, -8, -1, -2, -4
+  auto down_code = [&](int column, int out) {
+    if (dense_down) return 4 + static_cast<int>(rng() % 8);  // -4..3
+    return column == (3 * out + blob) % I ? kPowerOfTwoCodes[rng() % kPowerOfTwoCodes.size()] : 8;
+  };
+  gptq_of(H, I, down_code, [&] { return rng() % 2 ? 0.125f : 0.25f; }, qd, sd, e.ref.down);
+  e.blob = pack_expert(H, I, lay, stride, qg, qu, qd, sg, su, sd);
+  return e;
+}
+
+Model make_exact_model(int H, int I, int SI, int E, int distinct, bool dense_down, uint32_t seed) {
+  Model m;
+  m.s = k::MoeShape{H, I, E, kExactTopk, SI, 1, 0};
+  m.s.tp = true;
+  m.distinct = distinct;
+  m.lay = layout_of(H, I, &m.stride);
+  std::mt19937 rng(seed);
+  for (int i = 0; i < distinct; ++i) m.ex.push_back(make_exact_expert(rng, H, I, m.lay, m.stride, i, dense_down));
+  m.router_n = (E + 1 + 15) / 16 * 16;
+  m.router_bits.assign(static_cast<size_t>(m.router_n) * H, 0);  // (the shared gate's row stays 0)
+  for (int pair = 0; pair < E / 2; ++pair)
+    for (int c = 0; c < H; ++c) {
+      const uint16_t b = k::bf16_bits(static_cast<float>(static_cast<int>(rng() % 3) - 1));
+      m.router_bits[static_cast<size_t>(2 * pair) * H + c] = m.router_bits[static_cast<size_t>(2 * pair + 1) * H + c] = b;
+    }
+  make_i8(rng, 2 * SI, H, 0.0006f, m.sgu_p, m.sgu_s, m.sgu_deq);
+  m.sdn_p.assign(k::dense_packed_elems(H, SI), 0);  // the shared expert's down: every code 0
+  m.sdn_s.assign(H, 1.f);
+  return m;
+}
+
+std::vector<float> make_exact_x(int H, int rows, uint32_t seed) {
+  std::mt19937 rng(seed);
+  std::vector<float> x(static_cast<size_t>(rows) * H, 0.f);
+  for (int r = 0; r < rows; ++r)
+    for (int placed = 0; placed < kExactNonzeros;) {
+      float &v = x[static_cast<size_t>(r) * H + rng() % H];
+      if (v != 0.f) continue;
+      v = rng() % 2 ? 2.f : 3.f;
+      ++placed;
+    }
+  return x;
+}
+
+// The dense down sums' reach: over the rows of x and the distinct blobs, the largest sum of |h w| of an output column
+// (h <= g u (1 + 2^-7) after its bf16, from the exact g and u), in quanta of the smallest weighted term: h's ulp at 16
+// (1/8) x the smallest down scale (1/8) x a top-2 weight (1/2). Under 2^24, every partial sum is exact in any order.
+double exact_down_sum_quanta(const Model &m, const std::vector<float> &x, int rows) {
+  const int H = m.s.hidden, I = m.s.inter;
+  constexpr double kQuantum = (1.0 / 8) * (1.0 / 8) / kExactTopk;
+  double worst = 0;
+  std::vector<double> h_bound(I), sum(H);
+  for (const Expert &e : m.ex)
+    for (int r = 0; r < rows; ++r) {
+      std::vector<double> g(I, 0.0), u(I, 0.0);
+      for (int c = 0; c < H; ++c) {
+        const double v = x[static_cast<size_t>(r) * H + c];
+        if (v == 0.0) continue;
+        for (int i = 0; i < I; ++i) g[i] += v * e.ref.gate[static_cast<size_t>(c) * I + i], u[i] += v * e.ref.up[static_cast<size_t>(c) * I + i];
+      }
+      for (int i = 0; i < I; ++i) h_bound[i] = g[i] * u[i] * (1.0 + 1.0 / 128);
+      std::ranges::fill(sum, 0.0);
+      for (int i = 0; i < I; ++i)
+        for (int j = 0; j < H; ++j) sum[j] += std::fabs(e.ref.down[static_cast<size_t>(i) * H + j]) * h_bound[i];
+      worst = std::max(worst, std::ranges::max(sum));
+    }
+  return worst / kQuantum;
+}
+
+struct ExactOut {
+  std::vector<uint16_t> decode;  // steps of 4, 8 and 32 rows, one after the other
+  std::vector<uint16_t> rows;    // the many-row call on the segment kernels (empty: not run)
+  bool cards_agree = true, no_timeout = true;
+};
+
+// `m` on the fabric's first cards with `spans` of the expert columns (one card: the whole expert): decode steps of 4,
+// 8 and 32 rows of x and, with many_rows, one call of all M rows on the segment kernels (no block list).
+ExactOut run_exact(xenithium::Fabric &f, const Model &m, const xenithium::util::CardSpans &spans, const std::vector<uint16_t> &xb, int M, bool many_rows) {
+  const int C = spans.cards, H = m.s.hidden;
+  ExactOut o;
+  std::vector<Card> d;
+  std::vector<k::MoeShape> s, s_rows;
+  std::vector<k::MoeRowsScratch> rs(C);
+  std::vector<k::MoeRowsWire> rw(C);
+  std::vector<bf16 *> x(C), out(C);
+  std::vector<std::vector<void *>> mem(C);
+  for (int c = 0; c < C; ++c) {
+    d.push_back(make_card(f, c, m, C, spans));
+    s.push_back(card_shape(m.s, c, C, spans));
+    s_rows.push_back(s[c]);
+    s_rows[c].down_bf16 = true;  // moe_rows' rounding point: each card's y_e
+    auto dev = [&](size_t bytes) {
+      void *p = f.alloc(c, std::max<size_t>(bytes, 64));
+      mem[c].push_back(p);
+      return p;
+    };
+    if (C > 1) {
+      d[c].wire.inbox = static_cast<uint32_t *>(f.alloc_mailbox(c, k::moe_wire_words(s[c]) * 4));
+      mem[c].push_back(d[c].wire.inbox);
+      d[c].wire.error = static_cast<uint32_t *>(dev(4096));
+      k::moe_wire_init(f.compute(c), s[c], d[c].wire.inbox).wait();
+      f.compute(c).memset(d[c].wire.error, 0, 4).wait();
+      rw[c].rows_max = M;
+      rw[c].inbox = static_cast<uint32_t *>(f.alloc_mailbox(c, k::moe_rows_wire_words(s_rows[c], M) * 4));
+      mem[c].push_back(rw[c].inbox);
+      rw[c].error = d[c].wire.error;
+      k::moe_rows_wire_init(f.compute(c), s_rows[c], M, rw[c].inbox).wait();
+    }
+    rs[c] = rows_scratch(f, c, s_rows[c], M, m.router_n, mem[c]);
+    x[c] = static_cast<bf16 *>(dev(xb.size() * 2));
+    f.compute(c).memcpy(x[c], xb.data(), xb.size() * 2).wait();
+    out[c] = static_cast<bf16 *>(dev(xb.size() * 2));
+  }
+  for (int c = 0; c < C && C > 1; ++c) {
+    d[c].wire.peer_inbox = d[1 - c].wire.inbox;
+    rw[c].peer_inbox = rw[1 - c].inbox;
+  }
+  auto read_out = [&](int rows) {  // card 0's output; every other card's must equal it
+    for (int c = 0; c < C; ++c) f.compute(c).wait_and_throw();
+    const auto a = read16(f.compute(0), out[0], static_cast<size_t>(rows) * H);
+    for (int c = 1; c < C; ++c) o.cards_agree &= read16(f.compute(c), out[c], a.size()) == a;
+    return a;
+  };
+  int parity = 0;
+  for (const int rows : {4, 8, 32}) {
+    for (int c = 0; c < C; ++c) k::moe_decode(f.compute(c), s[c], rows, x[c], d[c].w, d[c].sc, C > 1 ? &d[c].wire : nullptr, parity, out[c]);
+    const auto step = read_out(rows);
+    o.decode.insert(o.decode.end(), step.begin(), step.end());
+    ++parity;
+  }
+  if (many_rows) {
+    for (int c = 0; c < C; ++c) k::moe_rows(f.compute(c), s_rows[c], M, x[c], d[c].w, rs[c], C > 1 ? &rw[c] : nullptr, 0, out[c], false, true);
+    o.rows = read_out(M);
+  }
+  for (int c = 0; c < C && C > 1; ++c) {
+    uint32_t err = 0;
+    f.compute(c).memcpy(&err, d[c].wire.error, 4).wait();
+    o.no_timeout &= err == 0;
+  }
+  for (int c = 0; c < C; ++c) {
+    for (void *p : mem[c]) f.release(p);
+    free_card(f, d[c]);
+  }
+  return o;
+}
+
+// The exact model on two cards at the equal split and at each uneven split `firsts` (card 0's columns; card 1 holds the
+// rest) against one card. Also: the block kernels have no form for a span they do not list; their shape tests say so
+// and they refuse it by name.
+void test_uneven_spans(xenithium::Fabric &two, xenithium::Fabric &one, int H, int I, std::initializer_list<int> firsts, bool dense_down, const char *tag) {
+  using xenithium::util::CardSpans;
+  constexpr int kRows = 40, kExperts = 64, kDistinct = 6;
+  const Model m = make_exact_model(H, I, I, kExperts, kDistinct, dense_down, dense_down ? 78u : 77u);
+  const std::vector<float> xv = make_exact_x(H, kRows, 4321u);
+  const auto xb = bits_of(xv);
+  const std::string who = std::string(tag) + (dense_down ? ", exact sums, dense down" : ", exact sums, one expert column per output");
+  char what[320];
+  if (dense_down) {
+    const double quanta = exact_down_sum_quanta(m, xv, kRows);
+    std::snprintf(what, sizeof what, "%s: every down sum is exact in any order (the largest sum of |terms| is %.0f quanta, under 2^24)", who.c_str(), quanta);
+    expect(quanta < kFp32ExactQuanta, what);
+  }
+  const bool many_rows = !dense_down;  // moe_rows rounds each card's y_e to bf16: exact for the one-term sums only
+  const ExactOut whole = run_exact(one, m, k::moe_even_spans(I, 1), xb, kRows, many_rows);
+  const auto live = std::ranges::count_if(whole.decode, [](uint16_t b) { return (b & 0x7fffu) != 0; });
+  std::snprintf(what, sizeof what, "%s, one card: %zu of %zu decode outputs are not 0", who.c_str(), static_cast<size_t>(live), whole.decode.size());
+  expect(static_cast<size_t>(live) * 10 >= whole.decode.size() * 9, what);
+  std::vector<int> splits = {I / 2};
+  splits.insert(splits.end(), firsts);
+  for (const int first : splits) {
+    const CardSpans spans{.of = {{{0, first}, {first, I - first}}}, .cards = 2};
+    const std::string at = who + ", columns " + std::to_string(first) + " : " + std::to_string(I - first);
+    try {
+      const ExactOut got = run_exact(two, m, spans, xb, kRows, many_rows);
+      expect(got.decode == whole.decode, at + ": decode steps of 4 / 8 / 32 rows on two cards == one card's, bit for bit");
+      if (many_rows)
+        expect(got.rows == whole.rows, at + ": a " + std::to_string(kRows) + "-row call on the segment kernels on two cards == one card's, bit for bit");
+      expect(got.cards_agree && got.no_timeout, at + ": both cards hold the same output, no mailbox timeout");
+    } catch (const std::invalid_argument &e) {
+      expect(false, at + ": refused: " + e.what());
+    }
+    for (int c = 0; c < 2 && !dense_down; ++c) {  // the block kernels: a span off their list is refused with its columns
+      const k::MoeShape s = card_shape(m.s, c, 2, spans);
+      if (k::moe_rows_blk_shape(s)) continue;
+      const std::string columns = std::to_string(s.inter_local()) + " expert columns";
+      auto refuses = [&](auto &&launch) {
+        try {
+          launch();
+        } catch (const std::invalid_argument &e) {
+          return std::string(e.what()).find(columns) != std::string::npos;
+        }
+        return false;
+      };
+      const bool w4a16 = refuses([&] { k::moe_rows_gate_up_blk(two.compute(c), s, 1, nullptr, k::MoeWeights{}, k::MoeRowsScratch{}); });
+      const bool w4a8 = !k::moe_rows_blk8_shape(s) && refuses([&] { k::moe_rows_gate_up8_blk(two.compute(c), s, 1, k::MoeWeights{}, k::MoeRowsScratch{}); }) &&
+                        refuses([&] { k::moe_rows_down8_blk(two.compute(c), s, 1, k::MoeWeights{}, k::MoeRowsScratch{}); });
+      expect(w4a16 && w4a8, at + ", card " + std::to_string(c) + ": the W4A16 and W4A8 block kernels refuse " + columns + " by name");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2002,6 +2253,13 @@ int main() {
       test_a8(f, tp, "qwen4 dims, TP");
       tp.s.rot = true;
       test_a8(f, tp, "qwen4 dims, TP, rotated");
+    }
+    if (two) {  // uneven spans of the expert columns against one card, on exact sums
+      xenithium::Fabric one(loader, {0});
+      for (const bool dense_down : {false, true}) {
+        test_uneven_spans(f, one, 2560, 640, {384, 448, 192}, dense_down, "model dims");
+        test_uneven_spans(f, one, 2048, 512, {384, 128}, dense_down, "qwen4 dims");
+      }
     }
     if (loader.size() >= static_cast<size_t>(k::kWireCardsMax)) {  // TP4 (160 columns per card, the four-card wires)
       xenithium::Fabric f4(loader, {0, 1, 2, 3});

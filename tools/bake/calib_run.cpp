@@ -360,6 +360,7 @@ int cmd_selftest_calib(const Args &a) {
   const auto loader = l0::Loader::open();
   Fabric fab(loader, {0, 1});
   q38::ModelOptions mo;
+  mo.expert_spans = q38::expert_spans(config_of(dir), static_cast<int>(fab.size()));  // the load's table: the equal split
   mo.context = (m + 63) / 64 * 64;
   mo.prefill_chunk = (m + 3) / 4 * 4;
   mo.graphs = false;
@@ -476,6 +477,7 @@ int cmd_tune(const Args &a) {
   const auto loader = l0::Loader::open();
   Fabric fab(loader, {0, 1});
   q38::ModelOptions base;
+  base.expert_spans = q38::expert_spans(mc, static_cast<int>(fab.size()));  // the load's table: the equal split
   base.context = (m + 63) / 64 * 64;
   base.prefill_chunk = (m + 3) / 4 * 4;
   base.graphs = false;
@@ -795,6 +797,7 @@ int cmd_mtp_tune(const Args &a) {
   const auto loader = l0::Loader::open();
   Fabric fab(loader, {0, 1});
   q38::ModelOptions base;
+  base.expert_spans = q38::expert_spans(mc, static_cast<int>(fab.size()));  // the load's table: the equal split
   base.context = (mm + 63) / 64 * 64;
   base.prefill_chunk = (mm + 3) / 4 * 4;
   base.graphs = false;
@@ -960,6 +963,7 @@ int cmd_mtp_states(const Args &a) {
   const auto loader = l0::Loader::open();
   Fabric fab(loader, {0, 1});
   q38::ModelOptions o;
+  o.expert_spans = q38::expert_spans(mc, static_cast<int>(fab.size()));  // the load's table: the equal split
   o.context = (m + 63) / 64 * 64;
   o.prefill_chunk = (m + 3) / 4 * 4;
   o.graphs = false;
@@ -1024,6 +1028,7 @@ int cmd_head_capture(const Args &a) {
   const auto loader = l0::Loader::open();
   Fabric fab(loader, {0, 1});
   q38::ModelOptions qo;
+  qo.expert_spans = q38::expert_spans(mc, static_cast<int>(fab.size()));  // the load's table: the equal split
   qo.context = (mm + 63) / 64 * 64;
   qo.prefill_chunk = (mm + 3) / 4 * 4;
   qo.graphs = false;
@@ -1119,6 +1124,7 @@ int cmd_kld(const Args &a) {
   const auto loader = l0::Loader::open();
   Fabric fab(loader, {0, 1});
   q38::ModelOptions base;
+  base.expert_spans = q38::expert_spans(mc, static_cast<int>(fab.size()));  // the load's table: the equal split
   base.context = (m + 63) / 64 * 64;
   base.prefill_chunk = (m + 3) / 4 * 4;
   base.graphs = false;

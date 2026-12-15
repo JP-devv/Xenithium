@@ -114,6 +114,9 @@ extern bool g_gdn_scan;
 extern int g_pf_cold_stage;
 // --pf-fetch N|auto: ModelOptions:prefill_fetch for every model command (default auto, the server's default).
 inline constexpr int kPfFetchAuto = -1;  // ModelOptions::prefill_fetch's auto
+// --expert-cache N: probe model --verify 1 with ModelOptions::expert_cache N (-1 auto, 0 off): the cache is filled
+// from the reads so far before the relocated-blob check, so its slots are checked too.
+extern int g_expert_cache;
 extern int g_pf_fetch;
 // --pf-graphs 0|1: ModelOptions:prefill_graphs for probe model and probe seqs (the other commands refuse it: they
 // launch every prompt call). --pf-graph-gate N: probe model runs

@@ -65,7 +65,8 @@ inline constexpr size_t kMoeCpuStateBytes = 4096;
 [[nodiscard]] std::vector<int64_t> yarn_tier_limits(const Config &cfg, const ModelOptions &opt);
 // The rope table's rows: one per position of the context, and of every lower tier.
 [[nodiscard]] int64_t rope_table_rows(const Config &cfg, const ModelOptions &opt);
-// The MoE shape a load runs (MoeSet's, with the options' numerics and the step's rows).
+// The MoE shape a load runs (MoeSet's, with the options' numerics, the step's rows and, under moe_tp, the options'
+// expert spans: ModelDims::moe and every size function's shape carry the load's own table).
 [[nodiscard]] kernels::MoeShape model_moe_shape(const Config &cfg, const ModelOptions &opt, int cards);
 // This card count runs prompt calls by owner rows (Model::pf_owner_cards): four cards, or two with
 // ModelOptions::prefill_owner_rows_tp2.
@@ -227,9 +228,10 @@ struct DFlashRowBytes {
 // What the load sets aside out of the hot experts once some stay cold (Model's constructor, after the KV pool), per
 // card: the prompt reads' cold-expert stage (blobs + its blob table and staged list), the live exchange's spare blobs,
 // the layer-ahead fetch's buffers (fetch_bufs x fetch_blobs blobs + a blob table and cold flags each); and the cold
-// flags and the CPU path's state. Tables floored to kPageFloorBytes (the stage's to kBufFloorBytes).
+// flags and the CPU path's state. Tables floored to kPageFloorBytes (the stage's to kBufFloorBytes). The blob counts
+// and the tables are every card's alike; a blob's bytes are the card's own.
 struct ColdBytes {
-  size_t blob{};  // one expert blob on the card (expert_card_layout's stride)
+  std::vector<size_t> blob{};  // [card]: one expert blob on the card (expert_card_strides: its span's blob)
   int stage_blobs{}, spare_blobs{}, fetch_blobs{};  // 0: off
   int fetch_bufs{};                                  // pf_fetch_bufs_of(cards)
   size_t stage_table{}, stage_list{};

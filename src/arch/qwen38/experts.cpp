@@ -10,6 +10,7 @@
 #include <vector>
 #include <stdexcept>
 
+#include "xenithium/kernels/moe/tp_blob.hpp"
 #include "xenithium/kernels/pack.hpp"
 
 namespace xenithium::arch::qwen38 {
@@ -41,7 +42,13 @@ double expert_read_bytes_per_layer(const Config &c) {
   return static_cast<double>(c.experts) * each;
 }
 
-bool reads_experts_ahead(const std::string &model_dir, bool moe_tp, int cards) { return !(moe_tp && cards == 2 && native_blob_dir(model_dir)); }
+bool prepacked_experts_fit(const Config &c, bool moe_tp, const util::CardSpans &spans) {
+  return moe_tp && spans.cards == kPrepackedCards && spans == k::moe_even_spans(c.moe_inter, kPrepackedCards);
+}
+
+bool reads_experts_ahead(const std::string &model_dir, const Config &c, bool moe_tp, const util::CardSpans &spans) {
+  return !(prepacked_experts_fit(c, moe_tp, spans) && native_blob_dir(model_dir));
+}
 
 std::string native_expert_file(int layer) {
   char name[32];

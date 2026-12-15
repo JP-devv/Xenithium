@@ -110,6 +110,8 @@ bool g_gdn_scan = true;
 int g_pf_cold_stage = 128;
 // --pf-fetch N|auto: ModelOptions:prefill_fetch for every model command.
 int g_pf_fetch = kPfFetchAuto;
+// --expert-cache N: probe model --verify 1 with ModelOptions:expert_cache N (-1 auto), the cache filled before the relocated-blob check.
+int g_expert_cache = 0;
 // --pf-graphs 0|1, --pf-graph-gate N, --pf-graph-sizes N,N (probe.hpp)
 bool g_pf_graphs = false;
 int g_pf_graph_gate = 0;

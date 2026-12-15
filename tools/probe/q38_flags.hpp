@@ -5,6 +5,7 @@
 #include <string>
 
 #include "xenithium/arch/qwen38/model.hpp"
+#include "xenithium/model/config.hpp"
 
 #include "probe.hpp"
 
@@ -18,6 +19,14 @@ inline void apply_q38_flags(xenithium::arch::qwen38::ModelOptions &mo) {
   mo.prefill_owner_rows_tp2 = g_q38_prefill_owner_rows;
   mo.ple_ram = g_q38_ple_ram;
   mo.ple_read_ahead = g_q38_ple_read_ahead && !g_q38_ple_ram;
+}
+
+// The routed experts' spans of a probe load (ModelOptions::expert_spans): the arch's resolver for the model's expert
+// columns on the load's cards, the equal split. Every command that loads a qwen38 Model calls it once, on the options
+// it hands the load.
+inline void set_q38_expert_spans(xenithium::arch::qwen38::ModelOptions &mo, const std::string &model_dir, size_t cards) {
+  namespace q38 = xenithium::arch::qwen38;
+  if (mo.moe_tp) mo.expert_spans = q38::expert_spans(q38::Config::parse(xenithium::model::ModelConfig::load(model_dir)), static_cast<int>(cards));
 }
 
 // The decode MoE's CPU path for cold experts: --moe-cpu off|auto|avx512|avx2, --moe-cpu-pct, --moe-cpu-threads and

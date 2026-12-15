@@ -100,29 +100,19 @@ ExpertStore::ExpertStore(Fabric &fabric, const Config &cfg, const kernels::MoeSh
     throw std::runtime_error("expert store: the MoE shape is for " + std::to_string(shape.cards) + " cards, the fabric has " + std::to_string(cards_));
   if (experts_ % cards_) throw std::runtime_error("expert store: experts do not split over the cards");
   per_card_ = tp_ ? experts_ : experts_ / cards_;
-  stride_ = lay_.stride;
   if (fp8_ && !tp_) throw std::runtime_error("expert store: FP8 experts need the expert TP layout (moe_tp)");
+  stride_ = expert_card_strides(cfg, shape);
   if (tp_) set_tp_layouts();
   hot_.assign(static_cast<size_t>(cards_) * layers_, 0);
   dev_.assign(hot_.size(), nullptr);
   cold_.assign(hot_.size(), nullptr);
 }
 
-// Every card's blob layout from its span of the expert columns. The store addresses every card's blobs by one stride,
-// so the cards' blobs must be one size: they are while the spans are the equal split.
+// Every card's blob layout from its span of the expert columns (its stride: stride_).
 void ExpertStore::set_tp_layouts() {
   for (int c = 0; c < cards_; ++c) {
-    size_t stride = 0;
-    if (fp8_) {
-      fp8_lay_.push_back(kernels::fp8_expert_layout(cfg_.hidden, cfg_.moe_inter, spans_[c]));
-      stride = fp8_lay_.back().stride;
-    } else {
-      tp_lay_.push_back(kernels::moe_tp_layout(cfg_.hidden, cfg_.moe_inter, spans_[c], &stride));
-    }
-    if (c == 0) stride_ = stride;
-    if (stride != stride_)
-      throw std::runtime_error("expert store: an expert's blob is " + std::to_string(stride) + " bytes on card " + std::to_string(c) + " and " +
-                               std::to_string(stride_) + " on card 0; the store holds one blob size for every card (give the cards equal spans of the expert columns)");
+    if (fp8_) fp8_lay_.push_back(kernels::fp8_expert_layout(cfg_.hidden, cfg_.moe_inter, spans_[c]));
+    else tp_lay_.push_back(kernels::moe_tp_layout(cfg_.hidden, cfg_.moe_inter, spans_[c], nullptr));
   }
 }
 
@@ -193,7 +183,6 @@ void ExpertStore::place(int64_t want, const std::vector<double> *rank) {
 void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &opt) {
   const auto t_all = clock_t_::now();
   stats_ = {};
-  const size_t S = stride_;
 
   // ---- placement (policy: see header) ----
   const int64_t want = opt.hot_per_card < 0 ? static_cast<int64_t>(per_card_) * layers_
@@ -203,22 +192,26 @@ void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &op
   for (const int h : hot_) max_hot = std::max(max_hot, h);
 
   const auto t_alloc = clock_t_::now();
-  // ---- memory: hot per (card, layer) in VRAM, cold in pinned host, 2 staging slots per card ----
+  // ---- memory: hot per (card, layer) in VRAM, cold in pinned host, 2 staging slots per card; every size in the
+  // card's own blob stride ----
   for (int c = 0; c < cards_; ++c)
     for (int l = 0; l < layers_; ++l) {
       const int h = hot_[idx(c, l)], cold = per_card_ - h;
-      if (h) dev_[idx(c, l)] = static_cast<uint8_t *>(fab_.alloc(c, static_cast<size_t>(h) * S));
+      if (h) dev_[idx(c, l)] = static_cast<uint8_t *>(fab_.alloc(c, static_cast<size_t>(h) * stride(c)));
       if (cold) {
-        cold_[idx(c, l)] = static_cast<uint8_t *>(fab_.alloc_host(static_cast<size_t>(cold) * S));
-        stats_.pinned_bytes += static_cast<uint64_t>(cold) * S;
+        cold_[idx(c, l)] = static_cast<uint8_t *>(fab_.alloc_host(static_cast<size_t>(cold) * stride(c)));
+        stats_.pinned_bytes += static_cast<uint64_t>(cold) * stride(c);
       }
     }
   std::vector<uint8_t *> stage(static_cast<size_t>(cards_) * 2, nullptr);
+  uint64_t stage_bytes = 0;  // every card's two staging slots
   if (max_hot)
-    for (auto &p : stage) {
-      p = static_cast<uint8_t *>(fab_.alloc_host(static_cast<size_t>(max_hot) * S));
-      stats_.pinned_bytes += static_cast<uint64_t>(max_hot) * S;
+    for (size_t i = 0; i < stage.size(); ++i) {
+      const size_t slot_bytes = static_cast<size_t>(max_hot) * stride(static_cast<int>(i / 2));
+      stage[i] = static_cast<uint8_t *>(fab_.alloc_host(slot_bytes));
+      stage_bytes += slot_bytes;
     }
+  stats_.pinned_bytes += stage_bytes;
   stats_.alloc_s = secs(t_alloc);
   // where every blob lives (EP: on its owner card only)
   loc_.assign(static_cast<size_t>(cards_) * layers_ * experts_, nullptr);
@@ -228,7 +221,7 @@ void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &op
       for (int e = 0; e < experts_; ++e) {
         if (!tp_ && owner(e) != c) continue;
         const size_t k = static_cast<size_t>(l) * experts_ + e;
-        loc_[loc_idx(c, l, e)] = (is_hot_[k] ? dev_ : cold_)[idx(c, l)] + static_cast<size_t>(slot_[k]) * S;
+        loc_[loc_idx(c, l, e)] = (is_hot_[k] ? dev_ : cold_)[idx(c, l)] + static_cast<size_t>(slot_[k]) * stride(c);
       }
   if (opt.hash) hash_.assign(static_cast<size_t>(layers_) * experts_ * (tp_ ? cards_ : 1), 0);
 
@@ -236,7 +229,10 @@ void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &op
   std::vector<int> inflight(static_cast<size_t>(cards_), -1);  // staging slot of the copy in flight
   if (!opt.native_dir.empty()) {
     if (fp8_) throw std::runtime_error("expert store: prepacked native blobs are int4; FP8 experts pack from the checkpoint");
-    if (!tp_ || cards_ != 2) throw std::runtime_error("expert store: native blobs are TP over 2 cards");
+    if (!prepacked_experts_fit(cfg_, tp_, spans_))
+      throw std::runtime_error("expert store: prepacked native blobs are two cards' equal halves of every expert under expert TP; this load has " +
+                               std::to_string(cards_) + " card" + (cards_ == 1 ? "" : "s") + (tp_ ? " with other spans of the expert columns" : " under EP") +
+                               " (leave native_dir empty: the experts are then read and packed from the checkpoint)");
     stats_.native = true;
     reader_.reset();
     load_native(opt, stage, inflight);
@@ -263,18 +259,21 @@ void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &op
       t0 = clock_t_::now();
       parallel_for(experts_, opt.pack_threads, [&](int e) {
         const size_t k = static_cast<size_t>(l) * experts_ + e;
-        auto dst_of = [&](int c) { return (is_hot_[k] ? stage[static_cast<size_t>(c) * 2 + s] : cold_[idx(c, l)]) + static_cast<size_t>(slot_[k]) * S; };
+        auto dst_of = [&](int c) {
+          return (is_hot_[k] ? stage[static_cast<size_t>(c) * 2 + s] : cold_[idx(c, l)]) + static_cast<size_t>(slot_[k]) * stride(c);
+        };
         if (!tp_) {
-          uint8_t *dst = dst_of(owner(e));
+          const int c = owner(e);
+          uint8_t *dst = dst_of(c);
           pack_expert(lay_, ck, buf, l, e, dst);
-          if (opt.hash) hash_[k] = blob_hash(dst, S);
+          if (opt.hash) hash_[k] = blob_hash(dst, stride(c));
           return;
         }
         if (fp8_) {  // FP8: each card's blob straight from the checkpoint tensors
           for (int c = 0; c < cards_; ++c) {
             uint8_t *dst = dst_of(c);
             pack_expert_fp8(fp8_lay_[static_cast<size_t>(c)], ck, buf, layer_experts_prefix(l), e, dst);
-            if (opt.hash) hash_[k * cards_ + c] = blob_hash(dst, S);
+            if (opt.hash) hash_[k * cards_ + c] = blob_hash(dst, stride(c));
           }
           return;
         }
@@ -290,9 +289,9 @@ void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &op
           uint8_t *dst = dst_of(c);
           const kernels::MoeBlobLayout &tl = tp_lay_[static_cast<size_t>(c)];
           const size_t content = kernels::moe_tp_content_bytes(tl, cfg_.hidden, spans_[c]);
-          if (content < S) std::memset(dst + content, 0, S - content);
+          if (content < stride(c)) std::memset(dst + content, 0, stride(c) - content);
           kernels::moe_split_tp(fl, cfg_.hidden, cfg_.moe_inter, spans_[c], full.data(), tl, dst);
-          if (opt.hash) hash_[k * cards_ + c] = blob_hash(dst, S);
+          if (opt.hash) hash_[k * cards_ + c] = blob_hash(dst, stride(c));
         }
       });
       stats_.pack_s += secs(t0);
@@ -302,9 +301,9 @@ void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &op
         const int h = hot_[idx(c, l)];
         if (!h) continue;
         // copy_batch first waits for this card's previous batch (the other staging slot).
-        fab_.copy(c).copy_batch(chunked(dev_[idx(c, l)], stage[static_cast<size_t>(c) * 2 + s], static_cast<size_t>(h) * S), false);
+        fab_.copy(c).copy_batch(chunked(dev_[idx(c, l)], stage[static_cast<size_t>(c) * 2 + s], static_cast<size_t>(h) * stride(c)), false);
         inflight[c] = s;
-        stats_.h2d_bytes += static_cast<uint64_t>(h) * S;
+        stats_.h2d_bytes += static_cast<uint64_t>(h) * stride(c);
       }
       stats_.h2d_wait_s += secs(t0);
       t0 = clock_t_::now();
@@ -324,7 +323,7 @@ void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &op
   }
   for (auto *p : stage)
     if (p) fab_.release(p);
-  stats_.pinned_bytes -= max_hot ? static_cast<uint64_t>(max_hot) * S * stage.size() : 0;  // staging is gone
+  stats_.pinned_bytes -= stage_bytes;  // staging is gone
   stats_.total_s = secs(t_all);
 }
 
@@ -334,8 +333,10 @@ void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &op
 // of pieces over every layer keeps the drive busy across layer boundaries: a reader thread takes the
 // next piece; a staging piece of layer l first waits until staging slot l % 2 is free (the H2D of
 // layer l - 2 done), cold pieces never wait. O_DIRECT (buffered where refused).
+// The file is two regions of [experts][stride], card 0's then card 1's, in the one stride of the equal halves:
+// load() calls this only for those spans (prepacked_experts_fit), so both cards' strides are that one.
 void ExpertStore::load_native(const ExpertStoreOptions &opt, std::vector<uint8_t *> &stage, std::vector<int> &inflight) {
-  const size_t S = stride_, region = S * static_cast<size_t>(experts_), file_bytes = region * 2;
+  const size_t S = stride(0), region = S * static_cast<size_t>(experts_), file_bytes = region * kPrepackedCards;
   const int rthreads = std::max(1, opt.read.threads * 2);
   const uint64_t piece = 16ull << 20;  // larger pieces would leave the readers idle at each layer's tail
   auto path_of = [&](int l) { return opt.native_dir + native_expert_file(l); };
@@ -483,12 +484,12 @@ void ExpertStore::load_native(const ExpertStoreOptions &opt, std::vector<uint8_t
 int64_t ExpertStore::verify(int threads) const {
   if (hash_.empty()) throw std::runtime_error("expert store: verify() needs load(..., hash = true)");
   if (moved_) throw std::logic_error("expert store: verify() after the live exchange moved blobs");
-  const size_t S = stride_;
   std::atomic<int64_t> bad{0};
   std::vector<uint8_t> back;
   for (int c = 0; c < cards_; ++c)
     for (int l = 0; l < layers_; ++l) {
-      const int h = hot_[idx(c, l)], cold = per_card_ - h;
+      const size_t S = stride(c);
+      const int h = hot_[idx(c, l)];
       if (h) {
         back.resize(static_cast<size_t>(h) * S);
         fab_.copy(c).copy_batch(chunked(back.data(), dev_[idx(c, l)], back.size()), true);
@@ -499,9 +500,14 @@ int64_t ExpertStore::verify(int threads) const {
         const uint8_t *p = (is_hot_[k] ? back.data() : cold_[idx(c, l)]) + static_cast<size_t>(slot_[k]) * S;
         if (blob_hash(p, S) != hash_[tp_ ? k * cards_ + c : k]) bad.fetch_add(1);
       });
-      (void)cold;
     }
   return bad.load();
+}
+
+std::optional<uint64_t> ExpertStore::packed_hash(int card, int layer, int expert) const {
+  if (hash_.empty()) return std::nullopt;
+  const size_t k = static_cast<size_t>(layer) * experts_ + expert;
+  return hash_[tp_ ? k * cards_ + card : k];
 }
 
 }  // namespace xenithium::arch::qwen38

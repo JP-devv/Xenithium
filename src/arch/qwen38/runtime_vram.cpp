@@ -95,7 +95,7 @@ int64_t rope_table_rows(const Config &cfg, const ModelOptions &opt) {
 }
 
 kernels::MoeShape model_moe_shape(const Config &cfg, const ModelOptions &opt, int cards) {
-  kernels::MoeShape s = moe_shape(cfg, cards, opt.moe_tp);
+  kernels::MoeShape s = moe_shape(cfg, cards, opt.moe_tp, opt.expert_spans);
   s.down_bf16 = opt.moe_down_bf16;
   s.rot = cfg.w_rotate || opt.moe_rotate;  // experts baked in a block-Hadamard basis
   s.w4_bias = opt.prefill_moe_bias;        // read only by the prefill W4A16 block gate_up
@@ -437,8 +437,8 @@ bool cold_flags_on(const ModelOptions &opt, bool staged, bool fetched) { return 
 
 ColdBytes cold_bytes(const Config &cfg, const ModelOptions &opt, int cards) {
   ColdBytes z;
-  const kernels::MoeShape moe = moe_shape(cfg, cards, opt.moe_tp);
-  expert_card_layout(cfg, moe, &z.blob);
+  const kernels::MoeShape moe = moe_shape(cfg, cards, opt.moe_tp, opt.expert_spans);
+  z.blob = expert_card_strides(cfg, moe);
   const bool cpu_off = opt.moe_cpu.mode == "off";  // the exchange and the fetch run only without the MoE CPU path
   const size_t experts = static_cast<size_t>(cfg.experts);
   if (opt.moe_tp && opt.prefill_cold_stage > 0) {

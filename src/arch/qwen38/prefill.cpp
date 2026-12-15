@@ -946,7 +946,7 @@ void Model::pf_layers_owner(int count) {
 // ~kPfFetchPer4K blobs per layer while a 4,096-row call computes a layer; more would stall the call).
 void Model::pf_fetch_lists(int m) {
   const int L = cfg_.layers, per = ms_.shape.per_card();
-  const size_t stride = experts_->stride(), n = static_cast<size_t>(L) * per;
+  const size_t n = static_cast<size_t>(L) * per;
   // one card: every blob the buffers hold (a layer computes long enough for them; nothing else uses the copy engine)
   const int cap = nc_ == 1 ? pf_fetch_cap_ : std::min<int>(pf_fetch_cap_, static_cast<int>(static_cast<int64_t>(kPfFetchPer4K) * m / 4096));
   for (int c = 0; c < nc_; ++c) {
@@ -958,6 +958,7 @@ void Model::pf_fetch_lists(int m) {
   for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
+    const size_t stride = experts_->stride(c);  // a buffer slot holds this card's blob
     for (int l = 0; l < L; ++l) {
       auto &src = K.pf.hsrc[static_cast<size_t>(l)];
       src.clear();
@@ -993,9 +994,9 @@ size_t Model::pf_fetch_gap(int l, int gap) const {
 void Model::pf_fetch_some(size_t bytes, int must, int last) {
   PfRun &R = *pf_run_;
   const int per = ms_.shape.per_card();
-  const size_t stride = experts_->stride();
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
+    const size_t stride = experts_->stride(c);  // the card's own blob bytes per copy and per slot
     auto &q = *K.pf.side;
     size_t left = bytes;
     while (R.fq_l[c] <= last) {

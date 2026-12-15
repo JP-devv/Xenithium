@@ -47,9 +47,14 @@ std::string expert_name(int layer, int expert, const char *proj, const char *par
 // The host bytes the load's early expert reader holds for one MoE layer read ahead of its packing (every routed
 // expert's checkpoint bytes: FP8 experts read 3 x hidden x inter code bytes each, W4 ones a packed blob's stride).
 [[nodiscard]] double expert_read_bytes_per_layer(const Config &c);
-// Whether a load reads the routed experts ahead of their packing: every load but TP2's from a baked model's prepacked
-// blobs (native_blob_dir), which are read as they are placed.
-[[nodiscard]] bool reads_experts_ahead(const std::string &model_dir, bool moe_tp, int cards);
+// A baked model's prepacked blobs (native_blob_dir) are two cards' equal halves of every expert: the bake writes that
+// layout and no other, and nothing in the files names it. A load takes them only under expert TP with exactly those
+// spans; every other load reads the checkpoint's tensors and packs its own cards' blobs.
+inline constexpr int kPrepackedCards = 2;
+[[nodiscard]] bool prepacked_experts_fit(const Config &c, bool moe_tp, const util::CardSpans &spans);
+// Whether a load reads the routed experts ahead of their packing: every load but the one that takes a baked model's
+// prepacked blobs (prepacked_experts_fit, native_blob_dir), which are read as they are placed.
+[[nodiscard]] bool reads_experts_ahead(const std::string &model_dir, const Config &c, bool moe_tp, const util::CardSpans &spans);
 
 // ---- FP8 experts (Config::fp8_experts: the Qwen4 FP8 checkpoint), packed per card into kernels::fp8_expert_layout's TP blob.
 // A tensor-name prefix names the experts of one MoE: layer_experts_prefix(L) for the trunk, "mtp.layers.0.mlp.experts."

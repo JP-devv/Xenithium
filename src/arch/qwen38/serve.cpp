@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <numeric>
 #include <span>
 #include <sstream>
 #include <string_view>
@@ -58,10 +59,10 @@ int step_rows_cap_of(const serve::Options &o) {
 // W4A16 blocks at 32K); one card without that shape (Flash-Next's 640 columns) has only the older per-segment W4A8 and
 // keeps w4a16. Two cards keep w4a16: their W4A8 blocks read the prompt at the same speed (the cold experts' reads set the
 // pace there) and change the numerics. FP8 experts have one form, W8A16 (experts_option_conflict refuses the int4 forms).
-std::string_view prefill_moe_of(const serve::Options &o, const Config &c) {
+std::string_view prefill_moe_of(const serve::Options &o, const Config &c, const util::CardSpans &expert_spans) {
   if (o.prefill_moe != "auto") return o.prefill_moe;
   if (c.fp8_experts()) return "w4a16";
-  kernels::MoeShape card = moe_shape(c, o.tp, true);
+  kernels::MoeShape card = moe_shape(c, o.tp, true, expert_spans);
   card.rot = c.w_rotate;
   const bool a8_blocks = o.tp == 4 || (o.tp == 1 && kernels::moe_rows_blk8_shape(card));
   return a8_blocks ? "w4a8" : "w4a16";
@@ -125,7 +126,10 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.ple_ram = o.ple_ram;
   mo.ple_read_ahead = o.ple_read_ahead && !o.ple_ram;  // (in RAM: nothing to read ahead)
   mo.prefill_chunk = o.prefill_chunk > 0 ? o.prefill_chunk : 4096;
-  mo.prefill_moe_a8 = prefill_moe_of(o, Config::parse(cfg)) == "w4a8";
+  // The routed experts' columns per card, resolved here once for the load and its plan (the equal split): every shape,
+  // blob layout and size below reads this table.
+  mo.expert_spans = expert_spans(Config::parse(cfg), o.tp);
+  mo.prefill_moe_a8 = prefill_moe_of(o, Config::parse(cfg), mo.expert_spans) == "w4a8";
   mo.prefill_moe_bias = o.prefill_moe == "w4a16-fast";
   mo.prefill_dense_a8 = o.prefill_dense == "w8a8" || o.prefill_dense == "w8a8-row";
   mo.prefill_dense_a8_row = o.prefill_dense == "w8a8-row";
@@ -195,14 +199,15 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
     for (std::string t; std::getline(ss, t, ',');)
       if (!t.empty()) mo.moe_cpu.cores.push_back(std::atoi(t.c_str()));
   }
-  if (const auto why = experts_option_conflict(Config::parse(cfg), mo, o.tp)) throw serve::OptionError(backend_rule(BackendRule::experts), *why);
+  if (const auto why = experts_option_conflict(Config::parse(cfg), mo)) throw serve::OptionError(backend_rule(BackendRule::experts), *why);
   return mo;
 }
 
-// The expert blobs a load sets aside out of the hot experts' VRAM when `cold` experts stay cold before the set-aside
-// (cold_vram: the sizes the load allocates), with their tables counted as whole blobs of the expert stride.
-int64_t cold_set_aside_blobs(const Config &c, const ModelOptions &mo, int cards, size_t stride, int64_t cold) {
+// The expert blobs a load sets aside on `card` out of the hot experts' VRAM when `cold` experts stay cold before the
+// set-aside (cold_vram: the sizes the load allocates), with their tables counted as whole blobs of the card's stride.
+int64_t cold_set_aside_blobs(const Config &c, const ModelOptions &mo, int cards, int card, int64_t cold) {
   const ColdVram cv = cold_vram(c, mo, cards, cold);
+  const size_t stride = cv.blob_bytes[static_cast<size_t>(card)];
   return cv.blobs + static_cast<int64_t>((cv.table_bytes + stride - 1) / stride);
 }
 
@@ -251,17 +256,22 @@ memory::Demand demand(const serve::Options &o, const model::ModelConfig &cfg, st
   model::DeployParams p;
   p.cards = cards, p.context = o.context, p.seqs = o.slots, p.kv_bytes = o.kv == "bf16" ? 2 : 1, p.kv_v4 = o.kv == "int8-v4", p.drafter = !mo.mtp_dir.empty();
   p.kv_shard = mo.kv_split == kernels::QsaKvSplit::tokens ? model::DeployParams::KvShard::tokens : model::DeployParams::KvShard::heads;
+  if (mo.moe_tp) {  // the decode floor counts the card that reads the most of every expert: the widest span
+    int widest = 0;
+    for (int card = 0; card < mo.expert_spans.cards; ++card) widest = std::max(widest, mo.expert_spans[card].len);
+    p.expert_share = static_cast<double>(widest) / c.moe_inter;
+  }
   const model::Budget b = arch->budget(ck, p);
-  size_t stride = 0;
-  expert_card_layout(c, moe_shape(c, cards, true), &stride);  // TP2: each card holds its half of every expert; TP1 whole (int4 or FP8)
+  // each card holds its span of every expert (one card: whole experts), int4 or FP8, in its own blob stride
+  const std::vector<size_t> strides = expert_card_strides(c, moe_shape(c, cards, mo.moe_tp, mo.expert_spans));
   // the weights as the load reads them: the dense store's plans sized from the checkpoints' tensors; the MTP layer also
-  // holds its own routed experts in the target's blob layout
+  // holds its own routed experts in the target's blob layout (the card with the largest blobs counts)
   double weights_gib = static_cast<double>(std::ranges::max(load::dense_card_bytes(ck, dense_plan_of(ck, *arch, mo, cards).specs, cards))) / G;
   if (!mo.mtp_dir.empty()) {
     const bool kv_by_tokens = mo.kv_split == kernels::QsaKvSplit::tokens && c.kv_heads < cards;  // (QsaShape::kv_ways() > 1)
     const auto mck = model::Checkpoint::open(mo.mtp_dir);
     const size_t mtp_dense = std::ranges::max(load::dense_card_bytes(mck, mtp_dense_plan_of(mck, mo, kv_by_tokens).specs, cards));
-    weights_gib += static_cast<double>(mtp_dense + static_cast<size_t>(c.experts) * stride) / G;
+    weights_gib += static_cast<double>(mtp_dense + static_cast<size_t>(c.experts) * std::ranges::max(strides)) / G;
   }
   // the runtime as the load allocates it (model_vram: the functions its buffers are sized with), the image tower, and
   // what no function sizes
@@ -307,17 +317,20 @@ memory::Demand demand(const serve::Options &o, const model::ModelConfig &cfg, st
                  .grown_keep_gib = Model::pool_fill_keep_gib((o.context + kPage - 1) / kPage * kPage) + Model::drafter_warm_up_gib(mo)},
           .experts = memory::ExpertDemand{.total = static_cast<int64_t>(c.layers) * c.experts,
                                           .moe_layers = c.layers,
-                                          .card_bytes_each = static_cast<double>(stride),
-                                          .host_bytes_each = static_cast<double>(stride) * cards,
+                                          .card_bytes_each = std::vector<double>(strides.begin(), strides.end()),
+                                          // a cold expert pins every card's blob
+                                          .host_bytes_each = static_cast<double>(std::reduce(strides.begin(), strides.end())),
                                           .pinned_hot = mo.hot >= 0 ? std::optional<int64_t>(mo.hot) : std::nullopt,
-                                          .cold_set_aside = [c, mo, cards, stride](int64_t cold) { return cold_set_aside_blobs(c, mo, cards, stride, cold); },
+                                          .cold_set_aside = [c, mo, cards](int64_t cold, int card) { return cold_set_aside_blobs(c, mo, cards, card, cold); },
                                           .keep_gib = Model::drafter_warm_up_gib(mo)},
           .host = {.embed_gib = static_cast<double>(c.vocab) * c.hidden * 2 / G,
                    .prefix_gib = mo.snap_gib,
                    .process_gib = util::kLoadHostOverheadGib,
                    .keep_gib = util::kHostKeepGib,
                    // the reader holds at most kExpertReadAhead layers (fewer on a host with less than four times that free)
-                   .load_peak_gib = (reads_experts_ahead(o.model_dir, mo.moe_tp, cards) ? kExpertReadAhead * expert_read_bytes_per_layer(c) / G : 0.0) +
+                   .load_peak_gib = (reads_experts_ahead(o.model_dir, c, mo.moe_tp, mo.expert_spans)
+                                         ? kExpertReadAhead * expert_read_bytes_per_layer(c) / G
+                                         : 0.0) +
                                     kLoadStagingGibPerCard * cards},
           .decode_step_bytes = model::least_decode_step_bytes(*arch, ck, p)};
 }
@@ -369,7 +382,7 @@ class Backend final : public serve::Backend {
     if (m.has_dflash())  // --drafter-feature
       std::fprintf(stderr, "server: the DFlash drafter reads the target's %s (--drafter-feature %s)\n",
                    o_.drafter_feature == "attention-input" ? "attention inputs (the HC mix)" : "streams' mean", o_.drafter_feature.c_str());
-    const std::string_view pf_moe = m.config().fp8_experts() ? "w8a16 (FP8 experts)" : prefill_moe_of(o_, m.config());
+    const std::string_view pf_moe = m.config().fp8_experts() ? "w8a16 (FP8 experts)" : prefill_moe_of(o_, m.config(), mo.expert_spans);
     std::fprintf(stderr, "server: prompt reads run the experts %.*s (--prefill-moe %s)\n", static_cast<int>(pf_moe.size()), pf_moe.data(),
                  o_.prefill_moe.c_str());
     if (ls.prefill_fetch > 0)  // --prefill-fetch
