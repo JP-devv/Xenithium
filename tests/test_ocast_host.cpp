@@ -179,6 +179,91 @@ void test_tracker() {
   wrong.profile = "nope";
   expect(refuses([&] { t.begin(0, 11, wrong); }, "nope"), "an unknown profile is refused");
 }
+
+// Per-route and per-profile think exits: the bundle itself sets no thinking budget, as OpenCAST v6.2 bundles do.
+void test_exit_choice() {
+  auto w = xenithium::test::small_bundle(S, H, L);
+  auto sub = [&](const std::string &a, const std::string &b) {
+    const size_t at = w.policy.find(a);
+    expect(at != std::string::npos, "the test bundle has " + a);
+    if (at != std::string::npos) w.policy.replace(at, a.size(), b);
+  };
+  sub(R"("min_think_tokens":4,)", R"("min_think_tokens":30,)");
+  sub(R"("max_think_tokens":100,)", R"("max_think_tokens":0,)");
+  sub(R"("think_exit_by_effort":)", R"("think_exit_by_route":{"Code":{"max_think_tokens":8}},"think_exit_by_effort":)");
+  sub(R"("fast":{"alpha_scale":0.5})", R"("fast":{"alpha_scale":0.5,"think_after":1,"think_exit":{"min_think_tokens":2,"max_think_tokens":6,"bias_start":3.0}})");
+  const auto o = m::Ocast::parse(w.bytes(), "t");
+  const auto &code = o.think_exit_by_route.at("code");
+  const auto &fast = o.profiles.at("fast");
+  expect(code.max_think == 8 && code.min_think == 8 && code.enabled && code.bias_max == 12.f && code.reserve_output == 10 && o.think_exit.min_think == 30 && o.think_exit.max_think == 0,
+         "a route's think exit inherits the bundle's, its minimum no higher than its budget");
+  expect(fast.has_exit && fast.think_after == 1 && fast.exit.bias_start == 3.f && fast.exit.ramp == 50 && !o.profiles.at("quality").has_exit && o.profiles.at("quality").think_after == -1,
+         "a profile's think_after and think exit");
+  expect(m::OcastThinkExit{}.min_think == 256, "the default minimum");
+
+  const auto &mu = o.find("router.mu")->data, &rw = o.find("router.w")->data;
+  const size_t W = static_cast<size_t>(S) * H;
+  auto towards = [&](size_t route) {
+    std::vector<uint16_t> h(W);
+    for (size_t j = 0; j < W; ++j) {
+      const float v = mu[j] + 5 * rw[route * W + j];
+      uint32_t b;
+      std::memcpy(&b, &v, 4);
+      h[j] = static_cast<uint16_t>(b >> 16);
+    }
+    return h;
+  };
+  m::SteerTracker t(o, 1, 4);
+  uint64_t id = 0;
+  auto limit = [&](size_t route, const std::string &effort, const std::string &profile, bool tools) {
+    auto r = request();
+    r.effort = effort, r.profile = profile, r.tools = tools;
+    t.begin(0, ++id, r);
+    t.prompt_row(0, towards(route));
+    return t.view(0).max_think;
+  };
+  expect(limit(0, "", "", false) == 8 && limit(0, "Medium", "", false) == 8, "no effort, or medium: the route's budget");
+  expect(limit(1, "", "", false) == 0, "a route without one: the bundle's");
+  expect(limit(0, "low", "", false) == 20 && limit(0, "minimal", "", false) == 20 && limit(0, "high", "", false) == 0 && limit(0, "xhigh", "", false) == 0 && limit(0, "max", "", false) == 0,
+         "an effort the request asks for goes before the route");
+  expect(limit(0, "", "", true) == 0 && limit(0, "low", "", true) == 20, "a request with tools never takes the route's");
+  expect(limit(0, "high", "fast", false) == 6 && limit(0, "", "FAST", true) == 6 && limit(0, "", "quality", false) == 8, "a named profile's think exit goes first, one without leaves it to the route");
+  auto o2 = o;
+  o2.tools_profile = "fast";
+  m::SteerTracker t2(o2, 1, 4);
+  auto r2 = request();
+  r2.tools = true;
+  t2.begin(0, 1, r2);
+  expect(t2.view(0).max_think == 6, "the tools profile's think exit, without its name in the request");
+
+  // the bias itself, token by token: from 8 tokens on the code route, from 6 on the fast profile
+  auto first_bias = [&](size_t route, const std::string &profile) {
+    limit(route, "", profile, false);
+    k::SteerRow row[4];
+    for (int i = 1; i <= 25; ++i) {
+      const int32_t tok = i;
+      t.plan(0, &tok, 1, nullptr, 0, row);
+      if (t.bias(0, 0).add > 0) return i;
+      t.commit(0, Outs(static_cast<size_t>(k::kSteerMaxGates)).data(), 1, nullptr);
+    }
+    return 0;
+  };
+  expect(first_bias(0, "") == 8 && first_bias(0, "fast") == 6, "</think> is raised from the route's or the profile's budget on");
+  limit(0, "", "fast", false);
+  k::SteerRow row[4];
+  const int32_t a[3] = {1, 2, 3};
+  t.plan(0, a, 3, nullptr, 0, row);
+  const bool f = row[0].phase == 3;
+  limit(0, "", "", false);
+  t.plan(0, a, 3, nullptr, 0, row);
+  expect(f && row[0].phase == 2 && row[1].phase == 2 && row[2].phase == 3, "a profile's think_after ends the first phase, else the bundle's");
+  // a preempted request keeps its route's budget
+  auto r = request();
+  limit(0, "", "", false);
+  t.end(0, true);
+  t.begin(0, id, r, std::span<const int32_t>(a, 3));
+  expect(t.view(0).max_think == 8 && t.view(0).think == 3, "a preempted request keeps its route's budget");
+}
 }  // namespace
 
 int main() {
@@ -186,6 +271,7 @@ int main() {
   test_route_profile();
   test_loop();
   test_tracker();
+  test_exit_choice();
   std::printf("%s\n", g_failures ? "FAILED" : "all passed");
   return g_failures ? 1 : 0;
 }

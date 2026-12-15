@@ -181,12 +181,15 @@ The prompt path's held-out perplexity is the same in both (2.7977).
 
 `--steering FILE` (`XEN_STEERING`) loads an OpenCAST bundle (`.ocast`, versions as `src/model/ocast.cpp` reads them): a set
 of directions that nudge the residual streams after some layers while a reply is written. The weights stay as they are.
+The format and the method are by Code000: [RadianceOpenCast](https://github.com/Code000-211/RadianceOpenCast) (see NOTICE).
 
 - **What runs.** The last prompt row picks a route (the kind of task). On every generated row the route's experts and the
   token gates then move the four streams (`hc_steer`, one launch per steered layer, inside the recorded step graph). A
   bundle with a think exit also raises the logit of `</think>` when a thinking block runs in circles.
 - **Per request.** `"steering": false` switches it off, `"steering": "NAME"` picks a profile of the bundle, `true` or
-  nothing lets the request's tools and `reasoning_effort` pick it. A server without a bundle answers 400 to a request
+  nothing lets the request's tools and `reasoning_effort` pick it. The thinking budget comes from the profile when the
+  request names one or brings tools, else from a `reasoning_effort` other than `medium`, else from the route (a short
+  question gets less than a proof), each where the bundle sets one. A server without a bundle answers 400 to a request
   that asks for steering.
 - **Speculation.** Draft rows are steered along their own branch of the tree, and the gates' state moves on only with the
   rows that were accepted. The drafter itself is not steered, so it may guess less well.

@@ -37,7 +37,7 @@ struct OcastTensor {
 struct OcastThinkExit {
   bool enabled = false;
   int close_token = -1;  // -1: the request's
-  int min_think = 2048;
+  int min_think = 256;   // never above max_think in a bundle read from a file
   int gate = -1;         // the gate whose controller triggers it
   float threshold = 0.15f, full = 1.f;
   int max_think = 0;     // 0 = none
@@ -51,6 +51,9 @@ struct OcastThinkExit {
 struct OcastProfile {
   bool skip_answer = false, skip_think = false;
   float alpha_scale = 1.f;
+  int think_after = -1;  // -1: the bundle's
+  bool has_exit = false;
+  OcastThinkExit exit;   // with has_exit: for a request that names the profile or brings tools
 };
 
 struct OcastGate {
@@ -89,6 +92,7 @@ struct Ocast {
   bool skip_answer_on_tools = false;
   OcastThinkExit think_exit;
   std::map<std::string, OcastThinkExit> think_exit_by_effort;
+  std::map<std::string, OcastThinkExit> think_exit_by_route;  // by the route's name, lower case
   std::map<std::string, OcastTensor> tensors;
 
   // Reads and checks a file (size, layout, SHA-256, finite values, every tensor the policy names at its shape).
@@ -162,6 +166,7 @@ class SteerTracker {
     int64_t think = 0, out = 0;
     bool thinking = false, looped = false;
     float u = 0.f;  // the think-exit gate's controller
+    int min_think = 0, max_think = 0;  // the request's think exit
   };
   [[nodiscard]] View view(int slot) const;
 
@@ -176,6 +181,7 @@ class SteerTracker {
     uint64_t id = 0;
     SteerRequest req;
     const OcastProfile *prof = nullptr;
+    const OcastThinkExit *exit = nullptr;  // exit_cfg(), again once the route is known
     bool routed = false;
     Ocast::Route route;
     Pos pos;
@@ -190,6 +196,10 @@ class SteerTracker {
   };
   [[nodiscard]] Pos after(const Seq &q, Pos p, int32_t token) const;
   [[nodiscard]] int phase(const Seq &q, const Pos &p) const;
+  // The think exit of a request: its profile's when it names the profile or brings tools, else its effort's when it asks
+  // for one other than medium, else its route's, else the bundle's. A request with tools never takes its route's: a short
+  // turn of an agent ("continue") looks like a question with a short answer.
+  [[nodiscard]] const OcastThinkExit &exit_cfg(const Seq &q) const;
   const Ocast &o_;
   int max_rows_;
   std::vector<Seq> seqs_;
