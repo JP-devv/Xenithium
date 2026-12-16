@@ -5865,6 +5865,62 @@ void test_prefill_fit() {
          "prefill fit: a call 20x over its prediction does not change the parts of the prompts after it (parts per ~100-row prompt: " + list + ")");
 }
 
+// A short prompt's call beside decoding streams: parts of prefill_part_ms while the steps are shorter, parts of about
+// one decode step once the steps are longer (each part costs the new request a step; the decoders lose the call's
+// time either way).
+void test_part_follows_step() {
+  constexpr int kCallUs = 20000 + 100 * 100;  // a ~100-row call: 20 ms + 0.1 ms per row
+  auto most_parts = [&](int step_us) {
+    FakeModel fm(3, 8192, 256, kVocab);
+    fm.split_layers = 32;
+    fm.step_us = step_us;
+    fm.pf_us_fixed = 20000;
+    fm.pf_us_row = 100;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.prefix_cache = false;
+    bc.prefill_part_ms = 10;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    core::SamplingParams dp;
+    dp.temperature = 0;
+    dp.ignore_eos = true;
+    dp.max_tokens = 1 << 20;
+    e.submit(1, prompt_of(8, 5), dp);  // decodes all along
+    for (int w = 0; w < 5000; ++w) {
+      {
+        std::lock_guard<std::mutex> lk(c.mu);
+        if (!c.toks[1].empty()) break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    core::SamplingParams p;
+    p.temperature = 0;
+    p.ignore_eos = true;
+    p.max_tokens = 2;
+    int most = 0;
+    size_t done = 0;
+    for (int i = 0; i < 4; ++i) {
+      const int p0 = fm.split_parts;
+      e.submit(static_cast<uint64_t>(10 + i), prompt_of(20 + i, 96 + i), p);
+      c.wait(++done, 30);
+      if (i > 0) most = std::max(most, fm.split_parts - p0);  // the first call teaches the cost fit
+    }
+    e.cancel(1);
+    c.wait(done + 1, 30);
+    e.stop();
+    expect(fm.errors == 0, "part length: no slot misuse at " + std::to_string(step_us) + " us steps");
+    return most;
+  };
+  const int short_steps = most_parts(1000), long_steps = most_parts(kCallUs * 3 / 4);
+  std::printf("  part length: most parts per ~30 ms call beside 1 ms steps %d, beside ~22 ms steps %d\n", short_steps, long_steps);
+  expect(short_steps >= 3, "part length: beside short steps a call runs in parts of prefill_part_ms (" + std::to_string(short_steps) + " parts)");
+  expect(long_steps >= 1 && long_steps <= 2,
+         "part length: beside steps longer than prefill_part_ms a part takes about one step (" + std::to_string(long_steps) + " parts)");
+}
+
 // ---------------------------------------------------------------- the console's endpoints (/xenithium/v1/*),
 // the cached tokens, the metrics additions and the model's identity, API keys, the generation trace
 
@@ -7058,6 +7114,7 @@ int main() {
   test_prefix_cache();
   test_prefix_policy();
   test_prefill_fit();
+  test_part_follows_step();
   test_prefill_inputs();
   test_warm_up();
   test_constraint(dir);
