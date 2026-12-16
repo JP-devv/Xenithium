@@ -126,6 +126,26 @@ void test_loop() {
   expect(!m::steer_loop(r, 128), "text that does not repeat is none");
 }
 
+
+// More preempted requests than the tracker keeps: the one parked longest is dropped, the others keep their route.
+void test_parked_limit(const m::Ocast &o, std::span<const uint16_t> h) {
+  m::SteerTracker t(o, 1, 8);
+  const auto parked = static_cast<uint64_t>(m::SteerTracker::kParkedMax) + 1;
+  for (uint64_t id = 1; id <= parked; ++id) {
+    t.begin(0, id, request());
+    t.prompt_row(0, h);
+    t.end(0, true);
+  }
+  t.begin(0, 1, request());  // no prompt row: a request that comes back keeps the route it took, a new one has none
+  const bool oldest_dropped = t.view(0).route == -1;
+  bool others_kept = true;
+  for (uint64_t id = 2; id <= parked; ++id) {
+    t.begin(0, id, request());
+    others_kept &= t.view(0).route == 0;
+  }
+  expect(oldest_dropped && others_kept, "past the parked limit the request parked longest is dropped");
+}
+
 void test_tracker() {
   const auto o = m::Ocast::parse(xenithium::test::small_bundle(S, H, L).bytes(), "t");
   const auto &mu = o.find("router.mu")->data, &w = o.find("router.w")->data;
@@ -167,6 +187,7 @@ void test_tracker() {
   t.begin(0, 8, request());
   t.prompt_row(0, h);
   expect(t.view(0).out == 0, "a new request starts fresh");
+  test_parked_limit(o, h);
   // a periodic run in the thinking block: the loop raises the close bias
   bool raised = false;
   for (int i = 0; i < 30; ++i) {

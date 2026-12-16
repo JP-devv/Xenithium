@@ -55,7 +55,6 @@ constexpr double kNoScore = -1e30;     // below any route's score
 constexpr float kRampEps = 1e-6f;
 constexpr float kLoopState = 2.5f;     // the controller state a loop leaves: above any think-exit threshold
 constexpr float kHardClose = 10000.f;  // the close token's bias when only the reserved output is left
-constexpr size_t kParkedMax = 64;
 
 // The loop detector's ring holds each thinking token's loop-gate score, scaled up so that small moves of the cosine
 // count, plus a small share of the streams' energy to tell tokens of one score apart.
@@ -608,7 +607,9 @@ void SteerTracker::begin(int slot, uint64_t id, const SteerRequest &r, std::span
 void SteerTracker::end(int slot, bool keep) {
   Seq &q = seqs_[static_cast<size_t>(slot)];
   if (keep && q.req.on) {
-    if (parked_.size() >= kParkedMax) parked_.erase(parked_.begin());  // (cancelled while preempted: nobody asks for them again)
+    if (parked_.size() >= kParkedMax)
+      parked_.erase(std::ranges::min_element(parked_, {}, [](const auto &entry) { return entry.second.parked_at; }));
+    q.parked_at = ++park_tick_;
     const uint64_t id = q.id;
     parked_[id] = std::move(q);
   }

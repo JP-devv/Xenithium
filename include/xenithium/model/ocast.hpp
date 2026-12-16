@@ -153,6 +153,9 @@ class SteerTracker {
   // slot; `replied`: what it wrote before (its prompt holds it now), which sets its phase.
   void begin(int slot, uint64_t id, const SteerRequest &r, std::span<const int32_t> replied = {});
   void end(int slot, bool keep);
+  // The preempted requests it keeps (one cancelled while preempted never comes back): past them, the one parked
+  // longest is dropped (it starts over as a new request if it does come back).
+  static constexpr size_t kParkedMax = 64;
   [[nodiscard]] bool on(int slot) const { return seqs_[static_cast<size_t>(slot)].req.on; }
   // The last prompt row's streams (bf16 bits): the route is taken from the first one after begin().
   void prompt_row(int slot, std::span<const uint16_t> h);
@@ -189,6 +192,7 @@ class SteerTracker {
   static constexpr int kRing = kSteerLoopRing;
   struct Seq {
     uint64_t id = 0;
+    uint64_t parked_at = 0;  // when it was parked (park_tick_), for the limit
     SteerRequest req;
     const OcastProfile *prof = nullptr;
     const OcastThinkExit *exit = nullptr;  // exit_cfg(), again once the route is known
@@ -214,6 +218,7 @@ class SteerTracker {
   int max_rows_;
   std::vector<Seq> seqs_;
   std::unordered_map<uint64_t, Seq> parked_;
+  uint64_t park_tick_ = 0;
 };
 
 // A periodic run in the last values of a ring (newest at ring[(n - 1) % kSteerLoopRing]): a period of 1 .. 20 tokens
