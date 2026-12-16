@@ -384,6 +384,8 @@ const OcastThinkExit &Ocast::exit_for(const std::string &effort) const {
   return think_exit;
 }
 
+int Ocast::loop_gate() const { return think_exit.gate >= 0 && think_exit.gate < static_cast<int>(gates.size()) ? think_exit.gate : 0; }
+
 const OcastProfile *Ocast::profile(const std::string &name, bool tools, const std::string &effort) const {
   static const OcastProfile plain;
   if (!name.empty()) {
@@ -569,21 +571,23 @@ void SteerTracker::commit(int slot, const k::SteerGateOut *gate_out, int n, cons
       const bool sees = ph >= 2 && ((c.phase_mask >> (ph - 2)) & 1);
       q.u = sees ? std::max(0.f, c.kp * q.e[i] + c.ki * q.I[i] + c.kd * (q.e[i] - before)) : 0.f;
     }
-    // the loop detector: gate 0's reading of each thinking token, a run that repeats itself
+    // the loop detector: the loop gate's reading of each thinking token, a run that repeats itself
     q.looped = false;
     if (G == 0) continue;
     if (ph != 2 && ph != 3) {
       q.ring_n = 0;
       continue;
     }
-    if (!((o_.gates[0].cfg.phase_mask >> (ph - 2)) & 1)) continue;
-    q.ring[static_cast<size_t>(q.ring_n++ % kRing)] = g[0].score * 1000.f + 0.01f * std::sqrt(std::max(0.f, g[0].energy0));
+    const int lg = o_.loop_gate();
+    const auto li = static_cast<size_t>(lg);
+    const k::SteerGateCfg &c = o_.gates[li].cfg;
+    if (!((c.phase_mask >> (ph - 2)) & 1)) continue;
+    q.ring[static_cast<size_t>(q.ring_n++ % kRing)] = g[li].score * 1000.f + 0.01f * std::sqrt(std::max(0.f, g[li].energy0));
     if (q.ring_n >= 2 * kRing) q.ring_n -= kRing;
     if (steer_loop(q.ring, q.ring_n)) {
       q.looped = true;
-      const k::SteerGateCfg &c = o_.gates[0].cfg;
-      if (exit_gate == 0) q.u = c.kp * kLoopState + c.ki * std::max(c.i_max, kLoopState);
-      q.I[0] = c.i_max, q.e[0] = 1.f;  // the brake itself goes to its limit
+      if (exit_gate == lg) q.u = c.kp * kLoopState + c.ki * std::max(c.i_max, kLoopState);
+      q.I[li] = c.i_max, q.e[li] = 1.f;  // the brake itself goes to its limit
     }
   }
 }

@@ -109,6 +109,9 @@ struct Ocast {
   [[nodiscard]] int last_layer() const;         // the last layer anything above happens at
   [[nodiscard]] kernels::SteerMove expert_move(int e, int l) const;
   [[nodiscard]] const OcastThinkExit &exit_for(const std::string &effort) const;
+  // The gate the loop detector watches: the bundle's think exit's gate (pid_gate_index), the first one when that names
+  // none of the gates. Only with gates.
+  [[nodiscard]] int loop_gate() const;
   // The profile a request runs: by name, else by its tools and effort. nullptr: an unknown name.
   [[nodiscard]] const OcastProfile *profile(const std::string &name, bool tools, const std::string &effort) const;
 

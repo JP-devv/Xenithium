@@ -180,6 +180,32 @@ void test_tracker() {
   expect(refuses([&] { t.begin(0, 11, wrong); }, "nope"), "an unknown profile is refused");
 }
 
+// The loop detector watches the think exit's gate (pid_gate_index), not always the first one.
+void test_loop_gate() {
+  for (const int watched : {0, 1}) {
+    auto w = xenithium::test::small_bundle(S, H, L);
+    const std::string from = R"("pid_gate_index":0)";
+    w.policy.replace(w.policy.find(from), from.size(), R"("pid_gate_index":)" + std::to_string(watched));
+    const auto o = m::Ocast::parse(w.bytes(), "t");
+    m::SteerTracker t(o, 1, 4);
+    std::array<bool, 2> looped{};
+    for (const int still : {0, 1}) {  // the gate whose reading repeats; the other one's never does
+      t.begin(0, static_cast<uint64_t>(still + 1), request());
+      k::SteerRow row[4];
+      for (int i = 0; i < 30; ++i) {
+        const int32_t tok = 1;
+        t.plan(0, &tok, 1, nullptr, 0, row);
+        Outs g(static_cast<size_t>(k::kSteerMaxGates));
+        for (int x = 0; x < 2; ++x) g[static_cast<size_t>(x)].score = x == still ? 1.f : static_cast<float>(i * i % 127);
+        t.commit(0, g.data(), 1, nullptr);
+      }
+      looped[static_cast<size_t>(still)] = t.view(0).looped;
+    }
+    expect(o.loop_gate() == watched && looped[static_cast<size_t>(watched)] && !looped[static_cast<size_t>(1 - watched)],
+           "the loop detector watches gate " + std::to_string(watched) + ", the think exit's");
+  }
+}
+
 // Per-route and per-profile think exits: the bundle itself sets no thinking budget, as OpenCAST v6.2 bundles do.
 void test_exit_choice() {
   auto w = xenithium::test::small_bundle(S, H, L);
@@ -271,6 +297,7 @@ int main() {
   test_route_profile();
   test_loop();
   test_tracker();
+  test_loop_gate();
   test_exit_choice();
   std::printf("%s\n", g_failures ? "FAILED" : "all passed");
   return g_failures ? 1 : 0;
