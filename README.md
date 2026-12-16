@@ -368,7 +368,8 @@ docker compose stop console
 
 The containers get the host's network and home folder, and all but `server` its process table (`compose.yaml` lists
 what and why). The `server` service, a network service, reads the checkpoints and the project's settings and writes
-only `.cache/` and `build/launch/`: set `XEN_CHECKPOINTS` to the folder that holds your checkpoints to keep the rest of
+only `.cache/`, `build/launch/` and `~/.local/state/xenithium` (the learned hot-expert rankings, shared with native
+runs): set `XEN_CHECKPOINTS` to the folder that holds your checkpoints to keep the rest of
 your home folder out of it (by default it reads the whole home folder). None gets the host's Docker socket: holding it
 is root on the host, and the server and the console are network services.
 Without it, the checks

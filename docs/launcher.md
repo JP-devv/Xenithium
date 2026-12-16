@@ -219,8 +219,9 @@ clears the line), `↑` `↓` PgUp PgDn / `End` scroll the transcript, `F4` star
   `server.log` (its output; the previous launch's is kept as `server.prev.log`), `server.pid`, `preview.env`,
   `bench.log` (the Benchmark tab's run output, tailed in its log panel), `rank.log` / `rank.pid` (a
   make-hot-rank.sh run).
-- `.cache/experts/<model folder>/`: `hot-rank.xrc` (the ranking, recorded by the server while it serves);
-  `--experts DIR` points the launcher elsewhere (the script always uses the repo's).
+- `~/.local/state/xenithium/experts/<model folder>/` (`$XDG_STATE_HOME/xenithium/experts/` when set; outside the
+  checkout, so a new checkout or release keeps it): `hot-rank.xrc` (the ranking, recorded by the server while it
+  serves); `--experts DIR` points the launcher elsewhere (the server's `auto` always uses this folder).
 
 `server.env`, `profiles/` and `.cache/` are local files (`.gitignore`).
 

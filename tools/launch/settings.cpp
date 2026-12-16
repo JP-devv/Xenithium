@@ -28,6 +28,8 @@
 #include "xenithium/serve/options.hpp"
 #include "xenithium/settings/check.hpp"
 #include "xenithium/settings/docs.hpp"
+#include "xenithium/settings/resolve.hpp"
+#include "xenithium/settings/state_dir.hpp"
 #include "xenithium/util/cards.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/host_mem.hpp"
@@ -479,6 +481,8 @@ bool reads_mtp(std::string_view arch) {
 }
 
 bool is_moe_arch(std::string_view arch) { return model::arch_settings(arch).has.has(settings::Capability::expert_tiering); }
+
+std::string default_experts_root(const std::string &root) { return settings::experts_root(settings::process_environment(), root); }
 
 std::string experts_dir_of(const std::string &experts_root, const ModelInfo &m) { return m.name.empty() ? "" : join_path(experts_root, m.name); }
 

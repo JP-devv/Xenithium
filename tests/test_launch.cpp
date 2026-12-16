@@ -1621,8 +1621,9 @@ void test_experts(const std::string &root) {
   std::string s = run({});
   expect(has(s, "recorded from this run on") && has(s, "server creates"), "experts: a MoE model without a ranking yet: the card and the list say the server records it");
   expect(!has(s, "invalid") && !has(s, "no hot-expert ranking"), "experts: a ranking that does not exist yet is not a problem (the server records it)");
-  expect(has(app.preview(), "--hot-rank") && has(app.preview(), ".cache/experts/moe-n/hot-rank.xrc"),
-         "experts: the script resolves auto to the model's ranking file even before it exists (the server creates it)");
+  // (the preview shows the home folder as ~, so the folder's tail: settings::experts_root's own test is test_settings)
+  expect(has(app.preview(), "--hot-rank") && has(app.preview(), "xenithium/experts/moe-n/hot-rank.xrc"),
+         "experts: the script resolves auto to the model's ranking file in the experts folder even before it exists (the server creates it)");
   // The launch checks mention the ranking.
   s = run({ch('1'), ch('r')});
   expect(app.popup_open() && has(s, "hot-expert ranking"), "launch checks: the MoE ranking line");

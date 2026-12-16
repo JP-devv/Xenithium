@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -28,6 +29,7 @@
 #include "xenithium/settings/profile.hpp"
 #include "xenithium/settings/render.hpp"
 #include "xenithium/settings/resolve.hpp"
+#include "xenithium/settings/state_dir.hpp"
 
 namespace st = xenithium::settings;
 namespace serve = xenithium::serve;
@@ -454,6 +456,39 @@ struct Scratch {
   }
 };
 
+// The auto ranking's folder: $XDG_STATE_HOME (absolute) or $HOME/.local/state, outside the checkout; a file the
+// checkout's old .cache/experts/ still holds is noted for the server to copy, and once copied it is not noted again.
+void test_ranking_folder(const Scratch &s, const st::ProfileOf &moe) {
+  const auto ranked_in = [&](std::vector<std::pair<std::string, std::string>> env) {
+    return st::resolve({.root = s.root.string(), .settings_file = (s.root / "server.env").string(), .environment = std::move(env), .profile_of = moe});
+  };
+  const std::string home = (s.root / "home").string();
+  const std::string in_home = home + "/.local/state/xenithium/experts/ckpt/hot-rank.xrc";
+  expect(ranked_in({{"HOME", home}}).values.at("XEN_HOT_RANK") == in_home, "ranking folder: HOME's .local/state/xenithium/experts");
+  expect(ranked_in({{"HOME", home}, {"XDG_STATE_HOME", "/state"}}).values.at("XEN_HOT_RANK") == "/state/xenithium/experts/ckpt/hot-rank.xrc",
+         "ranking folder: XDG_STATE_HOME's xenithium/experts");
+  expect(ranked_in({{"HOME", home}, {"XDG_STATE_HOME", "relative"}}).values.at("XEN_HOT_RANK") == in_home,
+         "ranking folder: a relative XDG_STATE_HOME is ignored, as the XDG spec reads it");
+  expect(!ranked_in({{"HOME", home}}).ranking_import, "ranking folder: no file in the checkout's old folder, nothing to copy");
+
+  const std::filesystem::path legacy = s.root / ".cache/experts/ckpt/hot-rank.xrc";
+  std::filesystem::create_directories(legacy.parent_path());
+  const std::string bytes = "XRC1 learned counts";
+  s.write(".cache/experts/ckpt/hot-rank.xrc", bytes);
+  expect(!ranked_in({}).ranking_import, "ranking folder: without HOME the old folder is the folder, nothing to copy");
+  const st::Resolved old = ranked_in({{"HOME", home}});
+  expect(old.ranking_import && old.ranking_import->from == legacy.string() && old.ranking_import->to == in_home,
+         "ranking folder: a file in the checkout's old folder is noted for the server to copy");
+  if (!old.ranking_import) return;
+  const std::optional<std::string> error = st::import_ranking(*old.ranking_import);
+  std::stringstream copied;
+  copied << std::ifstream(in_home).rdbuf();
+  expect(!error && copied.str() == bytes, "ranking folder: the copy lands whole (" + error.value_or("copied") + ")");
+  expect(!ranked_in({{"HOME", home}}).ranking_import, "ranking folder: once copied, nothing more to copy");
+  const std::optional<std::string> missing = st::import_ranking({.from = (s.root / "none.xrc").string(), .to = in_home + ".x"});
+  expect(missing && missing->find("none.xrc") != std::string::npos, "ranking folder: a failed copy names the file (" + missing.value_or("") + ")");
+}
+
 void test_resolve_layers() {
   const Scratch s;
   const st::Resolved r = s.resolve({});
@@ -501,7 +536,8 @@ void test_resolve_files() {
   const auto moe = [](const std::string &) { return xenithium::model::arch_settings("qwen38"); };
   const st::Resolved ranked = st::resolve({.root = s.root.string(), .settings_file = (s.root / "server.env").string(), .profile_of = moe});
   expect(ranked.values.at("XEN_HOT_RANK") == (s.root / ".cache/experts/ckpt/hot-rank.xrc").string(),
-         "resolve: XEN_HOT_RANK auto is the checkpoint's ranking file where the arch tiers its experts");
+         "resolve: XEN_HOT_RANK auto is the checkpoint's ranking file where the arch tiers its experts (no HOME: the checkout's folder)");
+  test_ranking_folder(s, moe);
   expect(s.resolve({}).values.at("XEN_HOT_RANK").empty(), "resolve: XEN_HOT_RANK auto is empty where the arch has no expert tiers");
   s.write("server.env", "XEN_MODEL=" + (s.root / "ckpt").string() + "\nXEN_THINKING_DEFAULT=off\n");
   const st::Resolved alias = s.resolve({});

@@ -159,6 +159,9 @@ std::vector<std::string> ffmpeg_candidates();
 // <experts_root>/<model folder>/; `auto` resolves there (scripts/start-server.sh does the same).
 bool reads_mtp(std::string_view arch);  // the arch reads an MTP drafter (XEN_MTP), its own layer (self) or a checkpoint
 bool is_moe_arch(std::string_view arch);  // qwen38: a hot / cold expert split
+// The experts folder the server's auto ranking uses for this process's environment (settings::experts_root: outside
+// the checkout); --experts names another.
+std::string default_experts_root(const std::string &root);
 std::string experts_dir_of(const std::string &experts_root, const struct ModelInfo &m);
 struct ExpertFile {
   std::string path;  // resolved; "" = none (an empty setting)

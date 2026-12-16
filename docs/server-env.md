@@ -224,7 +224,7 @@ gets what differs from the model's file and the defaults; keys it already lists 
 | `XEN_KV_SPLIT` | `heads` | `--kv-split` | qwen38 on four cards (`XEN_Q38_TP` 4): how the two cards that share a KV head store its KV cache.<br><br>`heads`  both cards hold every token of the head (each card stores half of the model's KV)<br>`tokens`  each card holds every other token (each card stores a quarter)<br><br>Gives (tokens): + KV pool: about 1.75x the tokens per GiB, so longer or more conversations fit.<br>Takes (tokens): - a little decode speed (one more exchange between the two cards per attention layer), - a small numerics change.<br>Needs: four cards; other card counts and models refuse `tokens`. |
 | `XEN_HOT` | empty | `--hot` | MoE models: how many routed experts live in GPU memory (hot), counted over ALL layers.<br><br>`10000`  10,000 experts in VRAM, each split over the cards<br>`empty`  auto: as many as fit (`0` means the same)<br><br>The other experts stay in pinned host RAM and are read over PCIe when needed, which is slower. They must fit the host's free RAM.<br><br>Gives (more hot experts): + decode speed and + prompt reading speed.<br>Takes (more hot experts): - VRAM, so a smaller KV pool.<br>Note: a count past what fits is cut at load. More would make the driver page memory, and every step would run many times slower.<br>Memory: the plan below shows what a value costs. |
 | `XEN_RESERVE` | `0.25` | `--reserve` | GiB of VRAM kept free on each card after loading.<br><br>Gives: + room for other programs that need GPU memory, and for the driver.<br>Takes: - hot experts on qwen38 (slower decode and prompts), - auto KV pool on qwen35 / llama / flint.<br><br>Tip: raise it if something else needs GPU memory. |
-| `XEN_HOT_RANK` | `auto` | `--hot-rank` | MoE models: the ranking that decides WHICH experts are hot at startup: the most used ones.<br><br>The server records it while it serves. It counts the experts your requests use, saves the file every 60 s of decoding and at exit, and the next start puts the most used experts in GPU memory.<br><br>`auto`  this model's file in `.cache/experts/`<br>`a path`  that file (also recorded)<br>`empty`  the default placement, nothing recorded<br><br>Note: nothing is needed before the first start. That run uses the default placement and creates the file.<br>Tip: `scripts/make-hot-rank.sh` (the Experts tab) seeds it from sample chats. Delete the file to start over. |
+| `XEN_HOT_RANK` | `auto` | `--hot-rank` | MoE models: the ranking that decides WHICH experts are hot at startup: the most used ones.<br><br>The server records it while it serves. It counts the experts your requests use, saves the file every 60 s of decoding and at exit, and the next start puts the most used experts in GPU memory.<br><br>`auto`  this model's file in `~/.local/state/xenithium/experts/` (`$XDG_STATE_HOME/xenithium/experts/` when set), outside the checkout: a new checkout or release keeps it<br>`a path`  that file (also recorded)<br>`empty`  the default placement, nothing recorded<br><br>Note: nothing is needed before the first start. That run uses the default placement and creates the file.<br>Tip: `scripts/make-hot-rank.sh` (the Experts tab) seeds it from sample chats. Delete the file to start over. |
 | `XEN_MOE_CPU` | `off` | `--moe-cpu` | qwen38: the CPU computes part of the experts that did not fit in GPU memory (cold experts), while the cards compute the rest.<br><br>A cold expert normally crosses PCIe to reach its card. The CPU reads it from RAM itself.<br><br>`off`  the cards compute every expert<br>`auto`  the best instruction set this CPU has; a CPU with neither stays off<br>`avx512`  AVX-512 BF16: AMD Zen 4 / 5, Intel Xeon 4th gen and later<br>`avx2`  AVX2 + FMA: most x86 CPUs since 2013<br><br>Gives: + decode speed when part of the experts are cold (big contexts, a fresh ranking).<br>Takes: - CPU: one block of cores per card, fully busy while decoding.<br>Output: changes in the last bits (another summation order). |
 | `XEN_MOE_CPU_THREADS` | `8` | `--moe-cpu-threads` | Threads per card for the CPU path. Each card has its own pool.<br><br>Tip: 8 + 8 fills a 16-core CPU. Use fewer on a smaller one: 6 on 12 cores. |
 | `XEN_MOE_CPU_CORES` | empty | `--moe-cpu-cores` | First CPU core of each card's pool, written `A,B`: card 0 from core A, card 1 from core B.<br><br>`empty`  core 0, then one block of cores per card<br>`-1`  not pinned |
@@ -342,8 +342,12 @@ Not listed by the launcher unless shown (its hidden settings: listed when set or
 
 A MoE model (qwen38) may hold only part of its routed experts in VRAM; the rest stay in pinned host memory and are read
 over PCIe when a token routes to them. Which experts are hot decides how often that happens. One file per model feeds
-it, `.cache/experts/<model folder>/hot-rank.xrc` of the repo (the `auto` value of `XEN_HOT_RANK`; git-ignored, so a
-re-clone starts without it: copy the folder over to keep it):
+it, `hot-rank.xrc` in the experts folder (the `auto` value of `XEN_HOT_RANK`):
+
+    $XDG_STATE_HOME/xenithium/experts/<model folder>/hot-rank.xrc     when XDG_STATE_HOME is set (an absolute path)
+    ~/.local/state/xenithium/experts/<model folder>/hot-rank.xrc      otherwise
+
+The folder is outside the checkout, so a new checkout, a release tree or a container finds what the last one learned.
 
 | file | setting | written by | read | archs |
 | --- | --- | --- | --- | --- |
@@ -352,7 +356,19 @@ re-clone starts without it: copy the folder over to keep it):
 - The ranking is learned: the server counts which experts the decode steps read and keeps a long-term score per expert
   (half-life 60 minutes of decode traffic); the next boot puts the best-scored experts in VRAM. The first run of a model
   starts from the default placement (an even split) and creates the file after its first minute of decoding. Delete the
-  file to start over. The hot set stays as placed at boot until the next start.
+  file to start over. With the expert exchange on (`XEN_EXPERT_EXCHANGE`, the default on one and two cards) the VRAM
+  set then follows the traffic within the first minutes; with the MoE CPU path on, the exchange is off and the set
+  stays as placed at boot until the next start, so a missing ranking costs more there.
+- Upgrading from a version that kept the rankings in the checkout (`.cache/experts/<model folder>/` of the repo): a
+  server started from that same checkout copies a model's old file to the experts folder at its first start (the log
+  says `hot-expert ranking ...: copied from the checkout's old folder`). From a fresh clone or another release tree,
+  copy the old checkout's folder over once:
+
+      mkdir -p ~/.local/state/xenithium && cp -r OLD_CHECKOUT/.cache/experts ~/.local/state/xenithium/
+
+  or let the server learn it again.
+- Docker Compose mounts `$XDG_STATE_HOME/xenithium` (default `~/.local/state/xenithium`) into every service at the
+  same path, so the containers and native runs share the rankings; `scripts/docker.sh` creates the folder.
 - Optional: `scripts/make-hot-rank.sh` replaces the file with the counts of a calibration run on 40 sample chats (a
   start before any traffic; the server then keeps recording on top of it).
 - `scripts/make-hot-rank.sh [--model DIR] [--out F] [--prompts F.jsonl] [--gen N]` needs `build/xenithium-probe` and

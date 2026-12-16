@@ -729,7 +729,7 @@ struct App::Impl {
       const std::string_view runs = util::env_text("XEN_BENCH_RUNS").value_or("");  // the variable xenithium-bench itself reads
       cfg.bench_runs = !runs.empty() ? std::string(runs) : join_path(home_dir(), ".xenithium/bench/runs");
     }
-    if (cfg.experts_dir.empty()) cfg.experts_dir = join_path(cfg.root, ".cache/experts");
+    if (cfg.experts_dir.empty()) cfg.experts_dir = default_experts_root(cfg.root);
     if (cfg.model_envs_dir.empty()) cfg.model_envs_dir = join_path(cfg.root, "models");
     welcome = cfg.live && !is_file(cfg.env_path);
     cat = library_catalog();

@@ -32,7 +32,7 @@ target_link_libraries(xenithium_util PUBLIC ${CMAKE_DL_LIBS} Threads::Threads)
 # generated from them (flags, help, docs tables, schema). Host only, std + JSON only: what it needs from the archs arrives
 # as data (settings::Profile) through the arch registry.
 add_library(xenithium_settings STATIC
-  settings/catalog.cpp settings/names.cpp settings/check.cpp settings/profile.cpp settings/rules.cpp settings/env_file.cpp settings/resolve.cpp settings/render.cpp settings/docs.cpp
+  settings/catalog.cpp settings/names.cpp settings/check.cpp settings/profile.cpp settings/rules.cpp settings/env_file.cpp settings/resolve.cpp settings/render.cpp settings/docs.cpp settings/state_dir.cpp
   settings/catalog/model_network.cpp settings/catalog/capacity.cpp settings/catalog/speculative.cpp settings/catalog/prompt.cpp
   settings/catalog/numerics.cpp settings/catalog/trained_select.cpp settings/catalog/sampling.cpp settings/catalog/queue.cpp
   settings/catalog/runtime.cpp settings/catalog/diagnostics.cpp settings/catalog/adapters.cpp)
