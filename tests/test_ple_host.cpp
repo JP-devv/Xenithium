@@ -180,11 +180,11 @@ void test_layout_and_reads(const m::Checkpoint &ck, const q38::Config &cfg, q38:
   }
 }
 
-// The int4 rows: what the bake writes (quant::ple_int4_rows) is what the server reads (ple_int4_row_dequant).
+// The int4 rows: what the bake writes (quant::ple_int4_rows) is what the server reads (kernels::ple_int4_row_dequant).
 void test_int4_rows() {
   namespace q = xenithium::quant;
-  constexpr int kDim = 128, kG = q::kPleInt4Group;
-  const size_t rb = q::ple_int4_row_bytes(kDim);
+  constexpr int kDim = 128, kG = k::kPleInt4Group;
+  const size_t rb = k::ple_int4_row_bytes(kDim);
   expect(rb == 72, "int4 rows: 128 values in 72 bytes (64 of codes, 4 fp16 scales)");
 
   // Layout, by hand: group 0 = -8 .. 7 in steps of 1 (exact at scale 1), group 1 all zero, group 2 = 2 x group 0 with
@@ -203,7 +203,7 @@ void test_int4_rows() {
     std::memcpy(&d0, row.data() + 64, 2);
     std::memcpy(&d2, row.data() + 64 + 4, 2);
     expect(row[0] == 0x10 && row[7] == 0xfe && d0 == 0x3c00 && d2 == 0xc000, "int4 rows: even element in the low nibble, code c = value + 8, fp16 scales 1 and -2");
-    q38::ple_int4_row_dequant(row.data(), kDim, back.data());
+    k::ple_int4_row_dequant(row.data(), kDim, back.data());
     bool same = true;
     for (int i = 0; i < kDim; ++i) same &= k::bf16_value(back[static_cast<size_t>(i)]) == val(i);
     expect(same && e2 == 0 && r2 > 0, "int4 rows: values on the grid come back exactly (zero group and negative scale too)");
@@ -225,7 +225,7 @@ void test_int4_rows() {
     q::ple_int4_rows(src.data(), kRows, kDim, rows.data(), &e2, &r2);
     int bad = 0;
     for (int r = 0; r < kRows; ++r) {
-      q38::ple_int4_row_dequant(rows.data() + static_cast<size_t>(r) * rb, kDim, back.data());
+      k::ple_int4_row_dequant(rows.data() + static_cast<size_t>(r) * rb, kDim, back.data());
       for (int g = 0; g < kDim / kG; ++g) {
         double ge = 0, amax = 0;
         for (int i = g * kG; i < (g + 1) * kG; ++i) {

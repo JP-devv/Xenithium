@@ -1,4 +1,4 @@
-// xenithium-bake ple: the PLE n-gram table, BF16 -> int8 rows (one fp32 scale per row).
+// xenithium-bake ple: the PLE n-gram table, BF16 -> int8 rows (one fp32 scale per row) or int4 rows (--bits 4).
 // xenithium-bake ple --src BF16_DIR --out DIR [--bits 8|4] [--shards A-B] [--per-file 16] [--threads 32]
 // --bits 4: U8 [rows][dim / 2 + dim / 16] int4 rows (q::ple_int4_rows: groups of 32, fp16 scale each) in ple-int4-NN.
 // Every table shard...ngram_embedding.shard_S.weight` BF16 [rows][dim] becomes U8 [rows][dim + 4]
@@ -16,6 +16,7 @@
 #include <thread>
 
 #include "bake.hpp"
+#include "xenithium/kernels/embed/ple_ref.hpp"
 #include "xenithium/quant/export.hpp"
 
 namespace xenithium::bake {
@@ -75,7 +76,7 @@ int cmd_ple(const Args &a) {
       const int dim = static_cast<int>(t.dim(1));
       std::vector<uint16_t> src(static_cast<size_t>(t.bytes / 2));
       // parallel preads + conversion by row blocks
-      const size_t rb = bits == 4 ? q::ple_int4_row_bytes(dim) : static_cast<size_t>(dim) + 4;
+      const size_t rb = bits == 4 ? xenithium::kernels::ple_int4_row_bytes(dim) : static_cast<size_t>(dim) + 4;
       store.emplace_back(static_cast<size_t>(rows) * rb);
       uint8_t *dst = store.back().data();
       std::vector<double> pe(static_cast<size_t>(threads), 0.0), pr(static_cast<size_t>(threads), 0.0);
