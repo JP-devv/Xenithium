@@ -108,7 +108,7 @@ struct Layout {
   static_assert(kQcPiecesPerItem * kDQ * kQcPiece == 3 * kQcPart, "the items' pieces cover the three digits");
 };
 
-template <int G, bool V4, bool SPLIT>
+template <int G, bool V4, bool SPLIT, bool MEAN>
 class QsaPfXmxK;
 template <int G>
 class QsaPfXmxQCodeK;
@@ -409,10 +409,13 @@ inline void finish_gated16(esimd::simd<float, 16> x, float l, const float *gp, q
 
 // The attention of `rows` rows at G q heads per kv head (V4: int8-v4 KV, else int8), each finished into out
 // ([rows][aq][256] bf16, gated by y's gate columns: head h's at y[r ldy + 512 h + 256 ..], the qkv projection's layout);
-// SPLIT: over this card's half of the tokens, the row's states to the pair (sp) instead
-template <int G, bool V4, bool SPLIT>
+// SPLIT: over this card's half of the tokens, the row's states to the pair (sp) instead (pair_combine adds the means);
+// MEAN (V4, not SPLIT): the kv head's V means (v_mean [hkv][256], QsaWeights::v_mean) added in the finish
+template <int G, bool V4, bool SPLIT, bool MEAN = false>
 sycl::event attend(sycl::queue &q, int rows, int hkv, const QsaCache &c, const int32_t *rec, int rstride, int seg_rows, const int32_t *sel,
-                   const int32_t *sel_n, const uint8_t *codes, const float *y, int ldy, qsa_bf16 *out, QsaPfXmxSplit sp) {
+                   const int32_t *sel_n, const uint8_t *codes, const float *y, int ldy, qsa_bf16 *out, QsaPfXmxSplit sp,
+                   const float *v_mean = nullptr) {
+  static_assert(!MEAN || (V4 && !SPLIT), "the means are added where a V4 row ends on this card");
   using L = Layout<G>;
   constexpr int Hi = L::kHeadsPerItem;
   constexpr int kOwn = G / 2;  // SPLIT: the card's own q heads of the kv head's G (the others are the partner's)
@@ -424,7 +427,7 @@ sycl::event attend(sycl::queue &q, int rows, int hkv, const QsaCache &c, const i
   const uint32_t *vsp = reinterpret_cast<const uint32_t *>(c.vs);
   const int32_t *pages0 = c.pages;
   const int slot_pages = c.slot_pages;
-  return q.parallel_for<QsaPfXmxK<G, V4, SPLIT>>(
+  return q.parallel_for<QsaPfXmxK<G, V4, SPLIT, MEAN>>(
       sycl::nd_range<3>({static_cast<size_t>(rows), static_cast<size_t>(hkv), static_cast<size_t>(kDQ)}, {1, 1, kDQ}),
       [=](sycl::nd_item<3> it) SYCL_ESIMD_KERNEL {
         esimd::slm_init<L::kSlm>();
@@ -635,7 +638,11 @@ sycl::event attend(sycl::queue &q, int rows, int hkv, const QsaCache &c, const i
               for (int tt = 0; tt < 2; ++tt)
 #pragma unroll
                 for (int jj = 0; jj < 4; ++jj) x.template select<4, 8>(4 * tt + jj) = o.template select<4, 1>(((2 * gg + tt) * G + h) * 16 + jj * 4);
-              vrot_finish_gated(x, lsum[h], gate + gg * kVRotBlock, orow + gg * kVRotBlock);
+              if constexpr (MEAN)
+                vrot_finish_gated(x, lsum[h], gate + gg * kVRotBlock, v_mean + static_cast<size_t>(kvh) * kD + d0 + gg * kVRotBlock,
+                                  orow + gg * kVRotBlock);
+              else
+                vrot_finish_gated(x, lsum[h], gate + gg * kVRotBlock, orow + gg * kVRotBlock);
             }
           } else {
 #pragma unroll
@@ -653,7 +660,7 @@ sycl::event attend(sycl::queue &q, int rows, int hkv, const QsaCache &c, const i
 template <int G>
 sycl::event attend_group(sycl::queue &q, int rows, int hkv, int aq, QsaKv kv, const QsaCache &c, const int32_t *rec, int rstride, int seg_rows,
                          const qsa_bf16 *qrows, const int32_t *sel, const int32_t *sel_n, uint8_t *codes, const float *y, int ldy, qsa_bf16 *out,
-                         const std::optional<QsaPfXmxSplit> &split) {
+                         const std::optional<QsaPfXmxSplit> &split, const float *v_mean) {
   qcodes<G>(q, rows, hkv, aq, qrows, codes);  // (in order on q: the attention reads them; the next batch's waits for this one)
   const bool v4 = kv == QsaKv::i8v4;
   if (split) {
@@ -662,6 +669,7 @@ sycl::event attend_group(sycl::queue &q, int rows, int hkv, int aq, QsaKv kv, co
                 : attend<G, false, true>(q, rows, hkv, c, rec, rstride, seg_rows, sel, sel_n, codes, y, ldy, out, *split);
     }
   }
+  if (v4 && v_mean) return attend<G, true, false, true>(q, rows, hkv, c, rec, rstride, seg_rows, sel, sel_n, codes, y, ldy, out, {}, v_mean);
   return v4 ? attend<G, true, false>(q, rows, hkv, c, rec, rstride, seg_rows, sel, sel_n, codes, y, ldy, out, {})
             : attend<G, false, false>(q, rows, hkv, c, rec, rstride, seg_rows, sel, sel_n, codes, y, ldy, out, {});
 }
@@ -670,12 +678,13 @@ sycl::event attend_group(sycl::queue &q, int rows, int hkv, int aq, QsaKv kv, co
 
 sycl::event qsa_attn_pf_xmx(sycl::queue &q, int rows, int hkv, int aq, QsaKv kv, const QsaCache &c, const int32_t *rec, int rstride, int seg_rows,
                             const qsa_bf16 *qrows, const int32_t *sel, const int32_t *sel_n, uint8_t *qcodes_buf, const float *y, int ldy, qsa_bf16 *out,
-                            const std::optional<QsaPfXmxSplit> &split) {
+                            const std::optional<QsaPfXmxSplit> &split, const float *v_mean) {
   const int group = hkv > 0 && aq % hkv == 0 ? aq / hkv : 0;
   if (rows < 1 || hkv < 1 || std::ranges::find(kQsaPfXmxGroups, group) == kQsaPfXmxGroups.end() || (kv != QsaKv::i8 && kv != QsaKv::i8v4) || !c.k ||
       !c.v || !c.ks || !c.vs || !c.pages || !qrows || !qcodes_buf)
     throw std::invalid_argument("qsa_attn_pf_xmx: rows, 6, 8 or 12 q heads per kv head (aq " + std::to_string(aq) + ", hkv " + std::to_string(hkv) +
                                 "), the int8 or int8-v4 cache with its scales, q and its codes' buffer");
+  if (v_mean && kv != QsaKv::i8v4) throw std::invalid_argument("qsa_attn_pf_xmx: V means (QsaWeights::v_mean) centre the int8-v4 KV only");
   if (split ? (hkv != 1 || group != kQsaPfXmxSplitGroup || split->side < 0 || split->side > 1 || !split->pend || !split->peer_inbox || split->rows_max < 1 ||
                split->row0 < 0 || split->row0 + rows > split->rows_max)
             : (!y || ldy < 2 * kD * aq || !out))
@@ -685,11 +694,11 @@ sycl::event qsa_attn_pf_xmx(sycl::queue &q, int rows, int hkv, int aq, QsaKv kv,
                                       : "qsa_attn_pf_xmx: the gates (ldy " + std::to_string(ldy) + " >= 512 aq) and the output");
   switch (group) {
     case 6:
-      return attend_group<6>(q, rows, hkv, aq, kv, c, rec, rstride, seg_rows, qrows, sel, sel_n, qcodes_buf, y, ldy, out, split);
+      return attend_group<6>(q, rows, hkv, aq, kv, c, rec, rstride, seg_rows, qrows, sel, sel_n, qcodes_buf, y, ldy, out, split, v_mean);
     case 8:
-      return attend_group<8>(q, rows, hkv, aq, kv, c, rec, rstride, seg_rows, qrows, sel, sel_n, qcodes_buf, y, ldy, out, split);
+      return attend_group<8>(q, rows, hkv, aq, kv, c, rec, rstride, seg_rows, qrows, sel, sel_n, qcodes_buf, y, ldy, out, split, v_mean);
     default:
-      return attend_group<12>(q, rows, hkv, aq, kv, c, rec, rstride, seg_rows, qrows, sel, sel_n, qcodes_buf, y, ldy, out, split);
+      return attend_group<12>(q, rows, hkv, aq, kv, c, rec, rstride, seg_rows, qrows, sel, sel_n, qcodes_buf, y, ldy, out, split, v_mean);
   }
 }
 

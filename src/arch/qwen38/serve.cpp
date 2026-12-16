@@ -143,6 +143,7 @@ ModelOptions model_options_at(const serve::Options &o, const model::ModelConfig 
   mo.yarn_tiers = o.yarn_tiers == "on";  // YaRN per request past the trained positions
   mo.kv = o.kv == "bf16" ? kernels::QsaKv::bf16 : o.kv == "int8-v4" ? kernels::QsaKv::i8v4 : kernels::QsaKv::i8;
   mo.kv_split = o.kv_split == "tokens" ? kernels::QsaKvSplit::tokens : kernels::QsaKvSplit::heads;
+  mo.kv_v_mean = o.kv_v4_centre && mo.kv == kernels::QsaKv::i8v4;  // (the settings refuse it with another KV)
   qsa_prefill_options(o, Config::parse(cfg), mo);
   // The MTP layer's KV in the target's dtype; its KV per token as a target QSA layer's (bf16: 1,088 B per card).
   mo.mtp_kv = mo.kv;
@@ -552,8 +553,9 @@ class Backend final : public serve::Backend {
   double prefill_part_ms() const override { return model_->cards() == 4 ? 90 : 12; }
 
   void start(core::BatchEngine &be, const text::Tokenizer &tok, bool warmup) override {
-    if (!warmup) return;
     Model &m = *model_;
+    if (m.centres_v()) calibrate_v_means(tok);  // before any request and any graph (Model::calibrate_v_means)
+    if (!warmup) return;
     const int g0 = m.graphs_recorded(), d0 = m.mtp_graphs_recorded();
     m.set_learning(false);  // synthetic warm-up traffic does not enter the recorded ranking
     const double ms = be.warm_up(serve::warm_plan(tok, adapter_->prefill_chunk(), adapter_->capacity(), be.model().prompt_logprobs, m.slots()));
@@ -576,6 +578,20 @@ class Backend final : public serve::Backend {
   }
 
  private:
+  // int8-v4 V centring: the V means from the server's fixed calibration text (serve::calibration_tokens), cut to the
+  // context; the ranking of hot experts does not learn from it.
+  void calibrate_v_means(const text::Tokenizer &tok) {
+    Model &m = *model_;
+    std::vector<int32_t> tokens = serve::calibration_tokens(tok);
+    tokens.resize(static_cast<size_t>(std::min<int64_t>(static_cast<int64_t>(tokens.size()), m.capacity())));
+    const auto t0 = std::chrono::steady_clock::now();
+    m.set_learning(false);
+    const int rows = m.calibrate_v_means(tokens);
+    m.set_learning(true);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "server: int8-v4 V means from %d calibration tokens (%.0f ms)\n", rows, ms);
+  }
+
   // The layouts' buckets: the first (2,048 tokens: rows that select every block) and the one up to 65,536 tokens
   // (Model::bound_bucket), which together hold every step whose rows sit within 64K tokens.
   static constexpr int64_t kLayoutBoundMax = 65536;

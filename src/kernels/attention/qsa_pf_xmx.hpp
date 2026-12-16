@@ -32,10 +32,11 @@ struct QsaPfXmxSplit {
 // seg_rows: the rows' positions and slots (rows.hpp seg_row); qrows: [rows][aq][256] (as the K codes); sel / sel_n: the
 // rows' selected blocks; qcodes: [rows][hkv][qsa_pf_xmx_qcode_row_bytes(aq / hkv)] scratch (QsaRowsScratch::xmx_qcodes);
 // y / ldy: the rows' qkv projection (fp32, head h's gate at y[r ldy + 512 h + 256 ..]); out: [rows][aq][256] the gated
-// attention (o_proj's input); split: the KV split by tokens (states to the pair; y and out unused). Launches q's codes,
-// then the attention, in order on q.
+// attention (o_proj's input); split: the KV split by tokens (states to the pair; y and out unused). v_mean: int8-v4's
+// V means (QsaWeights::v_mean, [hkv][256]; null = none), added where a row ends here (with the split pair_combine adds
+// them). Launches q's codes, then the attention, in order on q.
 sycl::event qsa_attn_pf_xmx(sycl::queue &q, int rows, int hkv, int aq, QsaKv kv, const QsaCache &c, const int32_t *rec, int rstride, int seg_rows,
                             const qsa_bf16 *qrows, const int32_t *sel, const int32_t *sel_n, uint8_t *qcodes, const float *y, int ldy, qsa_bf16 *out,
-                            const std::optional<QsaPfXmxSplit> &split = std::nullopt);
+                            const std::optional<QsaPfXmxSplit> &split = std::nullopt, const float *v_mean = nullptr);
 
 }  // namespace xenithium::kernels

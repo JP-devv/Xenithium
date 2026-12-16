@@ -324,6 +324,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     throw std::invalid_argument("qwen38 model: steps above 32 rows run the W4A16 experts tensor-parallel, without rotation and without the CPU path");
   gs_ = GdnSet::from(*dense_, cfg_, nc_);
   qs_ = QsaSet::from(*dense_, cfg_, nc_, opt.kv, opt.kv_split);
+  if (opt.kv_v_mean && opt.kv != k::QsaKv::i8v4)
+    throw std::invalid_argument("qwen38 model: V centring (kv_v_mean) is a form of the int8-v4 KV; load with that KV or without the centring");
   qsa_ord_.assign(static_cast<size_t>(cfg_.layers), -1);
   for (size_t i = 0; i < qs_.layers.size(); ++i) qsa_ord_[static_cast<size_t>(qs_.layers[i])] = static_cast<int>(i);
   ps_ = PleSet::from(*dense_, cfg_, nc_);
@@ -495,6 +497,10 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       for (int g = 0; g < z.kv_pair_regions; ++g) k::qsa_pair_init(q, sc.pair.inbox + kv_pair_region_words_ * g, R8, qsh.hq());
       sc.pair.error = K.pw.error;
       sc.pair.rows_max = R8;
+    }
+    if (z.qsa_v_mean > 0) {  // int8-v4 V centring: the means (set by calibrate_v_means) and the calibration's sums
+      K.v_mean = static_cast<float *>(dev(z.qsa_v_mean));
+      K.v_sum = static_cast<float *>(dev(z.qsa_v_mean));
     }
     // PLE
     K.ple_st.slot_elems = z.ple_slot_elems;

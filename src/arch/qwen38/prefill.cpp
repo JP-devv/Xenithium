@@ -781,6 +781,7 @@ void Model::pf_lane_attention(int lane, int layer) {
       if (R.mr_rows) sc.rope_rows = K.pf.mrope_rows + static_cast<size_t>(kMrLead + ln.r0) * k::kQsaRopeRow;  // the lane's rows
       sc.partial += at;
       sc.trace = stage_trace(fab_, c, R.qsa_trace);
+      sc.v_sum = v_calib_sum(c, layer);
       if (sc.pair.inbox) {  // the KV split by tokens: the lane's rows of the call's merge states and mailbox
         const size_t pw0 = static_cast<size_t>(ln.r0) * qs_.shape.hq() * k::kQsaPairWords;
         sc.pend += pw0;
@@ -1152,6 +1153,7 @@ void Model::pf_layers(int count) {
         k::QsaRowsScratch qrs = K.pf.qsa;
         qrs.trace = stage_trace(fab_, c, R.qsa_trace);
         qrs.pair_parity = pf_kv_parity_;
+        qrs.v_sum = v_calib_sum(c, l);
         if (R.mr_rows) qrs.rope_rows = K.pf.mrope_rows + static_cast<size_t>(kMrLead) * k::kQsaRopeRow;
         sent[c] = k::qsa_rows(fab_.compute(c), qs_.shape_of(c), m, K.pf.xa, qs_.w[c][l], K.qc[static_cast<size_t>(l)], K.rope, K.pf.words, k::kSegRec, pos0, K.qsc,
                     qrs, wire_of(pw), pf_pair_parity_, K.pf.ya, R.qsa_bound).send;

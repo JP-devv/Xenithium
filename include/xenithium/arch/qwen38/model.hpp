@@ -172,6 +172,9 @@ struct ModelOptions {
   // MoE's scratch are laid out by it.
   int step_rows_cap = 0;
   kernels::QsaKv kv = kernels::QsaKv::i8;  // target KV (int8 + one scale per token and kv head)
+  // int8-v4 only: V centred on a fixed mean per QSA layer and kv head (kernels::QsaWeights::v_mean). The means come from
+  // Model::calibrate_v_means (a fixed text's prompt) before any other request; until then the layers run uncentred.
+  bool kv_v_mean = false;
   // How the two cards of a kv head (four cards: 2 kv heads) store its KV (kernels/attention/qsa.hpp): heads = both all of
   // its tokens; tokens = each every other token (a quarter of the K / V per card; the partner's q heads replicated, one
   // pair exchange per attention layer, a numerics change). The MTP layer's KV follows. Four cards only.
@@ -875,6 +878,15 @@ class Model {
   // runs after the step ends: calibration only.
   using GdnCapture = std::function<bool(int layer, int rows, const uint16_t *x, const uint16_t *core)>;
   void set_gdn_capture(GdnCapture fn) { gdn_cap_ = std::move(fn); }
+  // int8-v4 V centring (ModelOptions::kv_v_mean): runs `tokens` (a fixed text, at most the context) as slot 0's prompt
+  // with graphs off, sums every QSA layer's V rows per kv head as the prompt reads them, and points each layer's weights
+  // at its means (kernels::QsaWeights::v_mean; the cards of a kv head take the lowest card's sums, so they hold the
+  // same bits). From then on every writer centres V and every finish adds the mean back. Slot 0 is left empty. Call
+  // once, before any other request (a KV written before it is uncentred) and before any graph is recorded (a graph
+  // keeps the uncentred kernels). Returns the rows the means were taken over.
+  int calibrate_v_means(std::span<const int32_t> tokens);
+  bool centres_v() const { return opt_.kv_v_mean; }  // ModelOptions::kv_v_mean
+  bool v_means_set() const { return v_means_set_; }
   // ModelOptions::gdn_scan from the next prefill call on (a probe switch for gates that cut prompts
   // at positions that are not multiples of 64).
   void set_gdn_scan(bool on) { opt_.gdn_scan = on; }
@@ -1195,6 +1207,11 @@ class Model {
   std::unique_ptr<ExpertStore> experts_;
   std::unique_ptr<Head> head_;
   GdnCapture gdn_cap_;  // (set_gdn_capture)
+  bool v_calibrating_ = false;  // calibrate_v_means: the prompt calls sum the QSA layers' V rows (v_calib_sum)
+  bool v_means_set_ = false;    // calibrate_v_means ran: the QSA layers' weights point at their means
+  // calibrate_v_means: card c's sum buffer of QSA layer `layer` while it runs, else null (QsaRowsScratch::v_sum)
+  float *v_calib_sum(int c, int layer) const;
+  void set_v_means(int rows);  // the means from the sums of `rows` rows, into every card and layer (calibrate_v_means)
   // The capture's pinned staging, per layer [x rows][card 0's core rows][card 1's]..., kGdnCapRowsMax rows each: a
   // wait inside the submission would hold the cards at the step's PLE wait, which the host releases only after it.
   static constexpr int kGdnCapRowsMax = kernels::kStepRows64;
