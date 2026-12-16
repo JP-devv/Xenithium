@@ -269,8 +269,7 @@ void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::func
   for (int s = 0; s < R.slices; ++s) {
     int32_t *w = pf_words_.data() + static_cast<size_t>(s) * k::kSegRec;
     w[k::kSegPos] = static_cast<int32_t>(R.pos0 + 4 * s);
-    w[k::kSegRope] = static_cast<int32_t>(sq.rope_delta + (R.mr_delta.empty() ? sq.mrope : R.mr_delta[static_cast<size_t>(4 * s)]));  // its YaRN
-    // tier's table rows + the slice's M-RoPE delta (qsa.hpp)
+    w[k::kSegRope] = static_cast<int32_t>(sq.rope_delta + R.mr_delta_at(4 * s, sq.mrope.delta));  // its YaRN tier + M-RoPE delta (qsa.hpp)
     w[k::kSegAccept] = s == 0 ? sq.last_rows : 4;
     w[k::kSegParity] = sq.gdn_par;
     w[k::kSegSlot] = R.slot;
@@ -284,7 +283,7 @@ void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::func
       pf_words_.resize(pf_words_.size() + k::kSegRec, 0);
       int32_t *w = pf_words_.data() + pf_words_.size() - k::kSegRec;
       w[k::kSegPos] = static_cast<int32_t>(R.pos0 + ln.r0 + 4 * s);
-      w[k::kSegRope] = static_cast<int32_t>(sq.rope_delta + (R.mr_delta.empty() ? sq.mrope : R.mr_delta[static_cast<size_t>(ln.r0 + 4 * s)]));
+      w[k::kSegRope] = static_cast<int32_t>(sq.rope_delta + R.mr_delta_at(ln.r0 + 4 * s, sq.mrope.delta));
       w[k::kSegAccept] = s > 0 ? 4 : ln.r0 == 0 ? sq.last_rows : 0;
       w[k::kSegParity] = ln.gp0;
       w[k::kSegSlot] = R.slot;
@@ -1692,11 +1691,7 @@ void Model::pf_finish() {
   const size_t gdn_commits = R.lanes.empty() ? 1 : R.lanes.size();  // each lane commits its rows as a call does
   sq.gdn_par = gp0 ^ static_cast<int>(gdn_commits & 1);
   sq.pos += m;
-  if (mrope_on_) {  // the call's M-RoPE state with its rows
-    sq.mrope = R.mr_after;
-    sq.mr_end = sq.pos;
-    std::copy(&R.mr_thw[0][0], &R.mr_thw[0][0] + 12, &sq.mr_thw[0][0]);
-  }
+  if (mrope_on_) sq.mrope = R.mr_after;  // the slot's M-RoPE positions with the call's rows
   sq.last_rows = 0;  // every GDN layer committed its rows: the next step replays nothing
   sq.pf_committed = true;  // a snapshot may be taken now
   if (steer_ && next_after < 0) steer_->track.prompt_row(R.slot, {steer_->route_pin, static_cast<size_t>(W)});  // (the head's wait is behind)
@@ -2073,16 +2068,17 @@ void Model::set_vision(VisionStore *v) {
   mrope_on_ = true;
 }
 
+// M-RoPE rows of the prompt call R (pos0, tokens) on slot sq: Mrope::row per row from the slot's delta, as the model's
+// get_rope_index (text: P + delta on every axis; an image's token k: (s, s + k / gw, s + k % gw)). A call with no image
+// row, whose first block opens on text too, ropes by records (kSegRope = tier + delta, the delta constant over the
+// call): returns false. Otherwise composes every row, and the rows before pos0 that open its first block, into
+// mr_rows_host_ and returns true. R gets each row's delta and the slot's positions after the call.
 // Not covered: a decode / verify step that closes a block whose first token is an image row (a prompt ending less than
 // four rows after an image, which the chat templates never do: their tail follows <|vision_end|>) ropes that block's
 // compressed key as text at the slot's delta. The drafters (MTP slices, DFlash) rope by their own positions: their
 // proposals only, the target verifies.
-// M-RoPE rows of the prompt call R (pos0, tokens) on slot sq: Mrope::row per row from the slot's delta, as
-// Qwen4MoeModel.get_rope_index (text: P + delta on every axis; an image's token k: (s, s + k / gw, s + k % gw)). A call
-// with no image row, whose first block opens on text too, ropes by records (kSegRope = tier + delta, the delta constant
-// over the call): returns false. Otherwise composes every row, and the rows before pos0 that open its first block, into
-// mr_rows_host_ and returns true. R gets each row's delta and the slot's state after it.
-bool Model::pf_mrope_rows(PfRun &R, Seq &sq) {
+bool Model::pf_mrope_rows(PfRun &R, const Seq &sq) {
+  using Thw = MropeState::Thw;
   R.mr_delta.clear();
   R.mr_after = sq.mrope;
   if (!mrope_on_) return false;
@@ -2090,53 +2086,42 @@ bool Model::pf_mrope_rows(PfRun &R, Seq &sq) {
   if (m > pf_rows_) throw std::logic_error("qwen38 model: a prompt call past the M-RoPE rows buffer");
   const int32_t *ids = R.tokens.data();
   const int64_t P0 = R.pos0;
-  const int lead = static_cast<int>(P0 % 4);
-  // the (t, h, w) of a row before pos0: the slot's last call's rows (an image row there keeps its own), else text
-  auto before = [&](int64_t P, int64_t thw[3]) {
-    if (P < sq.mr_end && P >= sq.mr_end - 4) {
-      for (int i = 0; i < 3; ++i) thw[i] = sq.mr_thw[P % 4][i];
-    } else {
-      thw[0] = thw[1] = thw[2] = P + sq.mrope;
-    }
-  };
+  const int lead = static_cast<int>(P0 % k::kQsaCompress);
+  const auto is_text = [](const Thw &v) { return v[1] == v[0] && v[2] == v[0]; };
   bool any = false;
   for (int r = 0; r < m && !any; ++r) any = ids[r] >= cfg_.vocab;
-  for (int j = 1; j <= lead && !any; ++j) {
-    int64_t thw[3];
-    before(P0 - j, thw);
-    any = thw[1] != thw[0] || thw[2] != thw[0];
-  }
-  // the slot's state after the call keeps the four last positions: a short call's rows and the ones before it
-  for (int j = 1; j <= 4 - std::min(m, 4) && P0 - j >= 0; ++j) before(P0 - j, R.mr_thw[(P0 - j) % 4]);
-  int64_t d = sq.mrope;
+  for (int j = 1; j <= lead && !any; ++j) any = !is_text(sq.mrope.before(P0 - j));
+  MropeState &after = R.mr_after;
+  after.end = P0 + m;
+  // the positions after the call keep the last kQsaCompress rows: a short call's rows and the ones before it
+  for (int j = 1; j <= k::kQsaCompress - std::min(m, k::kQsaCompress) && P0 - j >= 0; ++j) after.keep(P0 - j, sq.mrope.before(P0 - j));
+  int64_t d = sq.mrope.delta;
   if (!any) {  // text from the slot's delta: the records rope it
-    for (int r = 0; r < m; ++r)
-      for (int i = 0; i < 3; ++i) R.mr_thw[(P0 + r) % 4][i] = P0 + r + d;
+    for (int r = 0; r < m; ++r) {
+      const int64_t p = P0 + r + d;
+      after.keep(P0 + r, {p, p, p});
+    }
     return false;
   }
   R.mr_lead = lead;
   R.mr_delta.resize(static_cast<size_t>(m));
   const uint16_t *table = rope_host_.data() + static_cast<size_t>(sq.rope_delta) * k::kQsaRopeRow;  // the slot's YaRN tier
   uint16_t *out = mr_rows_host_.data() + static_cast<size_t>(kMrLead) * k::kQsaRopeRow;
-  for (int j = 1; j <= lead; ++j) {
-    int64_t thw[3];
-    before(P0 - j, thw);
-    mrope_.compose(table, k::kQsaRot, thw, out - static_cast<ptrdiff_t>(j) * k::kQsaRopeRow);
-  }
+  for (int j = 1; j <= lead; ++j) mrope_.compose(table, k::kQsaRot, sq.mrope.before(P0 - j).data(), out - static_cast<ptrdiff_t>(j) * k::kQsaRopeRow);
   model::MropeImage im;
   for (int r = 0; r < m; ++r) {
     const int64_t P = P0 + r;
     R.mr_delta[static_cast<size_t>(r)] = d;
     const bool img = ids[r] >= cfg_.vocab && vis_->image(ids[r], im);
-    int64_t thw[3];
-    model::Mrope::row(P, d, img ? &im : nullptr, img ? static_cast<int>(ids[r] - im.base) : 0, thw);
+    Thw thw{};
+    model::Mrope::row(P, d, img ? &im : nullptr, img ? static_cast<int>(ids[r] - im.base) : 0, thw.data());
     // (every axis <= P: d <= 0, k / gw and k % gw <= k)
-    if (std::min({thw[0], thw[1], thw[2]}) < 0 || sq.rope_delta + std::max({thw[0], thw[1], thw[2]}) >= rope_rows_)
+    if (std::ranges::min(thw) < 0 || sq.rope_delta + std::ranges::max(thw) >= rope_rows_)
       throw std::logic_error("qwen38 model: an M-RoPE position outside the rope table");
-    mrope_.compose(table, k::kQsaRot, thw, out + static_cast<size_t>(r) * k::kQsaRopeRow);
-    for (int i = 0; i < 3; ++i) R.mr_thw[P % 4][i] = thw[i];
+    mrope_.compose(table, k::kQsaRot, thw.data(), out + static_cast<size_t>(r) * k::kQsaRopeRow);
+    after.keep(P, thw);
   }
-  R.mr_after = d;
+  after.delta = d;
   return true;
 }
 

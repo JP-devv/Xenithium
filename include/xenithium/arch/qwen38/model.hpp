@@ -1344,13 +1344,29 @@ class Model {
   // waits for it). Kept across prompt calls, so a call's first copies follow the previous call's last reads even when
   // that call ended without a host wait (an exception, an abort between parts).
   sycl::event pf_freed_[kMaxCards][kPfFetchBufs];
+  // A slot's M-RoPE positions after image input (set_vision with the interleaved sections). A text row at position P
+  // ropes at P + delta on every axis (delta <= 0: an image of gh x gw tokens advances the positions by max(gh, gw)), so
+  // its records' kSegRope = Seq::rope_delta + delta. thw keeps the (t, h, w) of the kQsaCompress positions before end
+  // (the last prompt call's end), by position % kQsaCompress: a block's compressed key ropes at its first row, which may
+  // sit in the call before.
+  struct MropeState {
+    using Thw = std::array<int64_t, 3>;
+    int64_t delta = 0;
+    int64_t end = 0;
+    std::array<Thw, kernels::kQsaCompress> thw{};
+    // the (t, h, w) of a position before the next call: a kept row's own (an image row keeps its axes), else text
+    [[nodiscard]] Thw before(int64_t P) const {
+      if (P < end && P >= end - kernels::kQsaCompress) return thw[static_cast<size_t>(P % kernels::kQsaCompress)];
+      return {P + delta, P + delta, P + delta};
+    }
+    void keep(int64_t P, const Thw &v) { thw[static_cast<size_t>(P % kernels::kQsaCompress)] = v; }
+  };
   // The snapshot store (host buffers allocated on first use and kept), a device staging buffer per card, the fork's
   // page pairs per card.
   struct SnapRec {
     int64_t pos = 0;
     int64_t rope_delta = 0;  // the sequence's YaRN tier (Seq::rope_delta)
-    int64_t mrope = 0, mr_end = 0;  // Seq's M-RoPE state at the snapshot
-    int64_t mr_thw[4][3] = {};
+    MropeState mrope;        // Seq::mrope at the snapshot
     int gdn_par = 0;
     kernels::PleContext ple;
     bool used = false;
@@ -1367,13 +1383,7 @@ class Model {
   struct Seq {
     int64_t pos = 0;
     int64_t rope_delta = 0;           // its YaRN tier's first rope table row (records' kSegRope; 0 = the last tier)
-    // M-RoPE after image input (set_vision with mrope_section): a text row at position P ropes at P + mrope (<= 0: an
-    // image of gh x gw tokens advances the positions by max(gh, gw)); records' kSegRope = rope_delta + mrope. mr_thw:
-    // the (t, h, w) of the last prompt call's rows by position % 4, valid for the four positions before mr_end (a
-    // block's compressed key ropes at its first row, which may sit in the call before).
-    int64_t mrope = 0;
-    int64_t mr_end = 0;
-    int64_t mr_thw[4][3] = {};
+    MropeState mrope;                 // its M-RoPE positions (image input)
     int last_rows = 0;                // rows committed by its previous step (the GDN accept count)
     int gdn_par = 0;                  // its GDN parity (window / pending log); flips per step and chunk
     kernels::PleContext ple_ctx;      // its n-gram context (advances at commit)
@@ -1399,15 +1409,16 @@ class Model {
   VisionStore *vis_ = nullptr;
   std::vector<int32_t> vis_ids_, vis_next_, vis_tmp_;
   // M-RoPE (image input with the config's interleaved sections): the rope table on the host (the rows composed from),
-  // the prompt call's composed rows (kMrLead + rows, uploaded to Card::Pf::mrope_rows)
-  static constexpr int kMrLead = 4;
+  // the prompt call's composed rows (kMrLead + rows, uploaded to Card::Pf::mrope_rows). kMrLead: room before the call's
+  // first row for the rows before it that open its first compressed block (pos0 % kQsaCompress of them).
+  static constexpr int kMrLead = kernels::kQsaCompress;
   bool mrope_on_ = false;
   model::Mrope mrope_;
   std::vector<uint16_t> rope_host_, mr_rows_host_;
   int64_t rope_rows_ = 0;  // the device table's rows
   int pf_rows_ = 0;        // a prompt call's most rows
-  bool pf_mrope_rows(PfRun &R, Seq &sq);  // prefill.cpp: R's per-row deltas, and its composed rows when it needs them
-  static int32_t seg_rope(const Seq &sq) { return static_cast<int32_t>(sq.rope_delta + sq.mrope); }  // kSegRope
+  bool pf_mrope_rows(PfRun &R, const Seq &sq);  // prefill.cpp: R's per-row deltas, and its composed rows when it needs them
+  static int32_t seg_rope(const Seq &sq) { return static_cast<int32_t>(sq.rope_delta + sq.mrope.delta); }  // kSegRope
   const int32_t *vis_map(const int32_t *tokens, int m, std::vector<int32_t> &buf);  // tokens, or buf with image ids mapped
   void embed_rows(sycl::queue &q, int c, const int32_t *ids, int rows, int streams, sycl::ext::oneapi::bfloat16 *out);  // embed_gather (+ image rows)
   CalibCapture *calib_cap_ = nullptr;        // pf_layers: capture the MoE's inputs

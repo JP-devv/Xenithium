@@ -246,12 +246,14 @@ struct Model::Mtp {
 struct Model::PfRun {
   std::vector<int32_t> tokens;
   // M-RoPE (pf_mrope_rows): each row's delta (empty: every row has the slot's), whether the call ropes by its composed
-  // rows (Card::Pf::mrope_rows), and the slot's state after the call (committed with its position)
+  // rows (Card::Pf::mrope_rows) and how many rows before pos0 they hold, and the slot's positions after the call
+  // (committed with its position)
   std::vector<int64_t> mr_delta;
   bool mr_rows = false;
   int mr_lead = 0;
-  int64_t mr_after = 0;
-  int64_t mr_thw[4][3] = {};
+  MropeState mr_after;
+  // row r's M-RoPE delta (its records' kSegRope = the tier's + this)
+  [[nodiscard]] int64_t mr_delta_at(int r, int64_t slot_delta) const { return mr_delta.empty() ? slot_delta : mr_delta[static_cast<size_t>(r)]; }
   int m = 0, row_base = 0, slices = 0;
   int32_t next_after = -1;
   std::function<void(int, int)> on_rows;

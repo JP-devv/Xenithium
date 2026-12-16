@@ -92,8 +92,6 @@ int Model::snap_save(int slot) {
   r.pos = sq.pos;
   r.rope_delta = sq.rope_delta;
   r.mrope = sq.mrope;
-  r.mr_end = sq.mr_end;
-  std::copy(&sq.mr_thw[0][0], &sq.mr_thw[0][0] + 12, &r.mr_thw[0][0]);
   r.gdn_par = sq.gdn_par;
   r.ple = sq.ple_ctx;
   r.used = true;
@@ -136,8 +134,6 @@ void Model::snap_restore(int slot, int id) {
   sq.pos = r.pos;
   sq.rope_delta = r.rope_delta;  // the snapshot's YaRN tier (the engine restores a tier's snapshots in that tier only)
   sq.mrope = r.mrope;
-  sq.mr_end = r.mr_end;
-  std::copy(&r.mr_thw[0][0], &r.mr_thw[0][0] + 12, &sq.mr_thw[0][0]);
   sq.gdn_par = r.gdn_par;
   sq.last_rows = 0;  // as after a prefill call: committed, nothing to replay
   sq.ple_ctx = r.ple;
