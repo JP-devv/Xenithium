@@ -226,6 +226,15 @@ void test_exit_choice() {
   expect(fast.has_exit && fast.think_after == 1 && fast.exit.bias_start == 3.f && fast.exit.ramp == 50 && !o.profiles.at("quality").has_exit && o.profiles.at("quality").think_after == -1,
          "a profile's think_after and think exit");
   expect(m::OcastThinkExit{}.min_think == 256, "the default minimum");
+  {  // a think exit that names only "enabled": every other key at the format's default
+    auto bare = xenithium::test::small_bundle(S, H, L);
+    const size_t from = bare.policy.find(R"("think_exit":{)"), to = bare.policy.find('}', from);
+    bare.policy.replace(from, to + 1 - from, R"("think_exit":{"enabled":true})");
+    const auto d = m::Ocast::parse(bare.bytes(), "t").think_exit;
+    expect(d.enabled && d.gate == 0 && d.threshold == 1.35f && d.full == 1.4f && d.min_think == 256 && d.max_think == 0 && d.reserve_output == 4096 &&
+               d.ramp == 256 && d.bias_start == 3.f && d.bias_max == 22.f && d.close_token == -1,
+           "a think exit's missing keys take the format's defaults");
+  }
 
   const auto &mu = o.find("router.mu")->data, &rw = o.find("router.w")->data;
   const size_t W = static_cast<size_t>(S) * H;

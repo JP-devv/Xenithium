@@ -34,16 +34,17 @@ struct OcastTensor {
   std::vector<float> data;
 };
 
+// A key the bundle leaves out takes the format's default, the value the format's own loader starts from.
 struct OcastThinkExit {
   bool enabled = false;
   int close_token = -1;  // -1: the request's
   int min_think = 256;   // never above max_think in a bundle read from a file
-  int gate = -1;         // the gate whose controller triggers it
-  float threshold = 0.15f, full = 1.f;
+  int gate = 0;          // the gate whose controller triggers it, -1: none
+  float threshold = 1.35f, full = 1.4f;
   int max_think = 0;     // 0 = none
-  int reserve_output = 0;
+  int reserve_output = 4096;
   int ramp = 256;
-  float bias_start = 2.f, bias_max = 15.f;
+  float bias_start = 3.f, bias_max = 22.f;
   // The bias on the close token of a row inside the thinking block; u: the gate's controller output.
   [[nodiscard]] float bias(int64_t think_tokens, int64_t generated, int64_t max_tokens, float u) const;
 };
