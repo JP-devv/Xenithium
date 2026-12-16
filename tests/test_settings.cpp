@@ -287,9 +287,13 @@ void test_refuses_and_warns() {
 }
 
 void test_unsupported() {
-  const st::Report xmx = check_on("qwen38", {{"XEN_QSA_PREFILL", "xmx"}, {"XEN_KV", "int8"}});
-  const st::Finding *f = finding(xmx, "unused.qsa-prefill.xmx-needs-int8-v4");
+  const st::Report xmx = check_on("qwen38", {{"XEN_QSA_PREFILL", "xmx"}, {"XEN_KV", "bf16"}});
+  const st::Finding *f = finding(xmx, "unused.qsa-prefill.xmx-needs-int8-kv");
   expect(f && f->severity == st::Severity::error, "unsupported refused: a greyed value the server refuses is an error");
+  for (const char *kv : {"int8", "int8-v4"})
+    for (const char *kernel : {"xmx", "simd"})
+      expect(!finding(check_on("qwen38", {{"XEN_QSA_PREFILL", kernel}, {"XEN_KV", kv}}), "unused.qsa-prefill.xmx-needs-int8-kv"),
+             "the prompt attention's kernel is a choice on both int8 KV formats");
   const st::Report foreign = check_on("qwen38", {{"XEN_ATTN_SELECT", "512"}});
   const st::Finding *g = finding(foreign, "unused.qwen38");
   expect(g && g->severity == st::Severity::unused, "unsupported ignored: a value the arch does not read is said, not refused");
