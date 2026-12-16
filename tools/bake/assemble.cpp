@@ -5,6 +5,9 @@
 // it is; the engine converts its plan matrices to int8 at load), the int8 PLE rows (hard links to
 // PLE_DIR/ple-int8-*.safetensors, a copy across file systems), config.json with a quantization_config
 // (int4 g128 sym, auto_gptq packing, act 8-bit), and the source's other files (tokenizer, template).
+// A source with its own MTP layer (mtp.layers.0.mlp.experts.*, served with --mtp self) also needs DIR/mtp-experts.safetensors
+// (`xenithium-bake mtp --experts-only 1 --rotate R`, R the same as this call's --rotate): the trunk copy leaves every
+// routed expert out, so without that file the MTP layer would be silently incomplete.
 // Checks first that every layer's expert export and native blobs are there.
 #include <cstdio>
 #include <filesystem>
@@ -31,6 +34,41 @@ namespace q = xenithium::quant;
 namespace m = xenithium::model;
 namespace fs = std::filesystem;
 
+namespace {
+
+// The JSON header of a safetensors file as text (enough to look for a tensor name and the metadata).
+std::string st_header(const std::string &path) {
+  std::ifstream f(path, std::ios::binary);
+  uint64_t n = 0;
+  if (!f.read(reinterpret_cast<char *>(&n), 8) || n == 0 || n > (1ull << 30)) throw std::runtime_error("assemble: " + path + " is not a safetensors file");
+  std::string h(n, '\0');
+  if (!f.read(h.data(), static_cast<std::streamsize>(n))) throw std::runtime_error("assemble: " + path + ": short header");
+  return h;
+}
+
+// The MTP layer's experts, baked beside the trunk: every expert's three projections present, and baked in the
+// same basis (rotated or not) as the target's experts.
+void check_mtp_experts(const std::string &out, int experts, bool rotate) {
+  const std::string path = out + "/mtp-experts.safetensors";
+  if (!fs::exists(path))
+    throw std::runtime_error("assemble: the source has an MTP layer but " + path + " is missing (xenithium-bake mtp --experts-only 1 --rotate " +
+                             std::string(rotate ? "1" : "0") + ")");
+  const std::string h = st_header(path);
+  const std::string P = "\"mtp.layers.0.mlp.experts.";
+  for (const int e : {0, experts - 1})
+    for (const char *proj : {"gate_proj", "up_proj", "down_proj"})
+      if (h.find(P + std::to_string(e) + "." + proj + ".qweight\"") == std::string::npos)
+        throw std::runtime_error("assemble: " + path + " has no " + proj + " for MTP expert " + std::to_string(e));
+  if (h.find(P + std::to_string(experts) + ".") != std::string::npos)
+    throw std::runtime_error("assemble: " + path + " holds more experts than the source's " + std::to_string(experts));
+  const bool baked_rotated = h.find("hadamard-x128-h64") != std::string::npos;
+  if (baked_rotated != rotate)
+    throw std::runtime_error(std::string("assemble: mtp-experts.safetensors is ") + (baked_rotated ? "rotated" : "not rotated") +
+                             " but this assemble's --rotate says " + (rotate ? "rotated" : "not rotated"));
+}
+
+}  // namespace
+
 int cmd_assemble(const Args &a) {
   const std::string src = a.str("src", home() + "/models/Qwen3.8-Flash-Next-Uncensored"), out = a.str("out"), ple = a.str("ple");
   if (out.empty() || ple.empty()) throw std::runtime_error("--out and --ple are required");
@@ -42,6 +80,13 @@ int cmd_assemble(const Args &a) {
     std::snprintf(e, sizeof e, "/experts-L%02d.safetensors", l);
     const std::string n = "/native" + xenithium::arch::qwen38::native_expert_file(l);
     if (!fs::exists(out + e) || !fs::exists(out + n)) throw std::runtime_error("assemble: layer " + std::to_string(l) + " is not baked (" + out + e + ")");
+  }
+  if (ck.find("mtp.layers.0.mlp.experts.gate_up_proj")) {
+    check_mtp_experts(out, static_cast<int>(ck.at("mtp.layers.0.mlp.experts.gate_up_proj").shape.at(0)), a.num("rotate", 0) != 0);
+  } else if (ck.find("mtp.layers.0.mlp.experts.0.gate_proj.weight")) {
+    int n = 0;
+    while (ck.find("mtp.layers.0.mlp.experts." + std::to_string(n) + ".gate_proj.weight")) ++n;
+    check_mtp_experts(out, n, a.num("rotate", 0) != 0);
   }
   // the PLE files
   std::vector<std::string> ples;
@@ -114,9 +159,15 @@ int cmd_assemble(const Args &a) {
   cfg = cfg.substr(0, body_end) + qc + "}\n";
   std::ofstream(out + "/config.json") << cfg;
   // the other files
+  // (Qwen4 keeps its tokenizer and chat template in the tokenizer-compat/ directory; the loaders fall back to it)
   int copied = 0;
   for (const auto &f : fs::directory_iterator(src)) {
     const std::string nm = f.path().filename().string();
+    if (f.is_directory() && nm == "tokenizer-compat") {
+      fs::copy(f.path(), fs::path(out) / nm, fs::copy_options::recursive | fs::copy_options::overwrite_existing);
+      ++copied;
+      continue;
+    }
     if (!f.is_regular_file() || f.path().extension() == ".safetensors" || nm == "model.safetensors.index.json" || nm == "config.json") continue;
     fs::copy_file(f.path(), fs::path(out) / nm, fs::copy_options::overwrite_existing);
     ++copied;
