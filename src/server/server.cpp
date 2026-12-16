@@ -2021,7 +2021,7 @@ struct Server::Impl final : core::EventSink {
         const auto folded = [](char c) { return std::tolower(static_cast<unsigned char>(c)); };
         return std::ranges::equal(n, v->str, {}, folded, folded);
       };
-      const auto& names = model.steering_profiles;
+      const auto& names = *model.steering;
       if (std::ranges::none_of(names, same_name)) {
         std::string have;
         for (const auto& n : names) have += (have.empty() ? "" : ", ") + n;
@@ -2033,8 +2033,9 @@ struct Server::Impl final : core::EventSink {
     const Value* effort = r.get("reasoning_effort");
     if ((!effort || !effort->is_string()) && kw) effort = kw->get("reasoning_effort");
     if (effort && effort->is_string() && effort->str != "auto") out.effort = effort->str;
-    out.think_open = think_begin;
-    out.think_close = think_end;
+    const auto known = [](int32_t token) { return token >= 0 ? std::optional<int32_t>(token) : std::nullopt; };
+    out.think_open = known(think_begin);
+    out.think_close = known(think_end);
     for (size_t i = prompt.size(); i-- > 0;) {
       if (prompt[i] == think_end || (chat && prompt[i] == im_start)) break;
       if (prompt[i] == think_begin) {

@@ -547,7 +547,7 @@ Ocast::Route Ocast::route(std::span<const float> h) const {
   }
   if (routes > 1) {
     out.margin = static_cast<float>(best - second);
-    if (best - second < min_margin) out.route = -1;
+    if (best - second < min_margin) out.route.reset();
   }
   if (inv || basis) {
     const double n2 = inv ? ssw : ss;
@@ -561,7 +561,7 @@ Ocast::Route Ocast::route(std::span<const float> h) const {
     const double dist = std::sqrt(std::max(0.0, n2 * s * s - in));
     out.ood = static_cast<float>(dist);
     if (ood_max > 0 && dist > ood_max) {
-      out.route = -1;
+      out.route.reset();
       out.strength = static_cast<float>(std::max<double>(kFaded, 1 - (1 - kFaded) * (dist - ood_max) / (kOodFadeWidth * ood_max)));
     }
   }
@@ -600,7 +600,7 @@ void SteerTracker::begin(int slot, uint64_t id, const SteerRequest &r, std::span
   q.prof = o_.profile(r.profile, r.tools, r.effort);
   if (!q.prof) throw std::invalid_argument("ocast: no profile '" + r.profile + "' in the steering bundle");
   q.exit = &exit_cfg(q);
-  q.pos = {r.think_close < 0 ? Think::done : r.in_think ? Think::inside : Think::lead, 0, 0};
+  q.pos = {!r.think_close ? Think::done : r.in_think ? Think::inside : Think::lead, 0, 0};
   for (const int32_t t : replied) q.pos = after(q, q.pos, t);
 }
 
@@ -629,14 +629,14 @@ void SteerTracker::prompt_row(int slot, std::span<const uint16_t> h) {
 const OcastThinkExit &SteerTracker::exit_cfg(const Seq &q) const {
   if (q.prof->exit && (q.req.tools || !q.req.profile.empty())) return *q.prof->exit;
   const std::string e = lower(q.req.effort);
-  if (!q.req.tools && (e.empty() || e == "medium") && q.route.route >= 0)
-    if (const auto it = o_.think_exit_by_route.find(lower(o_.route_names[static_cast<size_t>(q.route.route)])); it != o_.think_exit_by_route.end()) return it->second;
+  if (!q.req.tools && (e.empty() || e == "medium") && q.route.route)
+    if (const auto it = o_.think_exit_by_route.find(lower(o_.route_names[static_cast<size_t>(*q.route.route)])); it != o_.think_exit_by_route.end()) return it->second;
   return o_.exit_for(q.req.effort);
 }
 
 SteerTracker::Pos SteerTracker::after(const Seq &q, Pos p, int32_t token) const {
   ++p.out;
-  if (p.st == Think::lead) p.st = q.req.think_open >= 0 && token == q.req.think_open ? Think::inside : Think::done;
+  if (p.st == Think::lead) p.st = token == q.req.think_open ? Think::inside : Think::done;
   else if (p.st == Think::inside) {
     if (token == q.req.think_close) p.st = Think::done;
     else ++p.body;
@@ -673,7 +673,7 @@ void SteerTracker::plan(int slot, const int32_t *tokens, int rows, const int *pa
     const float s = q.prof->alpha_scale * q.route.strength * (1.f - (1.f - kFaded) * faded);
     w.gate_scale = o_.gate_scale * s;
     if (ph == k::SteerPhase::answer ? q.prof->skip_answer : q.prof->skip_think) continue;  // the experts only: the gates keep guarding
-    if (q.route.route >= 0) w.expert = o_.route_map[static_cast<size_t>(q.route.route) * kRouteMapColumns + route_map_column(ph)];
+    if (q.route.route) w.expert = o_.route_map[static_cast<size_t>(*q.route.route) * kRouteMapColumns + route_map_column(ph)];
     w.exp_scale = w.expert >= 0 ? o_.scale * s : 0.f;
   }
 }
@@ -723,7 +723,8 @@ SteerTracker::Bias SteerTracker::bias(int slot, int r) const {
   const OcastThinkExit &t = *q.exit;
   const Pos &p = q.rows[static_cast<size_t>(r)];
   const float b = t.bias(p.body, p.out, q.req.max_tokens, q.u);
-  return b > 0 ? Bias{t.close_token.value_or(q.req.think_close), b} : Bias{};
+  // (inside a thinking block: the request names its close token, begin() set the block done otherwise)
+  return b > 0 ? Bias{t.close_token.value_or(*q.req.think_close), b} : Bias{};
 }
 
 SteerTracker::View SteerTracker::view(int slot) const {

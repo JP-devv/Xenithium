@@ -117,7 +117,7 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
   if (cfg_.model.max_model_len <= 0 || cfg_.model.max_model_len > m_.capacity())
     cfg_.model.max_model_len = static_cast<int32_t>(m_.capacity());
   cfg_.model.prompt_logprobs = m_.prompt_logprobs();
-  cfg_.model.steering = m_.steering(cfg_.model.steering_profiles);
+  cfg_.model.steering = m_.steering_profiles();
   for (auto &row : step_n_)  // each shape's first steps record its graphs, untimed
     for (int &n : row) n = -kWarmSteps;
   for (auto &a : ver_n_)

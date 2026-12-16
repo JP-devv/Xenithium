@@ -51,7 +51,7 @@ struct SteerParams {
   std::string profile;  // one of the bundle's, empty = by the request's tools and effort
   bool tools = false;
   std::string effort;   // reasoning_effort, empty = not given
-  int32_t think_open = -1, think_close = -1;  // the thinking block's tokens, -1 = none
+  std::optional<int32_t> think_open, think_close;  // the thinking block's tokens, when the tokenizer has them
   bool in_think = false;  // the prompt ends inside an open thinking block
 };
 
@@ -264,8 +264,8 @@ struct ModelInfo {
   int32_t max_model_len = 0;
   SamplingParams default_sampling;  // generation_config.json defaults
   bool prompt_logprobs = true;      // the engine can return the prompt's logprobs (echo + logprobs)
-  bool steering = false;            // the model holds a steering bundle (SamplingParams::steer)
-  std::vector<std::string> steering_profiles;
+  // The steering bundle's profile names (SamplingParams::steer); none: the model holds no bundle.
+  std::optional<std::vector<std::string>> steering;
 };
 
 class Engine {

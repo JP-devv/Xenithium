@@ -44,11 +44,12 @@ void StepModelAdapter::begin(int slot) {
   m_.begin_sequence();
 }
 
-bool StepModelAdapter::steering(std::vector<std::string> &profiles) const {
+std::optional<std::vector<std::string>> StepModelAdapter::steering_profiles() const {
   const model::Ocast *o = m_.steering();
-  if (!o) return false;
-  for (const auto &[name, p] : o->profiles) profiles.push_back(name);
-  return true;
+  if (!o) return std::nullopt;
+  std::vector<std::string> names;
+  for (const auto &[name, p] : o->profiles) names.push_back(name);
+  return names;
 }
 
 void StepModelAdapter::steer_begin(int slot, uint64_t id, const core::SamplingParams &p, std::span<const int32_t> replied) {

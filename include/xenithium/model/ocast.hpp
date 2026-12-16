@@ -123,7 +123,7 @@ struct Ocast {
   [[nodiscard]] const OcastProfile *profile(const std::string &name, bool tools, const std::string &effort) const;
 
   struct Route {
-    int route = -1;        // -1: none of them
+    std::optional<int> route;  // none: no route is close enough, or the prompt is too far from the router's data
     float margin = 0.f, ood = 0.f;
     float strength = 1.f;  // what the distance from the router's data leaves of the steering, 1 .. 0.25
   };
@@ -137,7 +137,7 @@ struct SteerRequest {
   std::string profile;  // empty = by tools and effort
   bool tools = false;
   std::string effort;
-  int think_open = -1, think_close = -1;
+  std::optional<int32_t> think_open, think_close;  // the thinking block's tokens, when the tokenizer has them
   bool in_think = false;  // the prompt ends inside an open thinking block
   int64_t max_tokens = 0;
 };
@@ -174,7 +174,7 @@ class SteerTracker {
   [[nodiscard]] Bias bias(int slot, int r) const;
 
   struct View {  // for logs and tests
-    int route = -1;
+    std::optional<int> route;
     float strength = 1.f;
     int64_t think = 0, out = 0;
     bool thinking = false, looped = false;

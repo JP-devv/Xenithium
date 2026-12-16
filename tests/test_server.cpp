@@ -4299,8 +4299,7 @@ void test_steering(const std::string &tokdir) {
     core::StubConfig sc;
     sc.model.name = "test-model";
     sc.model.max_model_len = 4096;
-    sc.model.steering = bundle;
-    if (bundle) sc.model.steering_profiles = {"default", "agentic-safe"};
+    if (bundle) sc.model.steering = std::vector<std::string>{"default", "agentic-safe"};
     sc.script = tok.encode("ok");
     sc.script.push_back(tok.token_id("<|im_end|>"));
     sc.eos_ids = {tok.token_id("<|im_end|>")};

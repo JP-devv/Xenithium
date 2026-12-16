@@ -94,9 +94,9 @@ void test_route_profile() {
   }
   expect(ok, "a row along a route's direction takes it");
   for (size_t j = 0; j < W; ++j) h[j] = mu[j] + w[j] + w[W + j];
-  expect(o.route(h).route == -1 || o.route(h).margin >= o.min_margin, "a close call takes none");
+  expect(!o.route(h).route || o.route(h).margin >= o.min_margin, "a close call takes none");
   o.min_margin = 3.f;
-  expect(o.route(h).route == -1, "under the margin: none");
+  expect(!o.route(h).route, "under the margin: none");
   expect(o.profile("", true, "")->skip_answer && o.profile("", false, "low")->alpha_scale == 0.5f && o.profile("", false, "high")->alpha_scale == 1.f &&
              o.profile("FAST", true, "")->alpha_scale == 0.5f && !o.profile("nope", false, ""),
          "profiles: by tools, by effort, by name, unknown");
@@ -137,7 +137,7 @@ void test_parked_limit(const m::Ocast &o, std::span<const uint16_t> h) {
     t.end(0, true);
   }
   t.begin(0, 1, request());  // no prompt row: a request that comes back keeps the route it took, a new one has none
-  const bool oldest_dropped = t.view(0).route == -1;
+  const bool oldest_dropped = !t.view(0).route;
   bool others_kept = true;
   for (uint64_t id = 2; id <= parked; ++id) {
     t.begin(0, id, request());
