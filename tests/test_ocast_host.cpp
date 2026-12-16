@@ -67,6 +67,18 @@ void test_file() {
   auto w3 = w;
   w3.tensors.pop_back(), w3.tensors.erase(w3.tensors.begin() + 1);
   expect(refuses([&] { m::Ocast::parse(w3.bytes(), "t"); }, "router.w is missing"), "a missing tensor is refused by name");
+  // two tensors of the same size pointed at the same bytes (re-signed): refused before any is read
+  std::string alias = good.substr(0, good.size() - 32);
+  uint64_t dir = 0, at0 = 0;
+  std::memcpy(&dir, alias.data() + 32, 8);
+  std::memcpy(&at0, alias.data() + dir + 48, 8);
+  expect(w.tensors[0].v.size() == w.tensors[2].v.size(), "the test bundle's tensors 0 and 2 are of one size");
+  std::memcpy(alias.data() + dir + 2 * 64 + 48, &at0, 8);
+  xenithium::util::Sha256 sha;
+  sha.update(alias);
+  const auto digest = sha.finish();
+  alias.append(reinterpret_cast<const char *>(digest.data()), digest.size());
+  expect(refuses([&] { m::Ocast::parse(alias, "t"); }, "share bytes"), "tensors that share bytes are refused");
 }
 
 void test_route_profile() {

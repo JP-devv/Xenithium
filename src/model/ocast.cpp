@@ -302,15 +302,29 @@ Ocast Ocast::parse(std::string_view b, const std::string &name) {
   const auto version = rd<uint32_t>(h + 8);
   if (version != 1 && version != 2) p.bad("format version " + std::to_string(version) + " (this build reads 1 and 2)");
   const auto pol_at = rd<uint64_t>(h + 16), pol_n = rd<uint64_t>(h + 24), dir_at = rd<uint64_t>(h + 32);
+  const auto data_at = rd<uint64_t>(h + 48), data_n = rd<uint64_t>(h + 56);
   const uint64_t count = rd<uint32_t>(h + 40), end = size - kDigest;
   auto inside = [&](uint64_t at, uint64_t n) { return at <= end && n <= end - at; };
-  if (pol_n > kMaxPolicy || !inside(pol_at, pol_n) || count > 4096 || !inside(dir_at, count * kEntry)) p.bad("a section lies outside the file");
+  if (pol_n > kMaxPolicy || !inside(pol_at, pol_n) || count > 4096 || !inside(dir_at, count * kEntry) || !inside(data_at, data_n))
+    p.bad("a section lies outside the file");
+  // every tensor in the payload and apart from the others, so the values read stay within the file's size
+  auto in_payload = [&](uint64_t at, uint64_t n) { return at >= data_at && at - data_at <= data_n && n <= data_n - (at - data_at); };
+  std::vector<std::pair<uint64_t, uint64_t>> spans;
   Value root;
   std::string err;
   if (!json::parse(b.substr(pol_at, pol_n), root, &err, 32) || !root.is_object()) p.bad("policy JSON: " + (err.empty() ? "not an object" : err));
   Ocast o;
   o.path = name;
   read_policy(root, p, o);
+  for (uint64_t i = 0; i < count; ++i) {
+    const char *e = h + dir_at + i * kEntry;
+    const auto at = rd<uint64_t>(e + 48), n = rd<uint64_t>(e + 56);
+    if (!in_payload(at, n)) p.bad("tensor entry " + std::to_string(i) + " lies outside the payload");
+    spans.emplace_back(at, n);
+  }
+  std::ranges::sort(spans);
+  for (size_t i = 1; i < spans.size(); ++i)
+    if (spans[i].first - spans[i - 1].first < spans[i - 1].second) p.bad("two tensors share bytes of the payload");
   for (uint64_t i = 0; i < count; ++i) {
     const char *e = h + dir_at + i * kEntry;
     const std::string tn(e, strnlen(e, 28));
