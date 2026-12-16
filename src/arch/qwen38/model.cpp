@@ -950,7 +950,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     // (the early reader's buffers are out of `available` already and stay held while the cold experts are pinned: the
     // reader frees them only after its last layer, so they count against the room, not beside it)
     const double avail = static_cast<double>(hm.available) - (util::kHostKeepGib + util::kLoadHostOverheadGib) * 1073741824.0;
-    if (hm.ok && need > avail) {
+    if (hm.ok && need > 0 && need > avail) {  // no cold expert: nothing is pinned here
       char m[400];
       std::snprintf(m, sizeof m,
                     "qwen38 model: the cold experts need %.1f GiB of pinned host memory (%lld of %lld experts hot), but %.1f GiB are available (%.1f GiB "
