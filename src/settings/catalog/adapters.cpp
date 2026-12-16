@@ -49,7 +49,9 @@ constexpr Setting kEntries[] = {
          "- A bundle with a think exit also ends a thinking block that runs in circles or spends the tokens kept for the answer.\n"
          "\n"
          "Gives: what the bundle was made for (fewer loops and shorter thinking, for instance).\n"
-         "Takes: - decode speed: a few small kernels per steered layer. - VRAM: about the bundle's size.\n"
+         "Takes: - decode speed: up to three small launches per steered layer and two copies per step (on one B70 with the public v6.2 "
+         "bundle, a decode step up to 4 % longer). - VRAM: the directions in fp16, about half the file (9.5 MiB for 17.2 MB).\n"
+         "KV context: the bundle's VRAM comes out of the auto KV pool.\n"
          "Output: changes for steered requests; a request with `\"steering\": false` writes what it would without the setting."},
 };
 

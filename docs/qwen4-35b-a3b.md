@@ -188,8 +188,8 @@ of directions that nudge the residual streams after some layers while a reply is
 The format and the method are by Code000: [RadianceOpenCast](https://github.com/Code000-211/RadianceOpenCast) (see NOTICE).
 
 - **What runs.** The last prompt row picks a route (the kind of task). On every generated row the route's experts and the
-  token gates then move the four streams (`hc_steer`, one launch per steered layer, inside the recorded step graph). A
-  bundle with a think exit also raises the logit of `</think>` when a thinking block runs in circles.
+  token gates then move the four streams (`hc_steer`, up to three launches per steered layer, inside the recorded step
+  graph). A bundle with a think exit also raises the logit of `</think>` when a thinking block runs in circles.
 - **Per request.** `"steering": false` switches it off, `"steering": "NAME"` picks a profile of the bundle, `true` or
   nothing lets the request's tools and `reasoning_effort` pick it. The thinking budget comes from the profile when the
   request names one or brings tools, else from a `reasoning_effort` other than `medium`, else from the route (a short
@@ -201,6 +201,10 @@ The format and the method are by Code000: [RadianceOpenCast](https://github.com/
   Not supported from the reference plugin: several streams with a vote, temperature scaling, entropy back-off.
 - **Fit.** The loader checks the bundle's layers and sizes against the checkpoint, not whether its directions suit it. A
   bundle made for one fine-tune may not help another: measure it.
+- **Cost.** The directions sit on the card in fp16, about half the file: the public v6.2 bundle (17.2 MB) takes 9.5 MiB.
+  On one B70 with that bundle, a decode step took up to 4 % longer with steering on (median 10.9 ms without a bundle,
+  11.0-11.3 ms in windows with steered replies); a request with `"steering": false` writes the same replies as a server
+  without a bundle.
 
 ## Gates
 
