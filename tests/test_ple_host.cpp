@@ -187,6 +187,15 @@ void test_int4_rows() {
   const size_t rb = k::ple_int4_row_bytes(kDim);
   expect(rb == 72, "int4 rows: 128 values in 72 bytes (64 of codes, 4 fp16 scales)");
 
+  // The server tells the formats apart by dtype and row width alone (the bake writes no other marker).
+  using F = q38::PleTable::Format;
+  expect(q38::ple_row_format(m::DType::u8, 72, kDim) == F::int4_rows && q38::ple_row_format(m::DType::u8, 132, kDim) == F::int8_rows &&
+             q38::ple_row_format(m::DType::f8_e4m3, kDim, kDim) == F::fp8 && q38::ple_row_format(m::DType::bf16, kDim, kDim) == F::bf16 &&
+             !q38::ple_row_format(m::DType::u8, 100, kDim) && !q38::ple_row_format(m::DType::u8, 26, 48),
+         "row formats: U8 72 = int4, U8 132 = int8, F8 / BF16 128; another width (or int4 at a head dim not a multiple of 32) none");
+  expect(q38::ple_row_bytes(F::int4_rows, kDim) == 72 && q38::ple_row_bytes(F::int8_rows, kDim) == 132 && q38::ple_row_bytes(F::bf16, kDim) == 256,
+         "row bytes: int4 72, int8 132, BF16 256 at head dim 128");
+
   // Layout, by hand: group 0 = -8 .. 7 in steps of 1 (exact at scale 1), group 1 all zero, group 2 = 2 x group 0 with
   // the sign flipped (the largest value positive: scale -2), group 3 one value.
   {

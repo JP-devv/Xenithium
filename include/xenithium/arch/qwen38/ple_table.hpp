@@ -1,6 +1,6 @@
 // Xenithium · qwen38 PLE n-gram table on the host: the layout derived from config.json (checked
 // against the buffers the checkpoint stores), the token ids -> table row ids, and the rows read
-// in place from the shards (model::RowReader) and dequantised to bf16 (FP8 code table, int8 rows or BF16).
+// in place from the shards (model::RowReader) and dequantised to bf16 (FP8 code table, int8 or int4 rows, or BF16).
 //
 // The table is 320,001,536 rows x 160 FP8 (47.68 GiB) in 128 shard tensors over 10 files; it
 // does not fit next to the rest of the model in a 64 GB host, so a step reads its rows from the
@@ -10,8 +10,10 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "xenithium/arch/qwen38/arch.hpp"
@@ -81,5 +83,14 @@ class PleTable {
 
 // The table's tensor names: "<layer>.ple.ple_embedding.ngram_embedding.shard_<i>.weight".
 std::string ple_prefix(int layer);
+
+// The row format of a table whose shard 0 is dt [rows, width] (width in elements; in bytes for U8) at the head dim:
+// FP8 [rows, hd], U8 [rows, hd + 4] int8 rows, U8 [rows, kernels::ple_int4_row_bytes(hd)] int4 rows, BF16 [rows, hd].
+// nullopt: none the server reads. PleTable and the checkpoint check (Arch::validate) both decide by it.
+[[nodiscard]] std::optional<PleTable::Format> ple_row_format(model::DType dt, int64_t width, int head_dim);
+[[nodiscard]] size_t ple_row_bytes(PleTable::Format f, int head_dim);
+[[nodiscard]] std::string_view ple_format_name(PleTable::Format f);
+// Every format at this head dim, for a refusal: "F8_E4M3 [rows, 128], U8 [rows, 132] (int8 rows), ...".
+[[nodiscard]] std::string ple_formats_read(int head_dim);
 
 }  // namespace xenithium::arch::qwen38

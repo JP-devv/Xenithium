@@ -2,8 +2,8 @@
 // xenithium-bake assemble --src BF16_DIR --out DIR --ple PLE_DIR [--trunk-per-file-gib 4]
 // DIR already holds the tuned experts (experts-LNN.safetensors, native/experts-LNN.s4.tp2; `tune`).
 // Adds: trunk-NN.safetensors (every source tensor but the routed experts and the PLE table, BF16 as
-// it is; the engine converts its plan matrices to int8 at load), the int8 PLE rows (hard links to
-// PLE_DIR/ple-int8-*.safetensors, a copy across file systems), config.json with a quantization_config
+// it is; the engine converts its plan matrices to int8 at load), the PLE rows (hard links to PLE_DIR/ple-int8-*.safetensors
+// or ple-int4-*.safetensors, one kind, a copy across file systems), config.json with a quantization_config
 // (int4 g128 sym, auto_gptq packing, act 8-bit), and the source's other files (tokenizer, template).
 // A source with its own MTP layer (mtp.layers.0.mlp.experts.*) served with --mtp self also needs DIR/mtp-experts.safetensors
 // (`xenithium-bake mtp --experts-only 1 --rotate R`, R the same as this call's --rotate): the trunk copy leaves every
@@ -149,8 +149,9 @@ int cmd_assemble(const Args &a) {
       "\"packing_format\": \"auto_round:auto_gptq\", \"act_bits\": 8, \"act_group_size\": 128, \"act_dynamic\": true, "
       "\"block_name_to_quantize\": \"model.language_model.layers\", \"xenithium_bake\": \"round-64\", " +
       std::string(a.num("rotate", 0) != 0 ? "\"xenithium_rotation\": \"hadamard-x128-h64\", " : "") +
-      "\"xenithium_note\": \"routed experts only (W4 g128 sym, AutoRound tuned for A8 activations); trunk BF16 (int8 at load); PLE int8 rows\"}\n";
-  // the PLE rows are int8 now: text_config.ple_embedding_dtype (absent in a BF16 source)
+      "\"xenithium_note\": \"routed experts only (W4 g128 sym, AutoRound tuned for A8 activations); trunk BF16 (int8 at load); PLE " +
+      std::string(ple4 ? "int4" : "int8") + " rows\"}\n";
+  // the PLE rows are the bake's int8 or int4 now: text_config.ple_embedding_dtype (absent in a BF16 source)
   {
     const size_t tc = cfg.find("\"text_config\"");
     if (tc == std::string::npos) throw std::runtime_error("assemble: config.json has no text_config");
