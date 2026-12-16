@@ -4331,6 +4331,8 @@ void test_steering(const std::string &tokdir) {
     expect(st == (bundle ? 200 : 400) && (!bundle || s.on), with + "true");
     s = ask(",\"steering\":\"agentic-safe\",\"reasoning_effort\":\"low\"", st);
     expect(st == (bundle ? 200 : 400) && (!bundle || (s.on && s.profile == "agentic-safe" && s.effort == "low")), with + "a profile by name");
+    s = ask(",\"steering\":\"Agentic-Safe\"", st);
+    expect(st == (bundle ? 200 : 400) && (!bundle || (s.on && s.profile == "Agentic-Safe")), with + "a profile's name in another case");
   }
 }
 

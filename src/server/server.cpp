@@ -2016,8 +2016,13 @@ struct Server::Impl final : core::EventSink {
     }
     out.on = !v || v->is_string() || v->b;
     if (v && v->is_string()) {
+      // the bundle's profile names are lower case (model/ocast reads them so): a request's name matches in any case
+      const auto same_name = [&](const std::string& n) {
+        const auto folded = [](char c) { return std::tolower(static_cast<unsigned char>(c)); };
+        return std::ranges::equal(n, v->str, {}, folded, folded);
+      };
       const auto& names = model.steering_profiles;
-      if (std::find(names.begin(), names.end(), v->str) == names.end()) {
+      if (std::ranges::none_of(names, same_name)) {
         std::string have;
         for (const auto& n : names) have += (have.empty() ? "" : ", ") + n;
         return err = {400, "no steering profile \"" + v->str + "\" (the bundle's: " + have + ")", "BadRequestError", "steering"}, false;
