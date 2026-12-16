@@ -2832,7 +2832,7 @@ void Model::exchange_tick() {
   };
   if (xr_stage_ == 0) {
     if (x_step_ % std::max(1, opt_.exchange_period) != 0) return;
-    if (pf_run_slot() >= 0 || (xc_ && !copy_queues_idle())) {  // (the copy queue takes one batch at a time: the cache's may run)
+    if (xc_ && !copy_queues_idle()) {  // (the copy queue takes one batch at a time: the cache's may run)
       ++x_st_.deferred;
       return;
     }
@@ -2866,7 +2866,7 @@ void Model::exchange_tick() {
       xr_stage_ = 1;
     }
   } else if (xr_stage_ == 1) {
-    if (pf_run_slot() >= 0 || !copy_queues_idle()) {
+    if (!copy_queues_idle()) {
       ++x_st_.deferred;
       return;
     }
@@ -2902,7 +2902,7 @@ void Model::exchange_tick() {
     for (int c = 0; c < nc_; ++c) fab_.copy(static_cast<size_t>(c)).copy_batch(back[static_cast<size_t>(c)], false);
     xr_stage_ = 2;
   } else {
-    if (pf_run_slot() >= 0 || !copy_queues_idle()) {
+    if (!copy_queues_idle()) {
       ++x_st_.deferred;
       return;
     }

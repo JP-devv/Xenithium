@@ -1236,6 +1236,9 @@ class Model {
   // blobs to spares (copy queue), 2 the cold experts' entries to the spares + the hot blobs to the host slots the cold
   // ones left (copy queue; a lent slot gets the hot blob too, on the compute queue), 3 the hot experts' entries to their
   // host slot (or lent slot) and their VRAM slots to the spares. lend_pos_ = lend_cand_'s index of a blob, -1 none.
+  // A prompt call split in parts is a boundary too (so are the decode expert cache's stages): between its parts it holds
+  // no blob table entry (pf_layers reads the tables and lists its fetches at each part's start, and a part that does
+  // not end the call waits for the cards), so its later parts read the tables as they then stand, like a step.
   struct XSwap {
     int layer, hot, cold;
     uint8_t *spare[kMaxCards], *host[kMaxCards], *vram[kMaxCards];
