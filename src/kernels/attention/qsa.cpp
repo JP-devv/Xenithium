@@ -742,11 +742,6 @@ namespace {
 template <QsaKv KV, int G, int TPW, bool TREE, bool SPLIT>
 class QsaAttnK;
 
-// The pair's mailbox slot of (parity, row, q head h of the receiver's hq own heads), in words (qsa.hpp, QsaPairMail).
-inline size_t pair_slot(int parity, int rows_max, int row, int hq, int h) {
-  return ((static_cast<size_t>(parity) * rows_max + row) * hq + h) * kQsaPairWords;
-}
-
 // TPW tiles per work-group, walked in order with an online softmax (one partial per TPW tiles:
 // the merge reads ceil(tiles / TPW) partials). TPW 1 is the decode's shape and its bits (alpha = 0, beta = 1 exactly).
 // TREE: a tree row's counts from its virtual position, its path's tokens >= p0 at its ancestors'
@@ -1135,7 +1130,7 @@ sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c,
               esimd::block_store<float, 16>(own + i * 16, oh);
               if (i == h) esimd::block_store<float, 16>(own + kD, ml);
             } else {
-              uint32_t *slot = peer_inbox + pair_slot(pair_parity, pair_rows, r, kOwn, h % kOwn);
+              uint32_t *slot = peer_inbox + qsa_pair_slot(pair_parity, pair_rows, r, kOwn, h % kOwn);
               mail::mail_send<16>(slot + i * 16, oh.template bit_cast_view<uint32_t>().read(), kPairMailEmpty, mail::kNanWord);
               if (i == h) mail::mail_send<16>(slot + kD, ml.template bit_cast_view<uint32_t>().read(), kPairMailEmpty, mail::kNanWord);
             }
@@ -1291,7 +1286,7 @@ sycl::event merge_send(sycl::queue &q, const QsaShape &s, int rows, const SegW &
       esimd::block_store<float, kMD>(pd + i * kMD, o);
       if (i == 0) esimd::block_store<float, 16>(pd + kD, ml);
     } else {
-      uint32_t *slot = peer + pair_slot(parity, rmax, row0 + r, hq, hh);
+      uint32_t *slot = peer + qsa_pair_slot(parity, rmax, row0 + r, hq, hh);
       mail::mail_send<kMD>(slot + i * kMD, o.template bit_cast_view<uint32_t>().read(), kPairMailEmpty, mail::kNanWord);
       if (i == 0) mail::mail_send<16>(slot + kD, ml.template bit_cast_view<uint32_t>().read(), kPairMailEmpty, mail::kNanWord);
     }
@@ -1307,7 +1302,7 @@ sycl::event pair_combine_k(sycl::queue &q, const QsaShape &s, int rows, int ldy,
   return q.parallel_for<QsaPairCombineK<VROT>>(sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(hq)}, {1, static_cast<size_t>(hq)}),
                                                [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
     const int r = static_cast<int>(it.get_group(0)), h = static_cast<int>(it.get_local_id(1));
-    uint32_t *slot = inbox + pair_slot(parity, rmax, r, hq, h);
+    uint32_t *slot = inbox + qsa_pair_slot(parity, rmax, r, hq, h);
     esimd::simd<uint32_t, kD> po = mail::mail_take_words<kD>(slot, kPairMailEmpty, wait, error, mail::kNanWord);
     esimd::simd<uint32_t, 16> pml = mail::mail_take<16>(slot + kD, kPairMailEmpty, wait, error, mail::kNanWord);
     const float *pd = pend + (static_cast<size_t>(r) * hq + h) * kQsaPairWords;
@@ -1494,8 +1489,12 @@ size_t qsa_part_floats(const QsaShape &s, int rows) { return static_cast<size_t>
 size_t qsa_part_floats_tiles(const QsaShape &s, int rows, int tpw) {
   return static_cast<size_t>(rows) * s.hkv() * qsa_part_slots(tpw) * s.attn_grp() * kPartStride;
 }
-bool qsa_pf_xmx_fits(const QsaShape &s) { return s.kv == QsaKv::i8v4 && s.lgrp() == kQsaPfXmxGroup && s.kv_ways() == 1; }
-size_t qsa_pf_xmx_qcode_bytes(const QsaShape &s, int rows) { return static_cast<size_t>(rows) * s.hkv() * kQsaPfXmxQcodeBytes; }
+bool qsa_pf_xmx_fits(const QsaShape &s) {
+  if (s.kv != QsaKv::i8 && s.kv != QsaKv::i8v4) return false;
+  if (s.kv_ways() > 1) return s.hkv() == 1 && s.attn_grp() == kQsaPfXmxSplitGroup;
+  return std::ranges::find(kQsaPfXmxGroups, s.lgrp()) != kQsaPfXmxGroups.end();
+}
+size_t qsa_pf_xmx_qcode_bytes(const QsaShape &s, int rows) { return static_cast<size_t>(rows) * s.hkv() * qsa_pf_xmx_qcode_row_bytes(s.attn_grp()); }
 
 QsaEvents qsa_decode(sycl::queue &q, const QsaShape &s, int rows, const bf16 *x, const QsaWeights &w, const QsaCache &c, const bf16 *rope,
                      const QsaStep &step, const QsaScratch &sc, const PairWire *wire, int wire_parity, bf16 *out, int qkv_ks, int o_ks) {
@@ -1726,14 +1725,17 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   // (attn's kWhole): one launch over the call's rows after every select, no partials and no fold. With the decode's
   // tiling (pf_tiles() 1, the tests' bit contract) it runs the decode's launches per batch.
   const int tpw = pf_tiles();
-  const bool split = s.kv_ways() > 1, whole = split && tpw != 1;
   if (rs.prefill_attn == QsaPrefillAttn::xmx && (!qsa_pf_xmx_fits(s) || !rs.xmx_qcodes))
-    throw std::invalid_argument("qsa_rows: the xmx prefill attention takes int8-v4 KV at 8 q heads per kv head without the split by tokens (this card: " +
-                                std::to_string(s.lgrp()) + " q heads per kv head, " + std::to_string(s.kv_ways()) + " KV ways) and its q codes' buffer");
-  // the integer-XMX form (qsa_pf_xmx.cpp) at the prefill's tiling: a work-group per row ends the row itself
+    throw std::invalid_argument("qsa_rows: the xmx prefill attention takes int8 or int8-v4 KV at 6, 8 or 12 q heads per kv head, or with the split by "
+                                "tokens one kv head and its 12 (this card: " + std::to_string(s.lgrp()) + " q heads per kv head, " +
+                                std::to_string(s.kv_ways()) + " KV ways), and its q codes' buffer");
+  // the integer-XMX form (qsa_pf_xmx.cpp) at the prefill's tiling: a work-group per row ends the row itself or, with the
+  // split, sends its states to the pair (per batch, at the batch's rows of the call)
   const bool xmx = rs.prefill_attn == QsaPrefillAttn::xmx && tpw != 1;
-  // (attention batch: rs.part_rows rows at the 8-tile tiling without the split, the selects of its 64-row batches first)
-  const int ba = tpw != 1 && !split && rs.part_rows > kQsaRowsBatch ? rs.part_rows / kQsaRowsBatch * kQsaRowsBatch : kQsaRowsBatch;
+  const bool split = s.kv_ways() > 1, whole = split && tpw != 1 && !xmx;
+  // (attention batch: rs.part_rows rows at the 8-tile tiling without the SIMD split's whole launch, the selects of its
+  // 64-row batches first)
+  const int ba = tpw != 1 && !whole && (!split || xmx) && rs.part_rows > kQsaRowsBatch ? rs.part_rows / kQsaRowsBatch * kQsaRowsBatch : kQsaRowsBatch;
   // score / select rows per launch: as many 64-row batches as the score buffer holds at this call's stride (words per
   // row). Measured on a B70 (Qwen4-35B-A3B on one card, a 32K prompt, kernels summed over its chunks): score 91.1 and
   // select 82.8 ms against 99.8 and 87.1 at one 64-row batch a launch.
@@ -1750,8 +1752,12 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
     if (whole) continue;
     const QsaScratch u = batch_of(b);
     if (xmx) {
-      e.attn = traced(QsaStage::attention, qsa_attn_pf_xmx(q, rows, s.hkv(), s.attn_hq(), c, pos.rec, pos.stride, pos.seg_rows, u.q, u.sel, u.sel_n,
-                                                           rs.xmx_qcodes, u.y, w.qkv.n, u.attn));
+      std::optional<QsaPfXmxSplit> to_pair;
+      if (split)
+        to_pair = QsaPfXmxSplit{.side = s.kv_side(), .pend = rs.pend, .peer_inbox = rs.pair.peer_inbox, .rows_max = rs.pair.rows_max,
+                                .parity = rs.pair_parity, .row0 = b};
+      e.attn = traced(QsaStage::attention, qsa_attn_pf_xmx(q, rows, s.hkv(), s.attn_hq(), s.kv, c, pos.rec, pos.stride, pos.seg_rows, u.q, u.sel, u.sel_n,
+                                                           rs.xmx_qcodes, u.y, w.qkv.n, u.attn, to_pair));
       e.merge = e.attn;
       continue;
     }

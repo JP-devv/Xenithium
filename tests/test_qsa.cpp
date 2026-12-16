@@ -20,6 +20,7 @@
 #include <cstring>
 #include <numeric>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -1131,6 +1132,7 @@ void test_rows(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int p0, int M,
     digest(dkey(s, kv_name(kv), (at + "decode-path kv").c_str()), Fnv().add(a.k).add(a.v).add(a.ks).add(a.vs).add(a.kc).add(a.ring));
     digest(dkey(s, kv_name(kv), (at + "tiles1 attn").c_str()), Fnv().add(b.attn).add(b.out).add(b.next));
     digest(dkey(s, kv_name(kv), (at + "tiles8 attn").c_str()), Fnv().add(b8.attn).add(b8.out).add(b8.next));
+    if (xmx) digest(dkey(s, kv_name(kv), (at + "xmx attn").c_str()), Fnv().add(bx.attn).add(bx.out).add(bx.next));
   }
   BoundCmp oc, ac8, oc8;
   for (int r = 0; r < M; ++r) oc8.add_rowf(&b8.out[static_cast<size_t>(r) * H], &a.out[static_cast<size_t>(r) * H], H);
@@ -1199,7 +1201,10 @@ void test_rows(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int p0, int M,
 // split: the KV split by tokens (the two-level merge: attn held to a bound; each card's half pages == one card's rows at
 // the positions it owns); its prefill instance walks a row's whole half and sends the states itself (p0 0: a row
 // without a token on one side).
-void test_rows_cards(xenithium::Fabric &f, k::QsaKv kv, int p0, int M, bool split = false) {
+// xmx: every run's prompt attention on the integer-XMX kernel (QsaPrefillAttn::xmx; one card's at 12 q heads per kv
+// head): the heads split (6 of a kv head's 12 per card) == the one-card rows bit for bit (a head's arithmetic does not
+// depend on the other heads of its work-group), the split by tokens within the same bound.
+void test_rows_cards(xenithium::Fabric &f, k::QsaKv kv, int p0, int M, bool split = false, bool xmx = false) {
   const Model m = make_int_model(2560, 29);
   const int C = static_cast<int>(f.size()), H = m.s.hidden, B = k::kQsaRowsBatch, R4 = M + 4;
   std::mt19937 rng(7300u + p0 + M);
@@ -1250,6 +1255,11 @@ void test_rows_cards(xenithium::Fabric &f, k::QsaKv kv, int p0, int M, bool spli
       rs.pair.error = r.d.wire.error;
       rs.pair.rows_max = M;
       k::qsa_pair_init(*r.d.q, rs.pair.inbox, M, s.hq()).wait();
+    }
+    if (xmx) {
+      if (!k::qsa_pf_xmx_fits(s)) throw std::runtime_error("test_rows_cards: the xmx kernel has no instance for this card's shape");
+      rs.xmx_qcodes = static_cast<uint8_t *>(dev(k::qsa_pf_xmx_qcode_bytes(s, B)));
+      rs.prefill_attn = k::QsaPrefillAttn::xmx;
     }
     return r;
   };
@@ -1366,17 +1376,18 @@ void test_rows_cards(xenithium::Fabric &f, k::QsaKv kv, int p0, int M, bool spli
     err |= e;
   }
   char what[480];
+  const char *form = xmx ? ", the xmx prompt attention" : "";
   if (split) {
     std::snprintf(what, sizeof what,
-                  "integer data, %s KV, four cards, KV split by tokens, qsa_rows %d rows at %d (decode tiling and the whole-half prefill instance): each card's o_proj input vs the "
+                  "integer data, %s KV, four cards, KV split by tokens%s, qsa_rows %d rows at %d (decode tiling and the whole-half prefill instance): each card's o_proj input vs the "
                   "one-card rows of its heads: %s; every card's out identical; each card's half pages == one card's K / V at its positions; no mailbox timeout",
-                  kv_name(kv), M, p0, split_cmp.text().c_str());
+                  kv_name(kv), form, M, p0, split_cmp.text().c_str());
     expect(split_cmp.ok(1.0 / 64, 0.02) && out_eq && kv_eq && err == 0, what);
   } else {
     std::snprintf(what, sizeof what,
-                  "integer data, %s KV, four cards, qsa_rows %d rows at %d (decode tiling and 8-tile): each card's o_proj input == the one-card rows of its "
+                  "integer data, %s KV, four cards%s, qsa_rows %d rows at %d (decode tiling and 8-tile): each card's o_proj input == the one-card rows of its "
                   "heads, bit for bit; every card's out identical; a kv head's two cards the same K / V; no mailbox timeout",
-                  kv_name(kv), M, p0);
+                  kv_name(kv), form, M, p0);
     expect(attn_eq && out_eq && kv_eq && err == 0, what);
   }
   for (auto &r : d) free_card(f, r.d);
@@ -2068,6 +2079,14 @@ int main() {
       for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::i8v4}) test_trees(f4, 4, model, kv, {3000, 16400}, "trees, KV split by tokens", true);
     } else {
       std::printf("[SKIP] four-card QSA: %zu card(s) visible\n", loader.size());
+    }
+    if (loader.size() >= 4 && section("xmx-cards")) {  // the xmx prompt attention on four cards: heads split, split by tokens
+      xenithium::Fabric f4(loader, {0, 1, 2, 3});
+      for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::i8v4}) {
+        test_rows_cards(f4, kv, 2000, 300, false, true);
+        test_rows_cards(f4, kv, 2000, 300, true, true);
+      }
+      test_rows_cards(f4, k::QsaKv::i8v4, 0, 300, true, true);
     }
     if (section("rows")) {
       const Model im = make_int_model(2560, 23);

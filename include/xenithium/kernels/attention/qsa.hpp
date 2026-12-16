@@ -71,6 +71,7 @@
 // partial), pair_reduce.
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -179,6 +180,10 @@ size_t qsa_page_kc_elems();
 // The pair's mailbox of the split by tokens: one slot of kQsaPairWords words per (parity, row, q head of the receiver)
 // (o[256] | max, sum | padding: 128-byte aligned messages), every word its own flag (comm/wire.hpp's protocol).
 inline constexpr int kQsaPairWords = 288;
+// The pair's mailbox slot of (parity, row, q head h of the receiver's hq own heads), in words.
+constexpr size_t qsa_pair_slot(int parity, int rows_max, int row, int hq, int h) {
+  return ((static_cast<size_t>(parity) * rows_max + row) * hq + h) * kQsaPairWords;
+}
 struct QsaPairMail {
   uint32_t *inbox = nullptr;       // this card's (the partner writes it), qsa_pair_words(rows_max, hq) words
   uint32_t *peer_inbox = nullptr;  // the partner's (card ^ 1)
@@ -194,16 +199,22 @@ sycl::event qsa_pair_init(sycl::queue &q, uint32_t *inbox, int rows_max, int hq)
 // --qsa-prefill).
 //   simd  K and V codes widened to bf16 before the multiplies: every KV format and head group
 //   xmx   integer XMX (src/kernels/attention/qsa_pf_xmx.cpp): q and P as 24-bit codes against the stored int8 K and
-//         int4 V codes on s8 x s8 and u8 x s4 DPAS. int8-v4 KV at 8 q heads per kv head without the split by tokens
-//         (qsa_pf_xmx_fits); another rounding path than simd, not the same bits.
+//         int8 / int4 V codes on s8 x s8 and u8 x s8 / u8 x s4 DPAS. int8 or int8-v4 KV at 6, 8 or 12 q heads per kv
+//         head without the split by tokens (qsa_pf_xmx_fits); another rounding path than simd, not the same bits.
 enum class QsaPrefillAttn : uint8_t { simd, xmx };
-inline constexpr int kQsaPfXmxGroup = 8;  // the q heads per kv head the xmx kernel is built for
-// q's codes per (row, kv head) the xmx kernel reads (QsaRowsScratch::xmx_qcodes): three int8 digits of 256 dims x 8 heads,
-// then 8 fp32 scales in a 64-byte slot
-inline constexpr int kQsaPfXmxQcodeBytes = 3 * kQsaDim * kQsaPfXmxGroup + 64;  // 6,208
-// The xmx kernel serves this card's shape: int8-v4 KV, 8 q heads per kv head, no split by tokens.
+// The q heads per kv head on a card the xmx kernel has instances for: Qwen4-35B-A3B's 8 (one or two cards), Flash-Next's
+// 12 (one or two cards) and 6 (a kv head's q heads over two cards with the heads split).
+inline constexpr std::array<int, 3> kQsaPfXmxGroups{6, 8, 12};
+// The group of its instance for the KV split by tokens (Flash-Next on four cards: one kv head per card, its 12 q heads
+// in the work-group over the card's half of the tokens).
+inline constexpr int kQsaPfXmxSplitGroup = 12;
+// q's codes per (row, kv head) the xmx kernel reads (QsaRowsScratch::xmx_qcodes) at `group` q heads per kv head: three
+// int8 digits of 256 dims per head, then the heads' fp32 scales in a 64-byte slot (6,208 bytes at 8 heads).
+constexpr int qsa_pf_xmx_qcode_row_bytes(int group) { return 3 * kQsaDim * group + 64; }
+// The xmx kernel serves this card's shape: int8 or int8-v4 KV, and the heads split (a group of kQsaPfXmxGroups) or
+// the split by tokens at kQsaPfXmxSplitGroup.
 bool qsa_pf_xmx_fits(const QsaShape &s);
-// Bytes of xmx_qcodes for `rows` rows on this card.
+// Bytes of xmx_qcodes for `rows` rows on this card (the attention's group: QsaShape::attn_grp()).
 size_t qsa_pf_xmx_qcode_bytes(const QsaShape &s, int rows);
 
 struct QsaScratch {
@@ -340,7 +351,7 @@ struct QsaRowsScratch {
   // tail. The same bits.
   int part_rows = kQsaRowsBatch;
   // The 8-tile attention's kernel (xmx: one work-group per row ends the row, `part` unused); xmx: q's codes for
-  // part_rows rows ([part_rows][hkv][kQsaPfXmxQcodeBytes]).
+  // part_rows rows ([part_rows][hkv][qsa_pf_xmx_qcode_row_bytes(lgrp)]).
   QsaPrefillAttn prefill_attn = QsaPrefillAttn::simd;
   uint8_t *xmx_qcodes = nullptr;
   PfA8 a8;                       // set = the qkv and o GEMMs run W8A8 (pf_dense.hpp; idx stays bf16)

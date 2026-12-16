@@ -101,22 +101,36 @@ kernels::QsaShape qsa_shape_of(const serve::Options &o, const Config &c, kernels
   return s;
 }
 
-// --qsa-prefill / --qsa-prefill-rows into the model's options; xmx is refused before the load where its kernel is not
-// built (another KV format, head group or the split by tokens).
+// --qsa-prefill / --qsa-prefill-rows into the model's options. auto takes
+// xmx where its kernel is built for this card's shape (int8 / int8-v4 KV; the heads split at a group of
+// kQsaPfXmxGroups, or the split by tokens at kQsaPfXmxSplitGroup) and simd elsewhere; an explicit xmx is refused before
+// the load where the kernel is not built. Rows auto: xmx launches kQsaPfXmxAutoRows rows at once (its work-groups are
+// one per row and kv head: 64 rows leave the card mostly idle; measured on Flash-Next, two cards, attention per 32K
+// prompt 1,030 ms at 64 rows, 377 at 256, 379 at 4,096; four cards split by tokens 908 / 425 / 284), simd keeps one
+// batch (its tiles fill the card at 64 rows: 996 ms, 972 at 1,024).
+constexpr int kQsaPfXmxAutoRows = 256;
 void qsa_prefill_options(const serve::Options &o, const Config &c, ModelOptions &mo) {
-  if (o.qsa_prefill_rows < kernels::kQsaRowsBatch || o.qsa_prefill_rows % kernels::kQsaRowsBatch)
+  if (o.qsa_prefill == "xmx" || o.qsa_prefill == "auto") {
+    const kernels::QsaShape s = qsa_shape_of(o, c, mo.kv, mo.kv_split);
+    const bool fits = kernels::qsa_pf_xmx_fits(s);
+    if (!fits && o.qsa_prefill == "xmx")
+      throw serve::OptionError(backend_rule(BackendRule::qsa_prefill_xmx),
+                               "--qsa-prefill xmx: the integer-XMX prompt attention is built for --kv int8 or int8-v4 at 6, 8 or 12 q heads per kv head"
+                               " on a card, or with --kv-split tokens at one kv head and its 12; here --kv " + o.kv + ", " + std::to_string(s.lgrp()) +
+                               " q heads per kv head at --tp " + std::to_string(o.tp) + " (" + std::to_string(s.kv_ways()) +
+                               " KV ways): take auto or simd");
+    if (fits) mo.qsa_prefill = kernels::QsaPrefillAttn::xmx;
+  }
+  constexpr int B = kernels::kQsaRowsBatch;
+  if (o.qsa_prefill_rows == serve::kQsaPrefillRowsAuto) {
+    mo.qsa_prefill_rows = mo.qsa_prefill == kernels::QsaPrefillAttn::xmx ? kQsaPfXmxAutoRows : B;
+    return;
+  }
+  if (o.qsa_prefill_rows < B || o.qsa_prefill_rows % B)
     throw serve::OptionError(backend_rule(BackendRule::qsa_prefill_rows),
-                             "--qsa-prefill-rows " + std::to_string(o.qsa_prefill_rows) + ": a multiple of " + std::to_string(kernels::kQsaRowsBatch) +
-                             " rows (the default, " + std::to_string(kernels::kQsaRowsBatch) + ", launches the prompt attention per batch of that many)");
+                             "--qsa-prefill-rows " + std::to_string(o.qsa_prefill_rows) + ": auto or a multiple of " + std::to_string(B) +
+                             " rows (auto: " + std::to_string(kQsaPfXmxAutoRows) + " on xmx, " + std::to_string(B) + " on simd)");
   mo.qsa_prefill_rows = o.qsa_prefill_rows;
-  if (o.qsa_prefill != "xmx") return;
-  const kernels::QsaShape s = qsa_shape_of(o, c, mo.kv, mo.kv_split);
-  if (!kernels::qsa_pf_xmx_fits(s))
-    throw serve::OptionError(backend_rule(BackendRule::qsa_prefill_xmx),
-                             "--qsa-prefill xmx: the integer-XMX prompt attention is built for --kv int8-v4 at " + std::to_string(kernels::kQsaPfXmxGroup) +
-                             " q heads per kv head on a card without --kv-split tokens; here --kv " + o.kv + ", " + std::to_string(s.lgrp()) +
-                             " q heads per kv head at --tp " + std::to_string(o.tp) + ": take simd");
-  mo.qsa_prefill = kernels::QsaPrefillAttn::xmx;
 }
 
 // The load's options with the routed experts on `spans` (ModelOptions::expert_spans): what model_options hands the
@@ -491,6 +505,9 @@ class Backend final : public serve::Backend {
     const std::string_view pf_moe = m.config().fp8_experts() ? "w8a16 (FP8 experts)" : prefill_moe_of(o_, m.config(), mo.expert_spans);
     std::fprintf(stderr, "server: prompt reads run the experts %.*s (--prefill-moe %s)\n", static_cast<int>(pf_moe.size()), pf_moe.data(),
                  o_.prefill_moe.c_str());
+    std::fprintf(stderr, "server: prompt attention on %s, %d rows per launch (--qsa-prefill %s)\n",
+                 mo.qsa_prefill == kernels::QsaPrefillAttn::xmx ? "integer XMX over the KV codes" : "bf16 SIMD over the widened KV", mo.qsa_prefill_rows,
+                 o_.qsa_prefill.c_str());
     if (ls.prefill_fetch > 0)  // --prefill-fetch
       std::fprintf(stderr, "server: prompt reads fetch each layer's cold experts ahead: %d blobs x %d per card (--prefill-fetch %s)\n", ls.prefill_fetch,
                    ls.prefill_fetch_bufs, o_.prefill_fetch < 0 ? "auto" : std::to_string(o_.prefill_fetch).c_str());

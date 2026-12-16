@@ -115,8 +115,8 @@ full a cold expert is read over PCIe in place: decode then pays about 0.12 ms pe
 The published FP8 checkpoint has its own presets: `models/presets/qwen4-35b-a3b-fp8.env` (the checkpoint at
 `~/models/Qwen4-35B-A3B-FP8`) and `qwen4-35b-a3b-fp8.tp2.env` (two cards, every expert in VRAM). They take the two-card
 int4 preset's prompt settings that FP8 experts accept: 8-bit K with rotated 4-bit V (`XEN_KV=int8-v4`), a long prompt's
-rows split between the cards (`XEN_PREFILL_OWNER_ROWS=1`) and its attention on integer XMX, 256 rows per launch
-(`XEN_QSA_PREFILL=xmx`, `XEN_QSA_PREFILL_ROWS=256`). The experts stay W8A16 (`XEN_PREFILL_MOE=auto`); the int4 forms
+rows split between the cards (`XEN_PREFILL_OWNER_ROWS=1`) and its attention on integer XMX (the default), 256 rows per
+launch (`XEN_QSA_PREFILL_ROWS=256`). The experts stay W8A16 (`XEN_PREFILL_MOE=auto`); the int4 forms
 are refused. For the checkpoint's numbers at their highest precision set `XEN_KV=bf16`, `XEN_QSA_PREFILL=simd` and
 `XEN_PREFILL_DENSE=w8a16`.
 

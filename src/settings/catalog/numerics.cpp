@@ -46,8 +46,9 @@ constexpr Choice kLmHeadChoices[] = {{"auto", "auto (int4-rescore if the dir has
     {"int8", "int8 rows (converted at load)"}, {"int4", "int4 g128 GPTQ (lm_head.qweight, numerics change)"},
     {"int4-rescore", "int4 scores + int8 rescore of the top tiles (two-stage)"}};
 constexpr Choice kLmHeadTilesChoices[] = {{"8"}, {"16"}, {"32"}};
-constexpr Choice kQsaPrefillChoices[] = {{"simd", "bf16 (widened KV)"}, {"xmx", "integer XMX on the KV codes"}};
-constexpr Choice kQsaPrefillRowsChoices[] = {{"64"}, {"128"}, {"256"}};
+constexpr Choice kQsaPrefillChoices[] = {{"auto", "auto (xmx where it is built)"}, {"simd", "bf16 (widened KV)"}, {"xmx", "integer XMX on the KV codes"}};
+constexpr Choice kQsaPrefillRowsChoices[] = {{"auto", "auto (256 on xmx, 64 on simd)"}, {"64"}, {"256"}, {"1024"}, {"4096"}};
+constexpr std::string_view kQsaPrefillRowsWords[] = {"auto"};
 
 constexpr Setting kEntries[] = {
     {.key = "XEN_PREFILL_MOE", .flag = "--prefill-moe", .label = "Prefill experts", .group = Group::numerics, .kind = Kind::choice,
@@ -239,7 +240,7 @@ constexpr Setting kEntries[] = {
          "Needs: `int8` and `int8-fast` need an int8 KV cache. With page selection (`XEN_ATTN_SELECT`) only `auto`, `exact` and `int8-fast` run."},
     {.key = "XEN_PREFILL_ATTN", .flag = "--prefill-attn", .label = "Prefill attention", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kPrefillAttnChoices}, .bind = bind<&serve::Options::prefill_attn>(), .value_hint = "auto|exact|fast|int8|int8-fast|onednn",
-     .needs = {Capability::gqa_prefill}, .output = Output::numerics, .moves_memory = true,
+     .needs = {Capability::gqa_prefill}, .output = Output::numerics, .moves_memory = true, .hidden = true,
      .brief = "qwen35 / flint: how attention is computed while reading the prompt.\n"
          "\n"
          "`auto`  the fastest safe choice for the KV precision: `int8-fast` on an int8 KV, `fast` on bf16 and on flint\n"
@@ -488,26 +489,30 @@ constexpr Setting kEntries[] = {
          "read it.\n"
          "Output: identical."},
     {.key = "XEN_QSA_PREFILL", .flag = "--qsa-prefill", .label = "Prompt attention kernel", .group = Group::numerics, .kind = Kind::choice,
-     .bounds = {.choices = kQsaPrefillChoices}, .bind = bind<&serve::Options::qsa_prefill>(), .value_hint = "simd|xmx", .needs = {Capability::qsa_prompt},
-     .unsupported = Unsupported::refused, .output = Output::numerics, .moves_memory = true,
+     .bounds = {.choices = kQsaPrefillChoices}, .bind = bind<&serve::Options::qsa_prefill>(), .value_hint = "auto|simd|xmx", .needs = {Capability::qsa_prompt},
+     .unsupported = Unsupported::refused, .output = Output::numerics, .moves_memory = true, .hidden = true,
      .brief = "qwen38: the kernel of the prompt's attention.\n"
          "\n"
+         "`auto`  `xmx` where it is built for the card's shape, else `simd`\n"
          "`simd`  widens the stored KV to bf16 and multiplies in bf16\n"
-         "`xmx`  multiplies the stored int8 / int4 KV codes on integer XMX (needs `XEN_KV` int8-v4 and 8 query heads per KV head on a card, as "
-         "Qwen4 on one or two cards; the server refuses it otherwise)\n"
+         "`xmx`  multiplies the stored int8 / int4 KV codes on integer XMX (needs `XEN_KV` int8 or int8-v4 and 6, 8 or 12 query heads per KV "
+         "head on a card, or `XEN_KV_SPLIT` tokens with one KV head and its 12: Qwen4 on one or two cards, Flash-Next on one, two or four; "
+         "the server refuses it otherwise)\n"
          "\n"
          "Gives (xmx): + prompt reading speed.\n"
          "Takes (xmx): - VRAM for the queries' codes (allocated before the KV pool); its own rounding: not the same output as `simd`.\n"
-         "Output: a numerics change with `xmx`."},
+         "Output: a numerics change with `xmx` (and `auto` where it takes `xmx`) against `simd`."},
     {.key = "XEN_QSA_PREFILL_ROWS", .flag = "--qsa-prefill-rows", .label = "Prompt attention rows per launch", .group = Group::numerics,
-     .kind = Kind::integer, .bounds = {.lo = 64, .multiple_of = 64, .choices = kQsaPrefillRowsChoices}, .bind = bind<&serve::Options::qsa_prefill_rows>(),
-     .unit = "rows", .value_hint = "N", .needs = {Capability::qsa_prompt}, .unsupported = Unsupported::refused, .moves_memory = true,
+     .kind = Kind::integer, .bounds = {.lo = 64, .multiple_of = 64, .choices = kQsaPrefillRowsChoices, .words = kQsaPrefillRowsWords},
+     .bind = bind_auto<&serve::Options::qsa_prefill_rows, serve::kQsaPrefillRowsAuto>(), .unit = "rows", .value_hint = "auto|N",
+     .needs = {Capability::qsa_prompt}, .unsupported = Unsupported::refused, .moves_memory = true, .hidden = true,
      .brief = "qwen38: how many prompt rows one launch of the prompt's attention covers, a multiple of 64. More rows per launch start fewer kernels.\n"
          "\n"
+         "`auto`  256 on `xmx` (its kernel needs many rows to fill the card), 64 on `simd`\n"
          "`64`  one launch per 64 rows\n"
          "\n"
          "Gives (more): + prompt reading speed.\n"
-         "Takes (more): - VRAM for the attention's partial results of that many rows (allocated before the KV pool).\n"
+         "Takes (more): - VRAM for the attention's partial results (`simd`) or the queries' codes (`xmx`) of that many rows (allocated before the KV pool).\n"
          "Output: identical at any value."},
 };
 
