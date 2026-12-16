@@ -94,7 +94,7 @@ Config Config::parse(const ModelConfig &mc) {
   c.ple_divisor = ModelConfig::int_or(t, "make_ngram_vocab_size_divisible_by", 1);
   {  // the PLE table's rows (PleTable reads the shards' own dtype; adds the baked int8 rows)
     const std::string pd = ModelConfig::str_or(t, "ple_embedding_dtype", "float8_e4m3fn");
-    if (pd != "float8_e4m3fn" && pd != "int8" && pd != "bfloat16") invariant("ple_embedding_dtype (float8_e4m3fn, int8 or bfloat16)");
+    if (pd != "float8_e4m3fn" && pd != "int8" && pd != "int4" && pd != "bfloat16") invariant("ple_embedding_dtype (float8_e4m3fn, int8, int4 or bfloat16)");
   }
 
   c.mtp_layers = as_int(ModelConfig::int_or(t, "mtp_num_hidden_layers", 0), "mtp_num_hidden_layers");

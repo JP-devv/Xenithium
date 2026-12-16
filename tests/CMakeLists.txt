@@ -15,7 +15,7 @@ set_tests_properties(settings-check-unknown-key PROPERTIES LABELS host TIMEOUT 6
 xenithium_test(model LIBS xenithium_model)  # checkpoint parsing (synthetic shards + the real model when present)
 xenithium_test(adapter LIBS xenithium_model)  # a PEFT LoRA directory: refusals by name, the qwen35 placement on one and two cards
 xenithium_test(qsa-host LIBS xenithium_pack)
-xenithium_test(ple-host LIBS xenithium_model)
+xenithium_test(ple-host LIBS xenithium_model xenithium_quant)
 xenithium_test(eval LIBS xenithium_eval Threads::Threads)
 xenithium_test(tokenizer LIBS xenithium_text)
 target_compile_definitions(xenithium-test-tokenizer PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # tests/data goldens

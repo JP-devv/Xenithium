@@ -48,8 +48,9 @@ class PleTable {
   // ids [n][heads] of n consecutive tokens of one sequence; ctx is advanced past them.
   void ids(const int64_t *tokens, int n, kernels::PleContext &ctx, int64_t *ids) const;
   // The table's row format: FP8 E4M3 + one global scale (code table, exact), int8 rows with an fp32
-  // scale each (the bake's: dequant bf16(q * s)), or BF16 rows (a BF16 source, copied).
-  enum class Format : uint8_t { fp8, int8_rows, bf16 };
+  // scale each (the bake's: dequant bf16(q * s)), int4 rows with an fp16 scale per 32 (bake --bits 4: bf16((c - 8) * d)),
+  // or BF16 rows (a BF16 source, copied).
+  enum class Format : uint8_t { fp8, int8_rows, int4_rows, bf16 };
   Format format() const { return fmt_; }
   size_t row_bytes() const { return row_bytes_; }
   // Raw rows of ids [n][heads] -> codes [n][heads][row_bytes] (the step's read). A many-row read (a prompt chunk) reads
@@ -80,5 +81,9 @@ class PleTable {
 
 // The table's tensor names: "<layer>.ple.ple_embedding.ngram_embedding.shard_<i>.weight".
 std::string ple_prefix(int layer);
+
+// One int4 row (quant::ple_int4_rows: dim / 2 bytes of 4-bit codes, then an fp16 scale d per 32) -> dim bf16 bits:
+// bf16((c - 8) * d), round to nearest even.
+void ple_int4_row_dequant(const uint8_t *row, int dim, uint16_t *emb);
 
 }  // namespace xenithium::arch::qwen38

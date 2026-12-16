@@ -139,6 +139,10 @@ The n-gram table is read in place, 16 random rows per token. On a drive that is 
 the safetensors files that hold it (`model-00001` .. `model-00011-of-00033` in the FP8 checkpoint, 21 GB) on an SSD
 and pass that folder as `--ple-dir`.
 
+`xenithium-bake ple --bits 4` writes the table as int4 rows instead of int8 (groups of 32 with an fp16 scale each): 72
+bytes a row instead of 132, 10.7 GiB for the whole table instead of 19.7. `xenithium-bake assemble` takes either kind,
+and the server recognises the format from the files. With `--ple-ram 1` that is also what the table takes in host RAM.
+
 ### One card (Arc Pro B65, 32 GB)
 
 All 10,240 experts fit on one 32 GB card next to an int8-v4 KV pool. This launch is what the numbers below were

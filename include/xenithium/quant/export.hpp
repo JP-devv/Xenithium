@@ -44,5 +44,12 @@ void gptq_unpack(const uint32_t *qweight, const uint16_t *scales, int n, int k, 
 // PLE int8 rows: bf16 [rows][dim] -> [rows][dim + 4]; returns the sum of squared errors and of
 // squared values (for the report).
 void ple_int8_rows(const uint16_t *src, int64_t rows, int dim, uint8_t *dst, double *err2, double *ref2);
+// PLE int4 rows: bf16 [rows][dim] -> [rows][ple_int4_row_bytes(dim)] = dim / 2 bytes of 4-bit codes (element 2j in the
+// low nibble of byte j, code c means c - 8), then dim / 32 fp16 LE scales (one per group of 32): x = (c - 8) * d.
+// Per group d = extreme * f / -8 (the signed largest-magnitude value), f the clip in {1, .95, .9, .85, .8} with the
+// least squared error. dim must be a multiple of 32.
+inline constexpr int kPleInt4Group = 32;
+inline size_t ple_int4_row_bytes(int dim) { return static_cast<size_t>(dim) / 2 + static_cast<size_t>(dim / kPleInt4Group) * 2; }
+void ple_int4_rows(const uint16_t *src, int64_t rows, int dim, uint8_t *dst, double *err2, double *ref2);
 
 }  // namespace xenithium:quant
