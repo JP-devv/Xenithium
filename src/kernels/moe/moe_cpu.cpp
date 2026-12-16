@@ -1,5 +1,6 @@
 // Xenithium · the decode MoE's optional CPU path for cold experts (moe_cpu.hpp).
 #include "xenithium/kernels/moe/moe_cpu.hpp"
+#include "xenithium/kernels/moe/tp_blob.hpp"  // moe_check_span
 #include "xenithium/kernels/pack.hpp"  // the gate|up codes' s4 order
 #include "xenithium/kernels/rows.hpp"  // kStepRows32: the rows a request can carry
 
@@ -70,7 +71,7 @@ int rows_of(uint32_t mask, int *r) {
 // vdpbf16ps's order; AVX2 follows it, so all three agree bit for bit on normal inputs) -------------------------------
 template <int R>
 void gu_tile_scalar(const MoeCpuShape &s, const uint8_t *blob, const uint16_t *const *xr, int j, uint16_t *const *hr) {
-  const int Ic = s.inter_c, tic = Ic / kW, G = s.hidden / kGroup, KS = s.gu_ks;
+  const int Ic = s.span.len, tic = Ic / kW, G = s.hidden / kGroup, KS = s.gu_ks;
   const uint16_t *scl = reinterpret_cast<const uint16_t *>(blob + s.gu_scales);
   float tot[2][R][kW] = {};
   for (int p = 0; p < KS; ++p) {
@@ -104,7 +105,7 @@ void gu_tile_scalar(const MoeCpuShape &s, const uint8_t *blob, const uint16_t *c
 
 template <int R>
 void dn_tile_scalar(const MoeCpuShape &s, const uint8_t *blob, const uint16_t *const *hr, int t, float *const *yr) {
-  const int H = s.hidden, tiles = H / kW, NH = s.inter_c / kHalf, KS = s.dn_ks, hg0 = s.card * NH;
+  const int H = s.hidden, tiles = H / kW, NH = s.span.len / kHalf, KS = s.dn_ks, hg0 = s.span.start / kHalf;
   const uint16_t *scl = reinterpret_cast<const uint16_t *>(blob + s.dn_scales);
   float tot[R][kW] = {};
   for (int p = 0; p < KS; ++p) {
@@ -166,7 +167,7 @@ XEN_AVX512 inline __m512 scale512(const uint16_t *p) { return _mm512_cvtph_ps(_m
 
 template <int R>
 XEN_AVX512 void gu_tile_512(const MoeCpuShape &s, const uint8_t *blob, const uint16_t *const *xr, int j, uint16_t *const *hr) {
-  const int Ic = s.inter_c, tic = Ic / kW, G = s.hidden / kGroup, KS = s.gu_ks;
+  const int Ic = s.span.len, tic = Ic / kW, G = s.hidden / kGroup, KS = s.gu_ks;
   const uint16_t *scl = reinterpret_cast<const uint16_t *>(blob + s.gu_scales);
   const __m512i lut = lut512();
   __m512 tg[R], tu[R];
@@ -214,7 +215,7 @@ XEN_AVX512 void gu_tile_512(const MoeCpuShape &s, const uint8_t *blob, const uin
 
 template <int R>
 XEN_AVX512 void dn_tile_512(const MoeCpuShape &s, const uint8_t *blob, const uint16_t *const *hr, int t, float *const *yr) {
-  const int H = s.hidden, tiles = H / kW, NH = s.inter_c / kHalf, KS = s.dn_ks, hg0 = s.card * NH;
+  const int H = s.hidden, tiles = H / kW, NH = s.span.len / kHalf, KS = s.dn_ks, hg0 = s.span.start / kHalf;
   const uint16_t *scl = reinterpret_cast<const uint16_t *>(blob + s.dn_scales);
   const __m512i lut = lut512();
   __m512 tot[R];
@@ -273,7 +274,7 @@ XEN_AVX2 inline void scale256(const uint16_t *p, __m256 *s) {
 // One projection's 16 columns of tile nt over groups [g0, g1) for R rows: acc += per group (sum) x scale
 template <int R>
 XEN_AVX2 void gu_part_256(const MoeCpuShape &s, const uint8_t *blob, const uint16_t *const *xr, int proj, int j, int g0, int g1, __m256 (*acc)[2]) {
-  const int Ic = s.inter_c, tic = Ic / kW;
+  const int Ic = s.span.len, tic = Ic / kW;
   const uint16_t *scl = reinterpret_cast<const uint16_t *>(blob + s.gu_scales);
   for (int g = g0; g < g1; ++g) {
     const uint8_t *c = blob + s.gu_codes + (static_cast<size_t>(g) * 2 * tic + proj * tic + j) * kBlock;
@@ -323,7 +324,7 @@ XEN_AVX2 void gu_tile_256(const MoeCpuShape &s, const uint8_t *blob, const uint1
 
 template <int R>
 XEN_AVX2 void dn_tile_256(const MoeCpuShape &s, const uint8_t *blob, const uint16_t *const *hr, int t, float *const *yr) {
-  const int H = s.hidden, tiles = H / kW, NH = s.inter_c / kHalf, KS = s.dn_ks, hg0 = s.card * NH;
+  const int H = s.hidden, tiles = H / kW, NH = s.span.len / kHalf, KS = s.dn_ks, hg0 = s.span.start / kHalf;
   const uint16_t *scl = reinterpret_cast<const uint16_t *>(blob + s.dn_scales);
   __m256 tot[R][2];
   for (int r = 0; r < R; ++r) tot[r][0] = tot[r][1] = _mm256_setzero_ps();
@@ -399,7 +400,7 @@ void moe_cpu_gate_up(MoeCpuIsa isa, const MoeCpuShape &s, const uint8_t *blob, c
   const int nr = rows_of(mask, rr);
   const uint16_t *xr[kStepRows32];
   uint16_t *hr[kStepRows32];
-  for (int i = 0; i < nr; ++i) xr[i] = x + static_cast<size_t>(rr[i]) * ldx, hr[i] = h + static_cast<size_t>(rr[i]) * s.inter_c;
+  for (int i = 0; i < nr; ++i) xr[i] = x + static_cast<size_t>(rr[i]) * ldx, hr[i] = h + static_cast<size_t>(rr[i]) * s.span.len;
   for (int j = t0; j < t1; ++j) {
     if (isa == MoeCpuIsa::avx512bf16)
       by_rows(nr, [&](int c) { gu_tile_512<1>(s, blob, xr + c, j, hr + c); }, [&](int c) { gu_tile_512<2>(s, blob, xr + c, j, hr + c); },
@@ -418,7 +419,7 @@ void moe_cpu_down(MoeCpuIsa isa, const MoeCpuShape &s, const uint8_t *blob, cons
   const int nr = rows_of(mask, rr);
   const uint16_t *hr[kStepRows32];
   float *yr[kStepRows32];
-  for (int i = 0; i < nr; ++i) hr[i] = h + static_cast<size_t>(rr[i]) * s.inter_c, yr[i] = y + static_cast<size_t>(rr[i]) * ldy;
+  for (int i = 0; i < nr; ++i) hr[i] = h + static_cast<size_t>(rr[i]) * s.span.len, yr[i] = y + static_cast<size_t>(rr[i]) * ldy;
   for (int t = t0; t < t1; ++t) {
     if (isa == MoeCpuIsa::avx512bf16)
       by_rows(nr, [&](int c) { dn_tile_512<1>(s, blob, hr + c, t, yr + c); }, [&](int c) { dn_tile_512<2>(s, blob, hr + c, t, yr + c); },
@@ -447,9 +448,10 @@ void nap() {
 
 MoeCpuPool::MoeCpuPool(const MoeCpuShape &s, const MoeCpuOptions &o, MoeCpuMail *mail, const uint16_t *x, float *y)
     : s_(s), o_(o), mail_(mail), x_(x), y_(y) {
-  if (s.hidden % kGroup || s.inter_c % kHalf || s.gu_ks < 1 || s.dn_ks < 1) throw std::invalid_argument("MoeCpuPool: shape");
+  if (s.hidden % kGroup || s.gu_ks < 1 || s.dn_ks < 1) throw std::invalid_argument("MoeCpuPool: shape");
+  moe_check_span(s.span, s.span.end(), kMoeSpanHalf, "MoeCpuPool");  // (the pool reads the card's blob alone: the span is its whole width)
   if (o.threads < 1 || o.threads > 64) throw std::invalid_argument("MoeCpuPool: threads");
-  h_.assign(static_cast<size_t>(kMoeCpuMax) * kStepRows32 * s.inter_c, 0);
+  h_.assign(static_cast<size_t>(kMoeCpuMax) * kStepRows32 * s.span.len, 0);
   seen0_ = vload(&mail_->req);  // before the threads start: a request may arrive before the poller first runs
   vstore(&mail_->done, seen0_);
   for (int t = 0; t < o.threads; ++t) th_.emplace_back([this, t] { worker(t); });
@@ -461,17 +463,17 @@ MoeCpuPool::~MoeCpuPool() {
 }
 
 void MoeCpuPool::compute(Req &q) {
-  const int tic = s_.inter_c / kW, dn_jobs = s_.hidden / kW / kDnChunk;
+  const int tic = s_.span.len / kW, dn_jobs = s_.hidden / kW / kDnChunk;
   const int n = q.n, gu_total = n * tic, dn_total = n * dn_jobs;
   for (int j; (j = q.next_gu.fetch_add(1)) < gu_total;) {
     const int e = j / tic, tile = j % tic;
-    moe_cpu_gate_up(o_.isa, s_, q.blob[e], x_, s_.hidden, q.mask[e], tile, tile + 1, h_.data() + static_cast<size_t>(e) * kStepRows32 * s_.inter_c);
+    moe_cpu_gate_up(o_.isa, s_, q.blob[e], x_, s_.hidden, q.mask[e], tile, tile + 1, h_.data() + static_cast<size_t>(e) * kStepRows32 * s_.span.len);
     q.left_gu.fetch_sub(1);
   }
   while (q.left_gu.load() > 0) cpu_relax();  // every h written
   for (int j; (j = q.next_dn.fetch_add(1)) < dn_total;) {
     const int e = j / dn_jobs, t0 = (j % dn_jobs) * kDnChunk;
-    moe_cpu_down(o_.isa, s_, q.blob[e], h_.data() + static_cast<size_t>(e) * kStepRows32 * s_.inter_c, q.mask[e], t0, t0 + kDnChunk,
+    moe_cpu_down(o_.isa, s_, q.blob[e], h_.data() + static_cast<size_t>(e) * kStepRows32 * s_.span.len, q.mask[e], t0, t0 + kDnChunk,
                  y_ + static_cast<size_t>(e) * kStepRows32 * s_.hidden, s_.hidden);
     q.left_dn.fetch_sub(1);
   }
@@ -489,7 +491,7 @@ void MoeCpuPool::serve(uint32_t r) {
     q.blob[i] = reinterpret_cast<const uint8_t *>(mail_->blob[i]);
   }
   if (o_.stall_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(o_.stall_us));
-  const int tic = s_.inter_c / kW, dn_jobs = s_.hidden / kW / kDnChunk;
+  const int tic = s_.span.len / kW, dn_jobs = s_.hidden / kW / kDnChunk;
   q.next_gu.store(0);
   q.next_dn.store(0);
   q.left_gu.store(n * tic);

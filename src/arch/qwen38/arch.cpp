@@ -699,7 +699,9 @@ model::Budget Qwen38::budget(const model::Checkpoint &ck, const model::DeployPar
   b.unique_experts = p.unique_experts > 0
                          ? p.unique_experts
                          : c_.experts * (1.0 - std::pow(1.0 - static_cast<double>(c_.topk) / c_.experts, p.rows * p.seqs));
-  b.expert_step_bytes = b.unique_experts / C * c_.layers * b.expert_bytes;
+  // one card reads its share of every activated expert: the widest card's when the deployment names it
+  const double expert_share = p.expert_share > 0 ? p.expert_share : 1.0 / C;
+  b.expert_step_bytes = b.unique_experts * expert_share * c_.layers * b.expert_bytes;
 
   double resident = 0, step = 0;
   for (const auto &r : b.rows) {
@@ -709,7 +711,9 @@ model::Budget Qwen38::budget(const model::Checkpoint &ck, const model::DeployPar
   b.resident_non_expert = resident;
   const double vram = p.vram_gib * (1ull << 30), reserve = p.reserve_gib * (1ull << 30);
   const double room = vram - reserve - resident;
-  b.hot_experts_fit = room <= 0 ? 0 : std::min<int64_t>(b.experts_per_card, static_cast<int64_t>(room / b.expert_bytes));
+  // a card holds its share of every expert (the widest card's when the deployment names it), counted here in whole
+  // experts per card: share x cards of an expert's bytes each (one expert's at equal shares)
+  b.hot_experts_fit = room <= 0 ? 0 : std::min<int64_t>(b.experts_per_card, static_cast<int64_t>(room / (b.expert_bytes * expert_share * C)));
   b.floor_ms = (step + b.expert_step_bytes) / (p.bandwidth_gbs * 1e9) * 1e3;
   if (p.unique_experts <= 0)
     b.notes.push_back("unique experts per layer per step from independent routing (" + std::to_string(p.rows * p.seqs) +

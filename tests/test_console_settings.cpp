@@ -138,7 +138,7 @@ std::string plan_text(double host_free_gib) {
                       .context = 262144,
                       .card = {.weights_gib = 4.961, .state_gib = 0.2, .runtime_gib = 3.61, .reserve_gib = 0.25},
                       .kv = {.sizing = mem::PoolSizing::after_experts, .bytes_per_token = 6960, .least_tokens = 1048576, .first_check_keep_gib = 0.25},
-                      .experts = mem::ExpertDemand{.total = 24576, .moe_layers = 48, .card_bytes_each = 1228800, .host_bytes_each = 2457600},
+                      .experts = mem::ExpertDemand{.total = 24576, .moe_layers = 48, .card_bytes_each = {1228800, 1228800}, .host_bytes_each = 2457600},
                       .host = {.embed_gib = 1.182, .prefix_gib = 8, .process_gib = 2.5, .keep_gib = 2}};
   const mem::Available a{.cards = {{.free_gib = 31.85, .idle_free_gib = 31.85}, {.free_gib = 31.85, .idle_free_gib = 31.85}},
                          .host = {.total_gib = 61.3, .available_gib = host_free_gib, .ok = true}};

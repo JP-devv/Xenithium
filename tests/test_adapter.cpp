@@ -12,6 +12,11 @@ using namespace lora_fixture;
 namespace model = xenithium::model;
 namespace q35 = xenithium::arch::qwen35;
 
+namespace {
+// The placement on `cards` cards with the MLP's columns split evenly, as a load places an adapter.
+q35::LoraPlan plan_even(const q35::Config &cfg, const model::Adapter &adapter, int cards) { return q35::lora_plan(cfg, adapter, even_mlp_columns(cfg, cards)); }
+}  // namespace
+
 int main() {
   try {
     const Geom g;
@@ -98,7 +103,7 @@ int main() {
 
     // ---- the qwen35 placement, one and two cards ---------------------------------------------------------------------
     for (const int C : {1, 2}) {
-      const q35::LoraPlan plan = q35::lora_plan(cfg, ad, C);
+      const q35::LoraPlan plan = plan_even(cfg, ad, C);
       const std::string on = " (" + std::to_string(C) + " card" + (C > 1 ? "s)" : ")");
       // 7 + 3 on the attention layer and the MLPs, in_proj_qkv as its three sections, out_proj, in_proj_a / in_proj_b
       expect(plan.cards == C && plan.rank == rank && plan.rank16 == 16 && plan.scale == 2.0f && plan.at.size() == 16, "plan: rank padded to 16, every target placed" + on);
@@ -148,7 +153,7 @@ int main() {
       const fs::path d = next();
       write_dir(d, config_json(16, 32), {{a + ".lora_A.weight", {16, 64}, {}}, {a + ".lora_B.weight", {g.lin_v_heads, 16}, {}}});
       const model::Adapter only_a = model::Adapter::open(d.string(), kLayers);
-      const q35::LoraPlan plan = q35::lora_plan(cfg, only_a, 2);
+      const q35::LoraPlan plan = plan_even(cfg, only_a, 2);
       expect(plan.at.size() == 1 && plan.at[0].merged && plan.at[0].n == g.lin_v_heads / 2 && plan.n_max() == 0 &&
                  plan.weight_bytes() == static_cast<size_t>(g.lin_v_heads / 2) * g.hidden * 2,
              "plan: an in_proj_a target alone books its copy of the card's rows and no delta width");
@@ -177,7 +182,7 @@ int main() {
         write_dir(d, config_json(16, 32), b.tensors);
         const model::Adapter bad = model::Adapter::open(d.string(), kLayers);
         std::string msg;
-        const bool t = throws([&] { q35::lora_plan(cfg, bad, 2); }, &msg);
+        const bool t = throws([&] { plan_even(cfg, bad, 2); }, &msg);
         expect(t && msg.find(b.names) != std::string::npos, std::string("plan: ") + b.what + " is refused by name (" + msg + ")");
       }
       Geom odd = g;  // a section that does not split over two cards in 16-column tiles
@@ -185,7 +190,7 @@ int main() {
       const fs::path d = next();
       write_adapter(d, odd, 16, 32, true);
       const model::Adapter a48 = model::Adapter::open(d.string(), kLayers);
-      expect(!throws([&] { q35::lora_plan(odd.config(), a48, 1); }) && throws([&] { q35::lora_plan(odd.config(), a48, 2); }),
+      expect(!throws([&] { plan_even(odd.config(), a48, 1); }) && throws([&] { plan_even(odd.config(), a48, 2); }),
              "plan: a slice that is not whole 16-column tiles on two cards is refused, one card places it");
       Geom narrow = g;  // the GDN's q / k sections 16 wide: 8 columns per card on two
       narrow.lin_k_dim = 8;
@@ -193,7 +198,7 @@ int main() {
       write_adapter(dn, narrow, 16, 32, true);
       const model::Adapter a8 = model::Adapter::open(dn.string(), kLayers);
       std::string msg;
-      expect(!throws([&] { q35::lora_plan(narrow.config(), a8, 1); }) && throws([&] { q35::lora_plan(narrow.config(), a8, 2); }, &msg) &&
+      expect(!throws([&] { plan_even(narrow.config(), a8, 1); }) && throws([&] { plan_even(narrow.config(), a8, 2); }, &msg) &&
                  msg.find("in_proj_qkv") != std::string::npos,
              "plan: an in_proj_qkv section that is not whole 16-column tiles on two cards is refused by name, one card places it (" + msg + ")");
       Geom three = g;  // 3 value heads: in_proj_a's rows do not split over two cards
@@ -202,9 +207,22 @@ int main() {
       const fs::path dv = next();
       write_dir(dv, config_json(16, 32), {{a + ".lora_A.weight", {16, 64}, {}}, {a + ".lora_B.weight", {3, 16}, {}}});
       const model::Adapter a3 = model::Adapter::open(dv.string(), kLayers);
-      expect(!throws([&] { q35::lora_plan(three.config(), a3, 1); }) && throws([&] { q35::lora_plan(three.config(), a3, 2); }, &msg) &&
+      expect(!throws([&] { plan_even(three.config(), a3, 1); }) && throws([&] { plan_even(three.config(), a3, 2); }, &msg) &&
                  msg.find("value heads") != std::string::npos,
              "plan: a merged matrix whose value heads do not split over two cards is refused, one card places it (" + msg + ")");
+    }
+    {  // the MLP's columns per card: gate, up and down are cut by the table; unlike cards are refused by name
+      const q35::LoraPlan two = plan_even(cfg, ad, 2);
+      bool starts = true;
+      for (const q35::LoraPlacement &p : two.at) {
+        const bool mlp = p.slot == q35::LoraSlot::gate || p.slot == q35::LoraSlot::up || p.slot == q35::LoraSlot::down;
+        starts = starts && two.slice_start(p, 0) == 0 && two.slice_start(p, 1) == (mlp ? g.inter / 2 : p.by_rows ? p.n : p.k);
+      }
+      expect(starts, "plan: a card's slice starts at its first MLP column (gate, up, down) or at card x its slice");
+      const xenithium::util::CardSpans unlike{.of = {{{0, 48}, {48, 16}}}, .cards = 2};
+      std::string why;
+      expect(throws([&] { q35::lora_plan(cfg, ad, unlike); }, &why) && why.find("48:16") != std::string::npos && why.find("mlp.") != std::string::npos,
+             "plan: MLP columns that differ between the cards are refused, naming the columns and the module (" + why + ")");
     }
 
     fs::remove_all(base);

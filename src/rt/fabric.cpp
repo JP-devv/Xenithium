@@ -28,13 +28,14 @@ Fabric::Fabric(const l0::Loader &loader, std::vector<size_t> ranks, bool profili
     rt::log_card(r, loader.info(r));
     infos.push_back(loader.info(r));
   }
-  const std::vector<rt::LaunchProfile> profiles = rt::resolve_launch_profiles(infos);
+  const rt::FabricProfile profile = rt::resolve_fabric(infos);
+  pair_rows_ = profile.pair_rows;
 
   for (size_t r : ranks_) {
     devs_.push_back(loader.device(r));
     sdevs_.push_back(find_sycl_device(loader.device(r)));
   }
-  for (size_t i = 0; i < sdevs_.size(); ++i) rt::install_launch_profile(sdevs_[i], profiles[i]);
+  for (size_t i = 0; i < sdevs_.size(); ++i) rt::install_launch_profile(sdevs_[i], profile.per_card[i]);
 
   // One SYCL context over all ranks (the only way a kernel may later touch a
   // peer-written buffer); Level Zero borrows its native handle.

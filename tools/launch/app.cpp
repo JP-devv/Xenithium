@@ -2406,8 +2406,10 @@ struct App::Impl {
     std::string tp_key = setup_key_of(model.arch);
     if (tp_key.empty()) tp_key = "XEN_Q38_TP";  // (start-server.sh: every other model type takes XEN_Q38_TP)
     const std::string card_key = tp_key == "XEN_TP" ? "XEN_CARD" : "XEN_Q38_CARD";
-    const std::vector<uint32_t> ids = setup_card_ids(detected_card_ids(), std::atoi(val(tp_key).c_str()), std::atoi(val(card_key).c_str()));
-    return cards_summary(ids, val("XEN_EMU_CARD"), val("XEN_LAUNCH_PROFILE"));
+    const int cards = std::atoi(val(tp_key).c_str()), tp1_card = std::atoi(val(card_key).c_str());
+    const std::vector<uint32_t> ids = setup_card_ids(detected_card_ids(), cards, tp1_card);
+    const size_t first_card = cards == 1 && tp1_card > 0 ? static_cast<size_t>(tp1_card) : 0;
+    return cards_summary(ids, val("XEN_EMU_CARD"), val("XEN_LAUNCH_PROFILE"), first_card);
   }
 
   // The model card: what is selected (line 1) and whether it is ready to launch (line 2).

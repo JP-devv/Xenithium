@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "xenithium/rt/l0.hpp"
+#include "xenithium/rt/pair_rows.hpp"
 
 namespace xenithium {
 
@@ -27,6 +28,10 @@ class Fabric {
   static sycl::property_list queue_props(bool profiling);
 
   size_t size() const { return ranks_.size(); }
+  // Two cards: how a call's rows divide between them (rt/pair_rows.hpp: the halves for cards that are alike, by
+  // compute weight for unlike ones, or the form XEN_LAUNCH_FORMS forces); the halves for any other card count. A model
+  // whose row split moves no bit copies it into its split sums (kernels::PairSplit::rows).
+  const rt::PairRows &pair_rows() const { return pair_rows_; }
   size_t rank_index(size_t r) const { return ranks_.at(r); }
   ze_device_handle_t ze_device(size_t r) const { return devs_.at(r); }
   ze_context_handle_t ze_context() const { return ctx_.handle(); }
@@ -75,6 +80,7 @@ class Fabric {
  private:
   std::vector<size_t> ranks_;
   bool profiling_ = true;
+  rt::PairRows pair_rows_;
   std::vector<ze_device_handle_t> devs_;
   std::vector<sycl::device> sdevs_;
   std::unique_ptr<sycl::context> sctx_;

@@ -77,13 +77,16 @@ void parallel_for_n(int n, int threads, F &&f) {
   if (!err.empty()) throw std::runtime_error(err);
 }
 
-// The MTP layer's FP8 experts (the target's format: they run on its kernels) into each card's host blobs: card c's
-// kernels::fp8_expert_layout blob of expert e at host[c] + e x stride, straight from the checkpoint tensors.
-void pack_mtp_experts_fp8(const model::Checkpoint &ck, const Config &cfg, int cards, int threads, size_t stride, std::vector<std::vector<uint8_t>> &host) {
-  const k::Fp8ExpertLayout lay = k::fp8_expert_layout(cfg.hidden, cfg.moe_inter, cards);
+// The MTP layer's FP8 experts (the target's format: they run on its kernels) into each card's host blobs: the
+// kernels::fp8_expert_layout blob of expert e for card c's span at host[c] + e x stride, straight from the checkpoint
+// tensors.
+void pack_mtp_experts_fp8(const model::Checkpoint &ck, const Config &cfg, const util::CardSpans &spans, int threads, std::span<const size_t> strides,
+                          std::vector<std::vector<uint8_t>> &host) {
+  std::vector<k::Fp8ExpertLayout> lay;
+  for (int c = 0; c < spans.cards; ++c) lay.push_back(k::fp8_expert_layout(cfg.hidden, cfg.moe_inter, spans[c]));
   parallel_for_n(cfg.experts, threads, [&](int e) {
     const auto ts = expert_tensors_fp8(ck, mtp_experts_prefix(), e);
-    check_expert_fp8(lay, ts);
+    check_expert_fp8(lay.front(), ts);  // (the checkpoint's own shapes: the same for every card's layout)
     std::array<std::vector<uint8_t>, 6> raw;
     std::array<const uint8_t *, 6> bytes{};
     for (size_t i = 0; i < raw.size(); ++i) {
@@ -91,7 +94,7 @@ void pack_mtp_experts_fp8(const model::Checkpoint &ck, const Config &cfg, int ca
       bytes[i] = raw[i].data();
     }
     const k::Fp8ExpertSrc src = fp8_expert_src(bytes);
-    for (int c = 0; c < cards; ++c) k::fp8_pack_expert(lay, src, c, host[static_cast<size_t>(c)].data() + static_cast<size_t>(e) * stride);
+    for (size_t c = 0; c < lay.size(); ++c) k::fp8_pack_expert(lay[c], src, host[c].data() + static_cast<size_t>(e) * strides[c]);
   });
 }
 
@@ -311,15 +314,18 @@ void Model::load_mtp(const std::string &dir) {
     q.wait();
   }
 
-  // ---- routed experts: g32 -> g128 requant, the target's blob (TP halves or EP owners) ----
+  // ---- routed experts: g32 -> g128 requant, the target's blob (each card's span under TP, or the EP owners') ----
+  // Each card's blobs in its own stride: the shape mtp_moe_shape(c) reads them with is the target's.
   const ExpertLayout lay = ExpertLayout::of(cfg_);
   const bool tp = ms_.shape.tp;
   const int per = ms_.shape.per_card();
-  size_t stride = lay.stride;
-  k::MoeBlobLayout tl;
-  if (tp) tl = k::moe_tp_layout(H, cfg_.moe_inter, nc_, &stride);
-  if (cfg_.fp8_experts()) expert_card_layout(cfg_, nc_, tp, &stride);  // FP8: the target's FP8 TP blob (TP only)
-  std::vector<std::vector<uint8_t>> host(static_cast<size_t>(nc_), std::vector<uint8_t>(static_cast<size_t>(per) * stride, 0));
+  const std::vector<size_t> strides = expert_card_strides(cfg_, ms_.shape);
+  std::vector<k::MoeBlobLayout> card_lay;
+  std::vector<std::vector<uint8_t>> host;
+  for (int c = 0; c < nc_; ++c) {
+    card_lay.push_back(expert_card_layout(cfg_, ms_.shape_of(c)));
+    host.emplace_back(static_cast<size_t>(per) * strides[static_cast<size_t>(c)], uint8_t{0});
+  }
   std::atomic<int64_t> inexact{0};
   std::mutex em;
   double err2 = 0, ref2 = 0;
@@ -332,7 +338,7 @@ void Model::load_mtp(const std::string &dir) {
     throw std::runtime_error(std::string("qwen38 mtp: the drafter's experts are ") + (drafter_fp8 ? "FP8" : "int4") + ", the target's " +
                              (cfg_.fp8_experts() ? "FP8" : "int4") + ": the MTP layer runs on the target's expert kernels, so they must match "
                              "(--mtp self, or a drafter baked like the target)");
-  if (cfg_.fp8_experts()) pack_mtp_experts_fp8(ck, cfg_, nc_, opt_.threads, stride, host);
+  if (cfg_.fp8_experts()) pack_mtp_experts_fp8(ck, cfg_, ms_.shape.spans, opt_.threads, strides, host);
   else parallel_for_n(E, opt_.threads, [&](int e) {
     W4Rows m[3];
     const char *proj[3] = {"gate_proj", "up_proj", "down_proj"};
@@ -376,9 +382,11 @@ void Model::load_mtp(const std::string &dir) {
     inexact += mtp_pack_expert(lay, m[0], m[1], m[2], full.data());
     if (tp) {
       for (int c = 0; c < nc_; ++c)
-        k::moe_split_tp(moe_blob_layout(lay), H, I, nc_, c, full.data(), tl, host[static_cast<size_t>(c)].data() + static_cast<size_t>(e) * stride);
+        k::moe_split_tp(moe_blob_layout(lay), H, I, ms_.shape_of(c).span(), full.data(), card_lay[static_cast<size_t>(c)],
+                        host[static_cast<size_t>(c)].data() + static_cast<size_t>(e) * strides[static_cast<size_t>(c)]);
     } else {
-      std::memcpy(host[static_cast<size_t>(e / per)].data() + static_cast<size_t>(e % per) * stride, full.data(), lay.stride);
+      const size_t owner = static_cast<size_t>(e / per);
+      std::memcpy(host[owner].data() + static_cast<size_t>(e % per) * strides[owner], full.data(), lay.stride);
     }
     std::lock_guard<std::mutex> l(em);
     err2 += le;
@@ -387,7 +395,7 @@ void Model::load_mtp(const std::string &dir) {
   for (int c = 0; c < nc_; ++c) {
     Mtp::Card &X = M->cards[static_cast<size_t>(c)];
     auto &q = fab_.compute(c);
-    const size_t bytes = static_cast<size_t>(per) * stride;
+    const size_t stride = strides[static_cast<size_t>(c)], bytes = static_cast<size_t>(per) * stride;
     X.experts = static_cast<uint8_t *>(fab_.alloc(c, bytes));
     M->mem.push_back(X.experts);
     q.memcpy(X.experts, host[static_cast<size_t>(c)].data(), bytes).wait();
@@ -958,12 +966,13 @@ void Model::draft_logits(int rows, std::vector<int32_t> &ids, std::vector<float>
   }
 }
 
-// The drafter's experts from the calibration (TP half blobs, the target's TP stride).
+// The drafter's experts from the calibration (TP half blobs, the target's TP stride: calibration mode runs the equal
+// split, so every card's blob is calib_blob_stride() bytes).
 void Model::calib_set_mtp_blobs(int card, const uint8_t *host, size_t bytes) {
   if (!mtp_ || !ms_.shape.tp) throw std::logic_error("qwen38 model: calib_set_mtp_blobs needs a drafter with expert TP");
-  size_t st = ExpertLayout::of(cfg_).stride;
-  k::moe_tp_layout(cfg_.hidden, cfg_.moe_inter, 2, &st);
-  if (card < 0 || card > 1 || bytes > st * static_cast<size_t>(ms_.shape.per_card())) throw std::invalid_argument("qwen38 model: calib_set_mtp_blobs");
+  if (card < 0 || card >= std::min(nc_, kPrepackedCards)) throw std::invalid_argument("qwen38 model: calib_set_mtp_blobs");  // the bake's two cards
+  const size_t st = k::moe_tp_stride(cfg_.hidden, cfg_.moe_inter, ms_.shape_of(card).span());
+  if (bytes > st * static_cast<size_t>(ms_.shape.per_card())) throw std::invalid_argument("qwen38 model: calib_set_mtp_blobs");
   fab_.compute(card).memcpy(mtp_->cards[static_cast<size_t>(card)].experts, host, bytes).wait();
 }
 

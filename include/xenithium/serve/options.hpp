@@ -36,10 +36,16 @@ struct Options {
   std::string kv_split = "heads";  // qwen38 TP4: heads | tokens (the two cards of a kv head split its tokens)
   double reserve_gib = 0.25;
   int tp = 2, card = 0;  // cards (TP1 / TP2); TP1's card
-  std::string emu_card = "off";  // off | b65 | b60 | b50: run as that card (XEN_EMU_CARD, util/cards.hpp, rt/card.hpp)
+  // off | b70 | b65 | b60 | b50, one key for every card or one per card ("off,b60"): each card runs as that card
+  // (XEN_EMU_CARD, util/cards.hpp, rt/card.hpp)
+  std::string emu_card = "off";
   // auto | b70 | b65 | b60 | b50: the launch shapes of that card's Xe cores on this card's memory (XEN_LAUNCH_PROFILE,
   // rt/launch_profile.hpp); auto = from the card (or the emulated card)
   std::string launch_profile = "auto";
+  // even | auto | A:B: how two cards share the parts that can follow unequal card weights (XEN_TP_SPLIT,
+  // serve/tp_split.hpp parses it; the arch's backend resolves each part's split). even = equal shares, the split
+  // every part had before the setting
+  std::string tp_split = "even";
   std::string wire = "bf16";
   std::string yarn_tiers = "on";  // qwen35 / qwen38 / llama: YaRN per request past the trained positions, or one factor
   std::string prefill_wire = "auto";  // the prefill two-card sums: bf16 partials or fp32; auto = qwen35 bf16, qwen38 fp32

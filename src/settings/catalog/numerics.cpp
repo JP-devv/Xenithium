@@ -15,6 +15,9 @@ constexpr Choice kPleDirNames[] = {{"", "the model's folder"}};
 constexpr Choice kWireChoices[] = {{"bf16"}, {"fp32"}, {"int8"}};
 constexpr Choice kPrefillWireChoices[] = {{"auto"}, {"bf16"}, {"fp32"}};
 constexpr Choice kYarnTiersChoices[] = {{"on"}, {"off"}};
+// suggestions: any A:B of whole card weights is a value (serve/tp_split.hpp)
+constexpr Choice kTpSplitChoices[] = {{"even", "even (each card half)"}, {"auto", "auto (by the two cards' kinds)"}, {"3:2", "3:2 (card 0 the wider part)"},
+    {"2:3", "2:3 (card 1 the wider part)"}};
 constexpr Choice kW4ItemsChoices[] = {{"512"}, {"1024"}};
 constexpr Choice kAttnSelectChoices[] = {{"0", "off (dense)"}, {"512"}, {"1024"}, {"2048"}};
 constexpr Choice kSelectHeadsChoices[] = {{"auto", "auto (each request measures its heads)"}, {"same", "same (the count for every head)"}};
@@ -117,6 +120,28 @@ constexpr Setting kEntries[] = {
          "\n"
          "Gives (bf16): + prompt reading speed.\n"
          "Takes (bf16): - exactness: a small numerics change."},
+    {.key = "XEN_TP_SPLIT", .flag = "--tp-split", .label = "Split between two cards", .group = Group::numerics, .kind = Kind::text,
+     .bounds = {.choices = kTpSplitChoices}, .bind = bind<&serve::Options::tp_split>(), .value_hint = "even|auto|A:B",
+     .needs = {Capability::arch_listed}, .unsupported = Unsupported::refused, .output = Output::numerics, .moves_memory = true,
+     .brief = "Two cards: how the cards share the part of a model that can follow unlike cards. qwen38: the columns of every routed expert (a card "
+         "with more memory takes the wider part, so more experts stay in VRAM). The dense 27B: the MLP's column groups (the larger card takes more "
+         "of them, so the smaller card reads fewer bytes a step and keeps more memory for the KV pool).\n"
+         "\n"
+         "`even`  each card half (the default)\n"
+         "`auto`  qwen38: the split that keeps the most experts in VRAM on these two cards. The dense 27B: the split at which both cards read "
+         "their weights in the same time, by the bandwidth of each card's kind. Cards that are alike take `even`\n"
+         "`A:B`  card weights, card 0's first, rounded to the nearest split the kernels take (`4:3` gives 384:256 of 640 expert columns, or 78:58 "
+         "of the dense 27B's 136 MLP column groups)\n"
+         "\n"
+         "Gives (uneven): + on a pair of unlike cards, experts in VRAM (qwen38) or KV pool tokens (the dense 27B).\n"
+         "Takes (uneven): - exactness: the cards' sums are cut at another column, so the output changes in the last bits. The wider card runs "
+         "more of every expert or MLP layer.\n"
+         "Needs: two cards. qwen38: Flash-Next's int4 experts (640 columns) on their default numerics; refused with an uneven split: one or four "
+         "cards, `XEN_PREFILL_MOE` `w4a8` or `w4a16-fast`, `XEN_DECODE_MOE` other than `w4a16`, `XEN_PREFILL_OWNER_ROWS`, FP8 or rotated "
+         "experts, other expert widths, and expert blobs packed ahead for two equal halves when the checkpoint's own expert tensors are gone. "
+         "The dense 27B: no card takes under 52 of the 136 groups; refused with an uneven split: one card, a LoRA adapter, `XEN_DECODE_W4` `a8`.\n"
+         "Note: the load log's `routed experts split` or `dense MLP split` line names the split asked for and the one in effect. Archs llama and "
+         "flint take `even` only."},
     {.key = "XEN_YARN_TIERS", .flag = "--yarn-tiers", .label = "YaRN per request", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kYarnTiersChoices}, .bind = bind<&serve::Options::yarn_tiers>(), .value_hint = "on|off", .needs = {Capability::yarn},
      .brief = "qwen35, qwen38 and Nanbeige, for a max context past the trained length (262,144 tokens; Nanbeige 524,288): YaRN per request. flint "

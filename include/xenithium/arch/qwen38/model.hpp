@@ -247,6 +247,11 @@ struct ModelOptions {
   // layout: per-card half blobs; the default). false = EP2, each card owns half the
   // experts (needed for moe_down_bf16).
   bool moe_tp = true;
+  // Under moe_tp: every card's span of the routed experts' intermediate columns, in the fabric's card order. Whoever
+  // builds a load's options resolves the table once (expert_spans, moe.hpp: the serving backend's model_options, a
+  // tool beside its own options); every shape, blob layout and size of the load and of its memory plan reads this
+  // table, and a load under moe_tp without one is refused (moe_shape).
+  util::CardSpans expert_spans{};
   // MTP drafter: the drafter checkpoint directory (runtime/mtp-int4-g32); empty = none.
   // Loaded before the hot-expert placement (its 512 experts sit in VRAM, TP-split like the target's).
   std::string mtp_dir;
@@ -420,11 +425,11 @@ struct ModelOptions {
   double snap_gib = 0;
 };
 
-// Why `opt` on `cards` cards cannot run `cfg`'s routed experts; nullopt when it can. FP8 experts (Config::ExpertFormat::fp8)
+// Why `opt` (its cards' expert spans among it) cannot run `cfg`'s routed experts; nullopt when it can. FP8 experts (Config::ExpertFormat::fp8)
 // run the W8A16 kernels (kernels/moe/moe_fp8.hpp) only: tensor-parallel blobs with whole 128-column scale blocks per
 // card, no W4A8 or w4_bias form, no rotated basis, no step past 32 rows. The serving backend refuses such options
 // before the load (serve.cpp), the model's constructor refuses them for every other caller (probes, the bake).
-std::optional<std::string> experts_option_conflict(const Config &cfg, const ModelOptions &opt, int cards);
+std::optional<std::string> experts_option_conflict(const Config &cfg, const ModelOptions &opt);
 
 // The decode's reads per (layer, expert) on card 0, the reads histogram: the exchange, the expert cache and the read
 // counters steer by it while serving, and the recorded ranking saves it. A ranking file that fails to open drops the
@@ -526,12 +531,12 @@ struct ModelVram {
 [[nodiscard]] ModelVram model_vram(const Config &cfg, const ModelOptions &opt, int cards);
 
 // What a load with these options sets aside per card out of the hot experts' VRAM when cold_total experts stay cold
-// before the set-aside (runtime_vram.hpp ColdBytes): `blobs` expert blobs of blob_bytes each (the prompt reads'
-// cold-expert stage, the live exchange's spares, the layer-ahead fetch's buffers: an auto fetch sizes itself from
+// before the set-aside (runtime_vram.hpp ColdBytes): `blobs` expert blobs of the card's blob_bytes each (the prompt
+// reads' cold-expert stage, the live exchange's spares, the layer-ahead fetch's buffers: an auto fetch sizes itself from
 // cold_total, prefill_fetch_blobs) and table_bytes of their tables, the cold flags (when only the cold experts bring
 // them: model_vram counts them with the MoE CPU path) and the CPU path's state.
 struct ColdVram {
-  size_t blob_bytes{};
+  std::vector<size_t> blob_bytes{};  // [card]: one expert blob on the card (ColdBytes::blob)
   int64_t blobs{};
   size_t table_bytes{};
 };
@@ -643,6 +648,14 @@ class Model {
   // and the graphs recorded ahead hold theirs (the server calls it then), filled with the cold experts read most so far;
   // returns its state line ("off (why)" or its size).
   std::string expert_cache_start();
+  // With verify_experts, between calls: every copy of a cold expert's blob outside the expert store (the lent KV
+  // slots in use, the expert cache's filled slots, the prompt stage and the fetch buffers as the last prompt call left
+  // them) read back and hashed over its card's stride against the store's pack-time hash. Counts are per card (card
+  // 0's); mismatches over all cards. Waits for every queue.
+  struct RelocatedBlobs {
+    int64_t lent = 0, cached = 0, staged = 0, fetched = 0, mismatches = 0;
+  };
+  [[nodiscard]] RelocatedBlobs verify_relocated_blobs();
   struct CacheStats {
     bool on = false;
     int slots = 0, used = 0;
@@ -1225,10 +1238,10 @@ class Model {
   // The pool's buffers (model.cpp), allocated once, after everything but the routed experts so an auto pool can be sized
   // from the VRAM they leave. kv_page_bytes: one 64-token page of every QSA layer (+ the MTP drafter's) on card c.
   // kv_pool_pages_for: the pool's size in pages and whether it keeps the step graphs' room (ModelOptions::kv_pool_fill
-  // sizes it; vram_free = free VRAM per card, empty = unknown; expert_bytes = every routed expert blob of a card).
+  // sizes it; vram_free = free VRAM per card, empty = unknown; expert_bytes = every routed expert blob of each card).
   // kv_pool_alloc: sized pages, table uploaded.
-  size_t kv_page_bytes(int c) const;
-  memory::PoolAfterExpertsPages kv_pool_pages_for(const std::vector<double> &vram_free, double expert_bytes) const;
+  [[nodiscard]] size_t kv_page_bytes(int c) const;
+  memory::PoolAfterExpertsPages kv_pool_pages_for(const std::vector<double> &vram_free, std::span<const double> expert_bytes) const;
   void kv_pool_alloc(int pool_pages);
   // KV lending (model.cpp). lend_cand_[k] = (layer, blob index) lent in slot k of lend_ (k < lend_n_); tab_host_ /
   // cold_host_ mirror each card's blob table and cold flags.
@@ -1285,7 +1298,7 @@ class Model {
   void cache_round_begin();   // stage 1 (a round every expert_cache_period steps)
   void cache_round_finish();  // stage 2
   [[nodiscard]] std::optional<std::string> cache_refusal() const;  // why the cache cannot run on this load
-  [[nodiscard]] int64_t cache_room_blobs(double free_bytes) const;  // blobs the free VRAM holds beyond the keep
+  [[nodiscard]] int64_t cache_room_blobs(std::span<const double> vram_free) const;  // blobs every card's free VRAM holds beyond the keep
   void cache_alloc(int slots);                                      // the slots' buffers and pinned entries
   size_t cache_first_fill(const std::vector<uint8_t> &elig);        // fills every slot at once; the blobs filled
   [[nodiscard]] std::vector<uint8_t> cache_eligible() const;        // [layer][blob]: may enter (cold, nowhere else in VRAM)

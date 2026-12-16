@@ -149,7 +149,7 @@ int main() {
       const int alpha = 2 * rank, r16 = 16;
       const fs::path d = base / ("r" + std::to_string(rank));
       write_adapter(d, g, rank, alpha, false);
-      q35::LoraSet set(fab, cfg, d.string(), 128);  // calls of up to 128 rows (decode 4, prefill 100)
+      q35::LoraSet set(fab, cfg, d.string(), even_mlp_columns(cfg, C), 128);  // calls of up to 128 rows (decode 4, prefill 100)
       const std::string tag = "rank " + std::to_string(rank);
       expect(set.plan().cards == C && set.plan().rank == rank && set.plan().rank16 == r16 && set.plan().scale == 2.0f, tag + ": cards, rank, padded rank, scale");
       expect(set.name() == d.filename().string() && set.base_model() == "test-base", tag + ": the adapter's name and base model");
@@ -286,7 +286,7 @@ int main() {
     {
       const fs::path d = base / "zero";
       write_adapter(d, g, 16, 32, true);
-      q35::LoraSet set(fab, cfg, d.string(), 16);
+      q35::LoraSet set(fab, cfg, d.string(), even_mlp_columns(cfg, C), 16);
       const int m = 4, c = 0;
       const k::GqaLora &attn = *set.attn(c, 0);
       const k::LoraModule &lm = attn.q;

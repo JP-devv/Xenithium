@@ -95,7 +95,7 @@ int64_t rope_table_rows(const Config &cfg, const ModelOptions &opt) {
 }
 
 kernels::MoeShape model_moe_shape(const Config &cfg, const ModelOptions &opt, int cards) {
-  kernels::MoeShape s = moe_shape(cfg, cards, opt.moe_tp);
+  kernels::MoeShape s = moe_shape(cfg, cards, opt.moe_tp, opt.expert_spans);
   s.down_bf16 = opt.moe_down_bf16;
   s.rot = cfg.w_rotate || opt.moe_rotate;  // experts baked in a block-Hadamard basis
   s.w4_bias = opt.prefill_moe_bias;        // read only by the prefill W4A16 block gate_up
@@ -111,7 +111,7 @@ bool pf_gdn_owner_on(const Config &cfg, const ModelOptions &opt, int cards) {
   return prefill_owner_rows(opt, cards) && opt.moe_tp && opt.prefill_dense_a8 && opt.prefill_dense_a8_row && !opt.calib && gdn_qkvz_int8(cfg, opt);
 }
 
-ModelDims model_dims(const Config &cfg, const ModelOptions &opt, int cards) {
+ModelDims model_dims(const Config &cfg, const ModelOptions &opt, int cards, const rt::PairRows &pair_rows) {
   int qsa_layers = 0;
   for (int l = 0; l < cfg.layers; ++l) qsa_layers += cfg.full_attention[static_cast<size_t>(l)] ? 1 : 0;
   const kernels::MoeShape moe = model_moe_shape(cfg, opt, cards);
@@ -135,7 +135,8 @@ ModelDims model_dims(const Config &cfg, const ModelOptions &opt, int cards) {
                    .qsa = qsa_shape(cfg, cards, opt.kv, opt.kv_split),
                    .ple = ple_shape(cfg),
                    .ple_kv_n = ple_kv_n(cfg),
-                   .expert_table_entries = moe.per_card()};
+                   .expert_table_entries = moe.per_card(),
+                   .pair_rows = cards == 2 ? pair_rows : rt::PairRows{}};
 }
 
 // ---- the decode step ---------------------------------------------------------------------------------------------
@@ -326,9 +327,9 @@ PrefillBytes prefill_bytes(const Config &cfg, const ModelOptions &opt, const Mod
   if (d.cards > 1) {  // one card has no split sum; four: a quarter per card
     z.pair_inbox = k::pair_rows_wire_words(R, cfg.hidden, d.cards) * 4;
     z.lanes = kPfLanesMax;
-    z.split_recv = k::pair_split_recv_elems(R, cfg.hidden, d.cards) * sizeof(float);
+    z.split_recv = k::pair_split_recv_elems(R, cfg.hidden, d.cards, card, d.pair_rows) * sizeof(float);
     z.split_flags = k::kPairSplitFlagBytes;
-    if (opt.prefill_wire_bf16) z.split_stage = k::pair_split_stage_elems(R, cfg.hidden, d.cards) * 2;  // the peer's rows as bf16
+    if (opt.prefill_wire_bf16) z.split_stage = k::pair_split_stage_elems(R, cfg.hidden, d.cards, card, d.pair_rows) * 2;  // the peer's rows as bf16
     z.split_seq_tab = k::kPairSplitSeqTabBytes;
     if (opt.prefill_graphs) z.graph_flag_sets = kPfFlagSetStride * kPfGraphsMax;
     if (prefill_owner_rows(opt, d.cards)) z.sel_lanes = kPfLanesMax, z.sel_flags = k::kPairSplitFlagBytes;  // the selection by owner rows
@@ -436,7 +437,8 @@ bool cold_flags_on(const ModelOptions &opt, bool staged, bool fetched) { return 
 
 ColdBytes cold_bytes(const Config &cfg, const ModelOptions &opt, int cards) {
   ColdBytes z;
-  expert_card_layout(cfg, cards, opt.moe_tp, &z.blob);
+  const kernels::MoeShape moe = moe_shape(cfg, cards, opt.moe_tp, opt.expert_spans);
+  z.blob = expert_card_strides(cfg, moe);
   const bool cpu_off = opt.moe_cpu.mode == "off";  // the exchange and the fetch run only without the MoE CPU path
   const size_t experts = static_cast<size_t>(cfg.experts);
   if (opt.moe_tp && opt.prefill_cold_stage > 0) {
@@ -451,7 +453,7 @@ ColdBytes cold_bytes(const Config &cfg, const ModelOptions &opt, int cards) {
     z.fetch_table = experts * sizeof(const uint8_t *);
     z.fetch_flags = experts;
   }
-  z.cold_flags = static_cast<size_t>(cfg.layers) * static_cast<size_t>(moe_shape(cfg, cards, opt.moe_tp).per_card());
+  z.cold_flags = static_cast<size_t>(cfg.layers) * static_cast<size_t>(moe.per_card());
   if (!cpu_off) z.cpu_state = kMoeCpuStateBytes;
   return z;
 }

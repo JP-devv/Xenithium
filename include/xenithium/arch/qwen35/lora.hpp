@@ -28,8 +28,9 @@ namespace arch::qwen35 {
 class LoraSet {
  public:
   // Loads the adapter in `dir` for cfg onto fab's cards and reserves each card's scratch for calls of up to m_max rows
-  // (a prompt chunk; never under a decode step's largest shape). Throws what model::Adapter::open and lora_plan throw.
-  LoraSet(Fabric &fab, const Config &cfg, const std::string &dir, int m_max);
+  // (a prompt chunk; never under a decode step's largest shape). mlp_columns: the load's MLP columns per card
+  // (ModelOptions::mlp_columns). Throws what model::Adapter::open and lora_plan throw.
+  LoraSet(Fabric &fab, const Config &cfg, const std::string &dir, const util::CardSpans &mlp_columns, int m_max);
   ~LoraSet();
   LoraSet(const LoraSet &) = delete;
   LoraSet &operator=(const LoraSet &) = delete;
