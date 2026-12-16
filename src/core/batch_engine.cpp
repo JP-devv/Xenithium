@@ -1659,9 +1659,11 @@ void BatchEngine::pc_park(Req &r, Finish f) {
     c.hist.assign(r.prompt.begin(), r.prompt.begin() + static_cast<std::ptrdiff_t>(std::min(r.prompt.size(), r.prefilled + 1)));
   }
   // a live state whose rows past the prompt came from decode steps continues only with prefix_live: the cold run would
-  // prefill those tokens (other numerics); one made of prefill rows only, at the alignment, always
+  // prefill those tokens (other numerics); one made of prefill rows only, at the alignment, always. Decode rows written
+  // under activation steering continue nothing: a prompt is read unsteered, so no request's cold run gives those rows
   const bool exact = r.pos <= static_cast<int64_t>(r.prompt.size()) && r.pos % std::max(1, m_.snap_align()) == 0;
-  c.live = !r.aborted && r.pos >= cfg_.prefix_min_tokens && (cfg_.prefix_live || exact) && m_.snap_live(r.slot) ? r.pos : -1;
+  const bool decode_rows_continue = cfg_.prefix_live && !r.params.steer.on;
+  c.live = !r.aborted && r.pos >= cfg_.prefix_min_tokens && (exact || decode_rows_continue) && m_.snap_live(r.slot) ? r.pos : -1;
   if (c.live < 0 && c.snaps.empty()) pc_evict(r.slot);  // nothing to continue from: the pages go back
 }
 

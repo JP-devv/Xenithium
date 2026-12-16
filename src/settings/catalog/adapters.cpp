@@ -46,6 +46,8 @@ constexpr Setting kEntries[] = {
          "- The bundle must be made for the served checkpoint (its layers and sizes are checked, its fit is not): measure it on your own requests.\n"
          "- The prompt is read as without steering. Every request is steered unless it sends `\"steering\": false`; `\"steering\": \"NAME\"` picks one of "
          "the bundle's profiles, else the request's tools and `reasoning_effort` pick it.\n"
+         "- With `XEN_PREFIX_LIVE=1` the next turn does not continue after a steered reply (its rows were written steered): it is read again from the "
+         "prefix cache's last snapshot, or from the start.\n"
          "- A bundle with a think exit also ends a thinking block that runs in circles or spends the tokens kept for the answer.\n"
          "\n"
          "Gives: what the bundle was made for (fewer loops and shorter thinking, for instance).\n"

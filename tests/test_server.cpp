@@ -5442,7 +5442,7 @@ void test_prefix_cache() {
       uint64_t hits = 0;
       std::vector<int32_t> second;
     };
-    auto run = [&](bool cache, bool live) {
+    auto run = [&](bool cache, bool live, bool steered = false) {
       FakeModel fm(2, 1024, 16, kVocab);
       fm.align = 16;
       fm.depth = depth;
@@ -5461,6 +5461,7 @@ void test_prefix_cache() {
       p.temperature = 0;
       p.ignore_eos = true;
       p.max_tokens = 12;
+      p.steer.on = steered;  // the first reply only: its decode rows are steered
       auto pr = prompt_of(6, 90);
       p.prefix_mark = static_cast<int32_t>(pr.size()) - 3;
       e.submit(1, pr, p);
@@ -5469,6 +5470,7 @@ void test_prefix_cache() {
       const auto add = prompt_of(77, 5);  // with the reply's last token: 6 rows past the live state, under 16
       pr.insert(pr.end(), add.begin(), add.end());
       p.prefix_mark = static_cast<int32_t>(pr.size()) - 3;
+      p.steer.on = false;
       e.submit(2, pr, p);
       c.wait(2);
       e.stop();
@@ -5482,6 +5484,12 @@ void test_prefix_cache() {
     // without it the live state (decode rows) is no continuation: the snapshot at the first prompt's mark is
     expect(exact.resumes == 0 && exact.hits > 0 && exact.second == cold.second && exact.errors == 0,
            tag + "without live resumes the mark's snapshot continues it (" + std::to_string(exact.hits) + " hit tokens)");
+    // decode rows written under activation steering are not what a prompt read gives (a prompt is read unsteered):
+    // their live state continues nothing, even with live resumes; the mark's snapshot (prefill rows) still does
+    const Short steered = run(true, true, true);
+    expect(steered.resumes == 0 && steered.hits > 0 && steered.second == cold.second && steered.errors == 0,
+           tag + "a steered reply's live state is not continued (" + std::to_string(steered.resumes) + " resumes, " + std::to_string(steered.hits) +
+               " hit tokens)");
   }
   {  // a request cancelled inside a prefill call in parts: its slot's live state is never resumed; the same prompt again
      // continues from the snapshots of its earlier calls (or cold) and gives the uncancelled output
