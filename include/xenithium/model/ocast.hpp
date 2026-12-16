@@ -5,7 +5,7 @@
 //   route    the residual streams of the prompt's last token, after the router layer, pick one of a few routes
 //            (code, maths, prose, ...) or none (too close a call, or unlike anything the router was fitted on)
 //   experts  the route and the reply's phase (first thinking tokens / thinking / answer) pick an expert: per layer a
-//            direction, or a low-rank map, that moves each stream and keeps its length
+//            direction, or a low-rank map, that moves each stream (every mode but the additive one keeps its length)
 //   gates    per token, how much the streams look like a behaviour (looping, hedging, ...) sets how hard that gate's
 //            own direction pushes; a leaky PID controller smooths it along the reply
 //   exit     from some thinking length on, a gate that stays high (or a periodic loop, or a spent token budget) adds a
@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -29,6 +30,9 @@
 
 namespace xenithium::model {
 
+// The thinking tokens the loop detector keeps: at least its longest period (20) times the repeats that period needs (6).
+inline constexpr int kSteerLoopRing = 128;
+
 struct OcastTensor {
   std::vector<int64_t> dims;
   std::vector<float> data;
@@ -37,9 +41,9 @@ struct OcastTensor {
 // A key the bundle leaves out takes the format's default, the value the format's own loader starts from.
 struct OcastThinkExit {
   bool enabled = false;
-  int close_token = -1;  // -1: the request's
+  std::optional<int> close_token;  // none: the request's
   int min_think = 256;   // never above max_think in a bundle read from a file
-  int gate = 0;          // the gate whose controller triggers it, -1: none
+  std::optional<int> gate = 0;  // the gate whose controller triggers it; none: no controller trigger
   float threshold = 1.35f, full = 1.4f;
   int max_think = 0;     // 0 = none
   int reserve_output = 4096;
@@ -52,9 +56,8 @@ struct OcastThinkExit {
 struct OcastProfile {
   bool skip_answer = false, skip_think = false;
   float alpha_scale = 1.f;
-  int think_after = -1;  // -1: the bundle's
-  bool has_exit = false;
-  OcastThinkExit exit;   // with has_exit: for a request that names the profile or brings tools
+  std::optional<int> think_after;      // none: the bundle's
+  std::optional<OcastThinkExit> exit;  // for a request that names the profile or brings tools
 };
 
 struct OcastGate {
@@ -74,7 +77,10 @@ struct Ocast {
   // routing
   int router_layer = -1, routes = 0, experts = 0, ood_rank = 0;
   float ood_max = 0.f, min_margin = 0.f;
-  int ood_whiten = 0;        // 0 none, 1 unit length, 2 as is
+  // The out-of-distribution distance: none = the difference from router.mu scaled to unit length; unit_length = each
+  // value times router.ood_inv_std first; as_is = times router.ood_inv_std, not scaled.
+  enum class OodWhiten : uint8_t { none, unit_length, as_is };
+  OodWhiten ood_whiten = OodWhiten::none;
   std::vector<float> router_bias;
   std::vector<std::string> route_names;
   std::vector<int> route_map;  // [routes][3]: the expert of phase 2 / 3 / 4, -1 = none
@@ -180,7 +186,7 @@ class SteerTracker {
     Think st = Think::lead;
     int64_t body = 0, out = 0;
   };
-  static constexpr int kRing = 128;
+  static constexpr int kRing = kSteerLoopRing;
   struct Seq {
     uint64_t id = 0;
     SteerRequest req;
@@ -199,7 +205,7 @@ class SteerTracker {
     std::vector<Pos> rows;
   };
   [[nodiscard]] Pos after(const Seq &q, Pos p, int32_t token) const;
-  [[nodiscard]] int phase(const Seq &q, const Pos &p) const;
+  [[nodiscard]] kernels::SteerPhase phase(const Seq &q, const Pos &p) const;
   // The think exit of a request: its profile's when it names the profile or brings tools, else its effort's when it asks
   // for one other than medium, else its route's, else the bundle's. A request with tools never takes its route's: a short
   // turn of an agent ("continue") looks like a question with a short answer.
@@ -210,8 +216,8 @@ class SteerTracker {
   std::unordered_map<uint64_t, Seq> parked_;
 };
 
-// A periodic run in the last values of a ring (newest at ring[(n - 1) % 128]): a period of 1 .. 20 tokens repeated
-// often enough (20 times for one token, down to 6).
-[[nodiscard]] bool steer_loop(std::span<const float, 128> ring, int n);
+// A periodic run in the last values of a ring (newest at ring[(n - 1) % kSteerLoopRing]): a period of 1 .. 20 tokens
+// repeated often enough (20 times for one token, down to 6).
+[[nodiscard]] bool steer_loop(std::span<const float, kSteerLoopRing> ring, int n);
 
 }  // namespace xenithium::model

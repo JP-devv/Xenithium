@@ -579,11 +579,10 @@ class Model {
   // ---- activation steering (ModelOptions::steering; without it these do nothing) ----
   // steer_begin: the request on a slot and how it is steered, before its prompt's last call (model::SteerTracker).
   // replied: the tokens at the prompt's end it wrote itself (a preempted request). steer_end(keep): it leaves the slot.
-  const model::Ocast *steering() const;
-  double steering_mib() const;  // its tensors on the card
+  [[nodiscard]] const model::Ocast *steering() const;
+  [[nodiscard]] double steering_mib() const;  // its tensors on the card
   void steer_begin(int slot, uint64_t id, const model::SteerRequest &r, std::span<const int32_t> replied = {});
   void steer_end(int slot, bool keep);
-  model::SteerTracker::View steer_view(int slot) const;
   struct Steer;
   // ---- the KV pages (ModelOptions:kv_pool_tokens) ----
   // kv_reserve(slot, tokens): positions [0, tokens) of the slot's sequence hold pages (all or nothing; false = the pool

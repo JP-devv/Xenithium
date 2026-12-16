@@ -13,10 +13,14 @@ using sycl::half;
 
 namespace {
 
+constexpr float kHalfMax = 65504.f;      // the largest finite fp16
+constexpr size_t kMinUpload = 64;         // the smallest allocation, so an empty table still has an address
+constexpr double kBytesPerMiB = 1048576.0;
+
 std::vector<half> halves(const std::vector<float> &v, const std::string &name) {
   std::vector<half> h(v.size());
   for (size_t i = 0; i < v.size(); ++i) {
-    if (std::fabs(v[i]) > 65504.f) throw std::runtime_error("qwen38 steering: tensor " + name + " holds values past fp16");
+    if (std::fabs(v[i]) > kHalfMax) throw std::runtime_error("qwen38 steering: tensor " + name + " holds values past fp16");
     h[i] = v[i];
   }
   return h;
@@ -26,7 +30,7 @@ model::Ocast load_for(const std::string &path, const Config &cfg, const k::HcSha
   model::Ocast o = model::Ocast::load(path);
   auto bad = [&](const std::string &why) { throw std::invalid_argument("qwen38 steering: " + path + ": " + why); };
   if (cards != 1) bad("steering runs on one card (TP1)");
-  if (step_rows > Model::Steer::kRows) bad("steering takes steps of up to 128 rows");
+  if (step_rows > Model::Steer::kRows) bad("steering takes steps of up to " + std::to_string(Model::Steer::kRows) + " rows");
   if (o.streams != shape.streams || o.hidden != shape.hidden)
     bad("made for " + std::to_string(o.streams) + " streams of hidden " + std::to_string(o.hidden) + ", this model has " + std::to_string(shape.streams) + " of " +
         std::to_string(shape.hidden));
@@ -39,7 +43,7 @@ model::Ocast load_for(const std::string &path, const Config &cfg, const k::HcSha
 
 template <class T>
 T *Model::Steer::upload(const std::vector<T> &v) {
-  const size_t bytes = std::max<size_t>(v.size() * sizeof(T), 64);
+  const size_t bytes = std::max<size_t>(v.size() * sizeof(T), kMinUpload);
   T *p = static_cast<T *>(fab.alloc(0, bytes));
   mem_.push_back(p);
   card_bytes += bytes;
@@ -161,14 +165,13 @@ sycl::event Model::Steer::submit(sycl::queue &q, int l, int rows, k::HcState &st
 // ---- the model's side ------------------------------------------------------------------------------------------------
 
 const model::Ocast *Model::steering() const { return steer_ ? &steer_->o : nullptr; }
-double Model::steering_mib() const { return steer_ ? static_cast<double>(steer_->card_bytes) / 1048576.0 : 0.0; }
+double Model::steering_mib() const { return steer_ ? static_cast<double>(steer_->card_bytes) / kBytesPerMiB : 0.0; }
 void Model::steer_begin(int slot, uint64_t id, const model::SteerRequest &r, std::span<const int32_t> replied) {
   if (steer_) steer_->track.begin(slot, id, r, replied);
 }
 void Model::steer_end(int slot, bool keep) {
   if (steer_) steer_->track.end(slot, keep);
 }
-model::SteerTracker::View Model::steer_view(int slot) const { return steer_ ? steer_->track.view(slot) : model::SteerTracker::View{}; }
 
 void Model::steer_plan(const std::vector<SeqRows> &segs) {
   int r0 = 0;
