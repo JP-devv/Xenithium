@@ -641,6 +641,7 @@ struct Server::Impl final : core::EventSink {
     if (!cfg.media) cfg.limits.max_body_bytes = std::min(cfg.limits.max_body_bytes, kTextOnlyBodyBytes);
     fingerprint = "fp_" + random_hex(16);
     think_end = tok.token_id("</think>");
+    think_begin = tok.token_id("<think>");
     for (const char* m : {"<think>", "</think>", "<tool_call>", "</tool_call>"})  // special in Qwen4's vocabulary
       if (const int32_t id = tok.token_id(m); id >= 0 && tok.is_special(id)) parser_markup.push_back(id);
     im_start = tok.token_id("<|im_start|>");
@@ -651,7 +652,7 @@ struct Server::Impl final : core::EventSink {
   // shared by schema text (and the token they start after), up to 64.
   std::shared_ptr<const text::ConstraintVocab> cvocab;
   std::unordered_map<std::string, std::shared_ptr<const core::ConstraintSpec>> specs;
-  int32_t think_end = -1;
+  int32_t think_end = -1, think_begin = -1;
   std::vector<int32_t> parser_markup;  // special tokens a chat output parser reads as text (Detokenizer::keep_special)
   int32_t im_start = -1;  // a chat prompt's last message header (<|im_start|>, flint: <|assistant|>) = the prefix cache's mark
   core::Histogram prepare_hist;  // loop thread only
@@ -2002,6 +2003,43 @@ struct Server::Impl final : core::EventSink {
 
   // ------------------------------------------------------------------ generation
 
+  // Activation steering (a server with --steering): on unless the request says `"steering": false`; a string names one of
+  // the bundle's profiles. The prompt's own end says whether the reply starts inside a thinking block.
+  bool read_steering(const Value& r, const std::vector<int32_t>& prompt, bool chat, core::SteerParams& out, ApiError& err) const {
+    const auto& model = engine.model();
+    const Value* v = r.get("steering");
+    if (v && v->is_null()) v = nullptr;
+    if (v && !v->is_bool() && !v->is_string()) return err = {400, "steering must be a boolean or a profile's name", "BadRequestError", "steering"}, false;
+    if (!model.steering) {
+      if (v && (v->is_string() || v->b)) return err = {400, "this server has no steering bundle (--steering)", "BadRequestError", "steering"}, false;
+      return true;
+    }
+    out.on = !v || v->is_string() || v->b;
+    if (v && v->is_string()) {
+      const auto& names = model.steering_profiles;
+      if (std::find(names.begin(), names.end(), v->str) == names.end()) {
+        std::string have;
+        for (const auto& n : names) have += (have.empty() ? "" : ", ") + n;
+        return err = {400, "no steering profile \"" + v->str + "\" (the bundle's: " + have + ")", "BadRequestError", "steering"}, false;
+      }
+      out.profile = v->str;
+    }
+    const Value* kw = r.get_object("chat_template_kwargs");
+    const Value* effort = r.get("reasoning_effort");
+    if ((!effort || !effort->is_string()) && kw) effort = kw->get("reasoning_effort");
+    if (effort && effort->is_string() && effort->str != "auto") out.effort = effort->str;
+    out.think_open = think_begin;
+    out.think_close = think_end;
+    for (size_t i = prompt.size(); i-- > 0;) {
+      if (prompt[i] == think_end || (chat && prompt[i] == im_start)) break;
+      if (prompt[i] == think_begin) {
+        out.in_think = true;
+        break;
+      }
+    }
+    return true;
+  }
+
   bool parse_sampling(const Value& r, bool chat, size_t prompt_len, core::SamplingParams& sp,
                       std::vector<std::string>& stops, ApiError& err) {
     const auto& model = engine.model();
@@ -2499,6 +2537,8 @@ struct Server::Impl final : core::EventSink {
           sp.prefix_mark = static_cast<int32_t>(i);
           break;
         }
+    if (!read_steering(r, prompt, chat, sp.steer, err)) return send_error(err);
+    sp.steer.tools = tools_on;
     if (constrained) {  // a thinking chat is constrained after its reasoning ends (</think>)
       std::string cerr;
       const Value& s = raw_choice ? *constraint_schema.get("enum") : constraint_schema;

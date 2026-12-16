@@ -16,6 +16,7 @@ xenithium_test(model LIBS xenithium_model)  # checkpoint parsing (synthetic shar
 xenithium_test(adapter LIBS xenithium_model)  # a PEFT LoRA directory: refusals by name, the qwen35 placement on one and two cards
 xenithium_test(qsa-host LIBS xenithium_pack)
 xenithium_test(ple-host LIBS xenithium_model xenithium_quant)
+xenithium_test(ocast-host LIBS xenithium_model)  # activation steering: the bundle file, routes, profiles, think exit, loops, the state over drafts and trees
 xenithium_test(eval LIBS xenithium_eval Threads::Threads)
 xenithium_test(tokenizer LIBS xenithium_text)
 target_compile_definitions(xenithium-test-tokenizer PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # tests/data goldens
@@ -71,6 +72,7 @@ xenithium_test(w4kn GPU LIBS xenithium_kernels)  # onednn-refactor: the kn-layou
 xenithium_test(head GPU LIBS xenithium_kernels)
 xenithium_test(moe GPU LIBS xenithium_kernels)
 xenithium_test(moe-fp8 GPU TIMEOUT 900 LIBS xenithium_kernels xenithium_model)  # FP8 E4M3 expert kernels bit-exact vs fp8_gate_up_ref / fp8_down_ref; the block on synthetic and (XEN_FP8_CKPT) real experts
+xenithium_test(hc-steer GPU LIBS xenithium_kernels)  # activation steering of the streams against a double reference; unsteered rows bit for bit
 xenithium_test(gdn GPU LIBS xenithium_kernels)
 xenithium_test(qsa GPU LIBS xenithium_kernels)
 # Real trained weights and both reserved B60s are required; not a default ctest.

@@ -30,6 +30,7 @@
 #include "xenithium/rt/card.hpp"  // launch_profile (the stamps' clock)
 #include "xenithium/util/host_mem.hpp"
 #include "model_internal.hpp"
+#include "steer.hpp"
 #include "xenithium/kernels/gemm/onednn_pf.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
@@ -311,6 +312,10 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   std::memset(ple_pinned_, 0, static_cast<size_t>(Head::kRows) * ps_.shape.emb * 2);
   seg_pin_ = static_cast<int32_t *>(fab.alloc_host(std::max<size_t>(sizeof(seg_words_), 4096)));
   std::memset(seg_pin_, 0, sizeof(seg_words_));
+  if (!opt.steering.empty()) {  // before the placement: the experts and the KV pool get what is left
+    if (opt.calib) throw std::invalid_argument("qwen38 model: no steering while calibrating");
+    steer_ = std::make_unique<Steer>(fab, opt.steering, cfg_, hs_.shape, nc_, opt.slots, buf_rows());
+  }
   if (opt.prefill_chunk < 4 || opt.prefill_chunk % 4) throw std::invalid_argument("qwen38 model: prefill_chunk must be a positive multiple of 4");
   if (opt.prefill_dense_onednn >= 0) k::pf_dense_set_onednn(opt.prefill_dense_onednn);  // (process-wide)
   // int4 GDN projections (--gdn-w4) in prompt reads: on int8 activations per (row, 128-k group), s8 x s4 DPAS (the
@@ -1070,6 +1075,7 @@ Model::~Model() {
     for (void *ptr : mtp_->mem) fab_.release(ptr);
     mtp_.reset();
   }
+  steer_.reset();
   dflash_.reset();  // (its graphs and buffers; it reads the head's tables, kept below)
   for (auto &card : cards_)
     for (void *ptr : card->mem) fab_.release(ptr);
@@ -1516,6 +1522,11 @@ void Model::step_batch(const std::vector<SeqRows> &segs) {
 }
 
 void Model::commit_batch(const std::vector<int> &n) {
+  commit_rows(n);
+  if (steer_) steer_commit(n, nullptr);
+}
+
+void Model::commit_rows(const std::vector<int> &n) {
   if (batch_slots_.empty() || n.size() != batch_slots_.size()) throw std::logic_error("qwen38 model: commit_batch takes one count per segment of the last verify");
   for (size_t i = 0; i < n.size(); ++i) {
     Seq &sq = seqs_[static_cast<size_t>(batch_slots_[i])];
@@ -1571,7 +1582,8 @@ void Model::commit_batch(const std::vector<int> &n, const std::vector<const int 
     std::copy_n(t, n[i], sq.run_tokens);  // the committed tokens in path order (the n-gram context)
     sq.run_tree = false;
   }
-  commit_batch(n);
+  commit_rows(n);
+  if (steer_) steer_commit(n, &paths);
   bool any_off_chain = false;  // a path that leaves the leading chain: the GDN replays it, the features are re-laid
   for (size_t i = 0; i < ns; ++i) {
     seqs_[static_cast<size_t>(run_slots_[i])].path = words[i];
@@ -1710,6 +1722,7 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   // The records go to pinned memory; the step's first command (inside the graph) copies them
   // to the cards.
   std::memcpy(seg_pin_, seg_words_, sizeof(seg_words_));
+  if (steer_) steer_plan(segs);
   head_->set_ids(tokens, rows);
   t_.replayed = opt_.graphs && !profiling_;
   t_.record = 0;
@@ -2025,6 +2038,7 @@ void Model::submit_step(int rows, int seg_key, int bound) {
   for (auto &m : dec_nodes_) m.clear();
   for (auto &v : moe_ev_) v.assign(profiling_ ? static_cast<size_t>(L) : 0, {});
   for (int c = 0; c < nc_; ++c) fab_.compute(c).memcpy(cards_[static_cast<size_t>(c)]->seg, seg_pin_, sizeof(seg_words_));  // recorded in the graph
+  if (steer_) steer_->submit_records(fab_.compute(0));
   auto mark = [&](int c, StepProfile::Part part, const sycl::event &first, const sycl::event &last) {
     if (profiling_ && c == 0) marks_.push_back({part, first, last});
   };
@@ -2038,6 +2052,12 @@ void Model::submit_step(int rows, int seg_key, int bound) {
       auto &st = head_->state(c);
       Card &K = *cards_[static_cast<size_t>(c)];
       const bf16 *blk = l > 0 ? K.ym : nullptr;
+      if (steer_ && steer_->after(l - 1)) {  // the streams after layer l - 1, its block added
+        const auto e = steer_->submit(q, l - 1, rows, st, blk);
+        mark(c, StepProfile::hc, e, e);
+        dec_stamp(c, StepProfile::hc);
+        blk = nullptr;
+      }
       if (l == ps_.layer) {
         if (blk) {  // the PLE block adds to the multi-stream state itself: combine first
           const auto e = dec_ple_combine(c, rows, blk);
@@ -2115,7 +2135,8 @@ void Model::submit_step(int rows, int seg_key, int bound) {
   dec_final_mix(rows);
   mark(0, StepProfile::hc, head_->events(0).norm, head_->events(0).mix);
   for (int c = 0; c < nc_; ++c) dec_stamp(c, StepProfile::hc);
-  head_->lm_pick(rows);
+  if (steer_) steer_->submit_readback(fab_.compute(0));
+  head_->lm_pick(rows, steer_ ? steer_->dev->bias : nullptr);
   mark(0, StepProfile::head, head_->events(0).lm, head_->events(0).pick);
   for (int c = 0; c < nc_; ++c) dec_stamp(c, StepProfile::head);
   step_parity_ ^= 1;
