@@ -79,6 +79,10 @@ std::vector<st::Rule> option_rules() {
       {.id = "prefill-owner-rows.no-fetch", .kind = st::RuleKind::refuses, .keys = {"XEN_PREFILL_OWNER_ROWS", "XEN_PREFILL_FETCH"},
        .when = st::all_of({st::is("XEN_PREFILL_OWNER_ROWS", "1"), st::at_least("XEN_PREFILL_FETCH", 1)}),
        .why = "the two-card owner rows replace the layer-ahead expert fetch: set XEN_PREFILL_FETCH 0"},
+      // the steering's records and its gates' readback sit on one card (steer.cpp); the finding names the cards given
+      {.id = "steering.one-card", .kind = st::RuleKind::refuses, .keys = {"XEN_Q38_TP", "XEN_STEERING"},
+       .when = st::all_of({st::set("XEN_STEERING"), st::is_not("XEN_Q38_TP", "1")}), .why = "activation steering runs on one card",
+       .fix = "XEN_Q38_TP 1, or XEN_STEERING empty"},
   };
 }
 
@@ -95,7 +99,6 @@ std::vector<st::Rule> backend_rules() {
       declared("drafter-model.this-target", {"XEN_DRAFTER_MODEL"}, "a drafter for another model (hidden size or layers)", st::Stage::model),
       declared("experts.cards", {"XEN_HOT", "XEN_Q38_TP"}, "the expert options do not fit these cards", st::Stage::plan),
       declared("mtp-depth.adapter", {"XEN_MTP_DEPTH"}, "past the depth the adapter drafts", st::Stage::load),
-      declared("steering.one-card", {"XEN_STEERING", "XEN_Q38_TP"}, "activation steering runs on one card: XEN_Q38_TP 1", st::Stage::value),
   };
 }
 

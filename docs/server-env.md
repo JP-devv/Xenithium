@@ -598,6 +598,7 @@ environment, it is ignored with one warning line per setting, since one file may
 | `step-rows.wide-on-four-cards` | `XEN_STEP_ROWS` | qwen38, qwen35, llama, flint | settings | checked from the values | (with the values) |
 | `slots.past-16-on-four-cards` | `XEN_SLOTS` | qwen38 | settings | `(XEN_SLOTS at least 17 and XEN_Q38_TP not 4)` | more than 16 slots need four cards: XEN_Q38_TP 4 |
 | `prefill-owner-rows.no-fetch` | `XEN_PREFILL_OWNER_ROWS`, `XEN_PREFILL_FETCH` | qwen38 | settings | `(XEN_PREFILL_OWNER_ROWS 1 and XEN_PREFILL_FETCH at least 1)` | the two-card owner rows replace the layer-ahead expert fetch: set XEN_PREFILL_FETCH 0 |
+| `steering.one-card` | `XEN_Q38_TP`, `XEN_STEERING` | qwen38 | settings | `(XEN_STEERING set and XEN_Q38_TP not 1)` | activation steering runs on one card<br>fix: XEN_Q38_TP 1, or XEN_STEERING empty |
 | `mtp.self-layer` | `XEN_MTP` | qwen38 | model | checked by the server | the checkpoint ships no MTP layer (self) |
 | `qsa-prefill-rows.batch` | `XEN_QSA_PREFILL_ROWS` | qwen38 | value | checked by the server | a multiple of the prompt attention's batch |
 | `qsa-prefill.xmx-shape` | `XEN_QSA_PREFILL` | qwen38 | plan | checked by the server | the integer-XMX prompt attention is not built for this KV and head group |
@@ -605,7 +606,6 @@ environment, it is ignored with one warning line per setting, since one file may
 | `drafter-model.this-target` | `XEN_DRAFTER_MODEL` | qwen38, qwen35, llama, flint | model | checked by the server | a drafter for another model (hidden size or layers) |
 | `experts.cards` | `XEN_HOT`, `XEN_Q38_TP` | qwen38 | plan | checked by the server | the expert options do not fit these cards |
 | `mtp-depth.adapter` | `XEN_MTP_DEPTH` | qwen38, qwen35, llama, flint | load | checked by the server | past the depth the adapter drafts |
-| `steering.one-card` | `XEN_STEERING`, `XEN_Q38_TP` | qwen38 | value | checked by the server | activation steering runs on one card: XEN_Q38_TP 1 |
 | `trained-select.int8-v4` | `XEN_TRAINED_QSA_DELTA_DIR` | qwen35 | settings | `(XEN_TRAINED_QSA_DELTA_DIR set and XEN_KV not int8-v4)` | the trained page selection runs on the int8-v4 KV: set XEN_KV int8-v4 |
 | `trained-select.block-drafter` | `XEN_TRAINED_QSA_DELTA_DIR` | qwen35 | settings | `(XEN_TRAINED_QSA_DELTA_DIR set and not (XEN_DRAFTER 1 and XEN_DRAFTER_MODEL set))` | the trained page selection needs a block drafter (XEN_DRAFTER on + XEN_DRAFTER_MODEL) |
 | `trained-select.context` | `XEN_TRAINED_QSA_DELTA_DIR` | qwen35 | settings | checked from the values | the trained page selection needs a max context of 2,049-262,144 |

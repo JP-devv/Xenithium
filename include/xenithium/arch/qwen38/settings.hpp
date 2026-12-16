@@ -21,7 +21,6 @@ enum class BackendRule : uint8_t {
   drafter_other_target,  // a drafter for another target
   experts,  // the expert options against the cards
   mtp_depth,  // the MTP depth past the adapter's
-  steering,  // a steering bundle this load cannot run
 };
 [[nodiscard]] const settings::Rule &backend_rule(BackendRule r);
 

@@ -151,8 +151,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.gdn_w4 = o.gdn_w4 == "int4" ? 3 : o.gdn_w4 == "int4-qkvz" ? 1 : 0;
   mo.gdn_pf_a8 = o.prefill_w4 == "a8";  // the int4 GDN's prompt reads (--prefill-w4 exact / dequant: W4A16)
   mo.threads = o.threads;
-  mo.steering = o.steering;
-  if (!mo.steering.empty() && o.tp != 1) throw serve::OptionError(backend_rule(BackendRule::steering), "--steering runs on one card (XEN_Q38_TP 1)");
+  mo.steering = o.steering;  // one card only: the settings profile refuses more (steering.one-card)
   mo.mtp_dir = mtp_dir_of(o);
   // --drafter-model DIR = the DFlash 2 block drafter instead of the MTP layer (with --drafter-defer / --drafter-cut);
   // its depth is the block's 7 (adaptive below). With --mtp too and --drafter-mtp-from N > 0, both drafters: DFlash

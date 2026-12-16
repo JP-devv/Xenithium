@@ -249,6 +249,10 @@ void test_refuses_and_warns() {
   two["XEN_Q38_TP"] = "2", four["XEN_Q38_TP"] = "4";
   expect(finding(check_on("qwen38", two), "prefill-owner-rows.no-fetch"), "refuses: owner rows with the expert fetch at TP2");
   expect(!finding(check_on("qwen38", four), "prefill-owner-rows.no-fetch"), "refuses: skipped while one of its keys is unused (owner rows at TP4)");
+  const st::Finding *steer_two = finding(check_on("qwen38", {{"XEN_STEERING", "b.ocast"}, {"XEN_Q38_TP", "2"}}), "steering.one-card");
+  expect(steer_two && steer_two->severity == st::Severity::error && steer_two->value == "2",
+         "refuses: activation steering on two cards, naming the cards given");
+  expect(!finding(check_on("qwen38", {{"XEN_STEERING", "b.ocast"}, {"XEN_Q38_TP", "1"}}), "steering.one-card"), "refuses: activation steering on one card runs");
   const st::Report low_port = check_on("qwen38", {{"XEN_PORT", "80"}});
   const st::Finding *port = finding(low_port, "port.privileged");
   expect(port && port->severity == st::Severity::warning, "warns: a warning, not an error");
