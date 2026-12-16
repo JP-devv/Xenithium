@@ -5,9 +5,10 @@
 // it is; the engine converts its plan matrices to int8 at load), the int8 PLE rows (hard links to
 // PLE_DIR/ple-int8-*.safetensors, a copy across file systems), config.json with a quantization_config
 // (int4 g128 sym, auto_gptq packing, act 8-bit), and the source's other files (tokenizer, template).
-// A source with its own MTP layer (mtp.layers.0.mlp.experts.*, served with --mtp self) also needs DIR/mtp-experts.safetensors
+// A source with its own MTP layer (mtp.layers.0.mlp.experts.*) served with --mtp self also needs DIR/mtp-experts.safetensors
 // (`xenithium-bake mtp --experts-only 1 --rotate R`, R the same as this call's --rotate): the trunk copy leaves every
-// routed expert out, so without that file the MTP layer would be silently incomplete.
+// routed expert out. When DIR holds that file it is checked; when it does not, a note says so and the pack is still
+// assembled, since the drafter may live in its own directory (scripts/bake-mtp.sh, served with --mtp DIR).
 // Checks first that every layer's expert export and native blobs are there.
 #include <cstdio>
 #include <filesystem>
@@ -46,13 +47,17 @@ std::string st_header(const std::string &path) {
   return h;
 }
 
-// The MTP layer's experts, baked beside the trunk: every expert's three projections present, and baked in the
-// same basis (rotated or not) as the target's experts.
+// The MTP layer's experts, when baked beside the trunk: every expert's three projections present, and baked in the
+// same basis (rotated or not) as the target's experts. Absent, only a note: a drafter directory of its own
+// (--mtp DIR) serves the MTP layer without them, and only --mtp self needs the file.
 void check_mtp_experts(const std::string &out, int experts, bool rotate) {
   const std::string path = out + "/mtp-experts.safetensors";
-  if (!fs::exists(path))
-    throw std::runtime_error("assemble: the source has an MTP layer but " + path + " is missing (xenithium-bake mtp --experts-only 1 --rotate " +
-                             std::string(rotate ? "1" : "0") + ")");
+  if (!fs::exists(path)) {
+    std::printf("assemble: the source has an MTP layer and %s is absent; --mtp self needs it (xenithium-bake mtp --experts-only 1 --rotate %d), "
+                "a drafter directory given as --mtp DIR does not\n",
+                path.c_str(), rotate ? 1 : 0);
+    return;
+  }
   const std::string h = st_header(path);
   const std::string P = "\"mtp.layers.0.mlp.experts.";
   for (const int e : {0, experts - 1})
