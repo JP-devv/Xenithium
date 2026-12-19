@@ -2216,12 +2216,28 @@ struct Server::Impl final : core::EventSink {
       const Value* et = kw ? kw->get("enable_thinking") : nullptr;
       opt.reasoning_effort = kw ? kw->get("reasoning_effort") : nullptr;
       static const Value kTrue = Value::boolean(true), kFalse = Value::boolean(false);
+      // Clients that do not know about chat_template_kwargs send the same switch at the top level
+      // (enable_thinking) or as Anthropic-style thinking.type. Honour both when the kwargs did not
+      // set it, so Muse's answer lands in content instead of the reasoning channel.
+      if (!et || et->is_null()) {
+        if (const Value* top = r.get("enable_thinking"); top && !top->is_null()) et = top;
+        else if (const Value* thinking = r.get_object("thinking")) {
+          if (const Value* type = thinking->get("type"); type && type->is_string()) {
+            if (type->str == "disabled") et = &kFalse;
+            else if (type->str == "enabled") et = &kTrue;
+          }
+        }
+      }
       if (const Value* top = r.get("reasoning_effort"); top && !top->is_null() && !(top->is_string() && top->str == "auto")) {
         opt.reasoning_effort = top;
         const bool off = top->is_string() && (top->str == "none" || (top->str == "off" && chat_fmt->effort_off_disables_thinking()));
         if (!et) et = off ? &kFalse : &kTrue;
       }
       if (const Value* d = thinking_default(et, opt.reasoning_effort)) et = d;
+      // A Jinja chat template (Muse runs with XEN_CHAT_TEMPLATE=jinja) may reject the client's
+      // reasoning_effort="none" even though thinking is off. With thinking disabled the effort is
+      // irrelevant, so drop it before rendering instead of failing the request.
+      if (et && et->type == json::Type::boolean && !et->b) opt.reasoning_effort = nullptr;
       opt.enable_thinking = text::flag_of(et);
       opt.preserve_thinking = text::flag_of(kw ? kw->get("preserve_thinking") : nullptr);
       opt.kwargs = kw;
