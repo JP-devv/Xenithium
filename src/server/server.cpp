@@ -3033,7 +3033,8 @@ struct Server::Impl final : core::EventSink {
 
   void message_json(const Choice& ch, std::string& s, bool forced = false) const {
     std::string content = ch.content;
-    if (content.empty() && muse_answer_fallback && !ch.reasoning.empty()) {
+    // A turn that issued tool calls has no answer yet: the client will call them and ask again.
+    if (content.empty() && muse_answer_fallback && ch.calls.empty() && !ch.reasoning.empty()) {
       std::string answer = muse_answer_from_reasoning(ch.reasoning);
       if (!answer.empty()) content = std::move(answer);
     }
@@ -3357,7 +3358,7 @@ struct Server::Impl final : core::EventSink {
           } else if (g.chat) {
             // Mirror the non-stream fallback: clients that render only content need Muse's
             // final answer even when thinking was enabled and every delta was reasoning.
-            if (muse_answer_fallback && ch.content.empty() && !ch.reasoning.empty()) {
+            if (muse_answer_fallback && ch.content.empty() && ch.calls.empty() && !ch.reasoning.empty()) {
               const std::string answer = muse_answer_from_reasoning(ch.reasoning);
               if (!answer.empty())
                 stream_deltas(g, ch, idx, {{text::Delta::content, answer, 0}}, sse);

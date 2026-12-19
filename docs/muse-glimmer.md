@@ -76,6 +76,25 @@ both non-streaming responses and streaming chat chunks (a final `content` delta 
 the finish chunk). This keeps such clients from looking silent; the full trace is still returned in
 `reasoning`. Set `XEN_MUSE_ANSWER_FALLBACK=0` to disable this for Muse.
 
+## Tool calls
+
+The checkpoint was tuned on ZCode agent trajectories and emits tool calls in ZCode's native
+`atem` markup rather than the qwen3 XML the other archs use:
+
+```
+<atem:function_calls><atem:invoke name="WebFetch">
+<atem:parameter name="url">https://…</atem:parameter>
+</atem:invoke></atem:function_calls>
+```
+
+`muse_glimmer` selects a parser that translates each complete `<atem:invoke>` block into
+`<tool_call>/<function>/<parameter>` before handing it to the qwen3 parser. Tool calls therefore
+arrive as regular OpenAI `tool_calls` deltas (with schema-based argument typing), `content` stays
+empty on a call turn, `finish_reason` is `tool_calls`, and the answer-fallback never fires while a
+call is pending. With tools offered and `tool_choice=auto`, the URL question that previously showed
+raw `<atem:function_calls>` markup in chat now returns a `WebFetch` call; after the tool result is
+sent back, Muse produces the normal written answer.
+
 ## Benchmark
 
 `xenithium-bench --suite quick`, 2 × Intel Arc Pro B70, TP2, 8 slots, 2M-token KV pool,

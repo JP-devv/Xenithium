@@ -83,19 +83,22 @@ class Qwen3Chat final : public text::ChatFormat {
   }
 
   std::unique_ptr<text::OutputParser> parser(bool thinking, bool tools) const override {
-    return make_qwen3_parser(thinking, tools, nullptr);
+    return tpl_ == ChatTemplate::muse_glimmer ? make_muse_parser(thinking, tools, nullptr)
+                                              : make_qwen3_parser(thinking, tools, nullptr);
   }
 
   void finish_content(std::string &content, bool tool_markup) const override {
     if (tool_markup) content.erase(0, skip_space(content, 0));
   }
   std::unique_ptr<text::OutputParser> parser_no_tool_calls(bool thinking) const override {
-    return make_qwen3_parser(thinking, false, nullptr, {.raw_content = true});
+    return tpl_ == ChatTemplate::muse_glimmer ? make_muse_parser(thinking, false, nullptr)
+                                              : make_qwen3_parser(thinking, false, nullptr, {.raw_content = true});
   }
 
   std::unique_ptr<text::OutputParser> parser(bool thinking, const Value *tools) const override {
     const bool have = tools && !tools->is_null();
-    return make_qwen3_parser(thinking, have, have ? tools : nullptr);
+    return tpl_ == ChatTemplate::muse_glimmer ? make_muse_parser(thinking, have, have ? tools : nullptr)
+                                              : make_qwen3_parser(thinking, have, have ? tools : nullptr);
   }
 
  private:
@@ -252,7 +255,7 @@ std::unique_ptr<ChatFormat> make_jinja_chat_format(std::unique_ptr<ChatFormat> b
 std::unique_ptr<ChatFormat> make_chat_format(ChatTemplate t) {
   if (t == ChatTemplate::flint) return std::make_unique<Glm47Chat>();
   if (t == ChatTemplate::qwen4) return std::make_unique<Qwen4Chat>();
-  return std::make_unique<Qwen3Chat>(t);
+  return std::make_unique<Qwen3Chat>(t);  // muse_glimmer: the Qwen renderer + the atem tool-call parser
 }
 
 }  // namespace xenithium:text

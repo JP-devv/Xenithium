@@ -226,6 +226,8 @@ struct Qwen3ParserOptions {
 };
 // The qwen3 reasoning parser + the qwen3_xml tool parser (qwen38, qwen35, llama, qwen4).
 std::unique_ptr<text::OutputParser> make_qwen3_parser(bool thinking, bool tools, const Value *schemas, const Qwen3ParserOptions &o = {});
+// Muse Glimmer: the qwen3 parser behind a translator for the checkpoint's native <atem:function_calls> markup.
+std::unique_ptr<text::OutputParser> make_muse_parser(bool thinking, bool tools, const Value *schemas);
 // The GLM-4.7 reasoning + tool-call parsers (flint). suppress: tool_choice "none".
 std::unique_ptr<text::OutputParser> make_glm47_parser(bool thinking, bool tools, const Value *schemas, bool suppress = false);
 
