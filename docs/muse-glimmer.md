@@ -48,13 +48,18 @@ drafter runs alone as an 8-row chain with int4 matrices and the target's full lm
 XEN_MODEL=/path/to/muse-glimmer-1.5-30B-gptq-int4-g128 \
 XEN_TP=2 XEN_SERVED_NAME=muse-glimmer XEN_CHAT_TEMPLATE=jinja \
 XEN_VISION=1 XEN_SLOTS=8 XEN_KV_POOL_TOKENS=auto \
+XEN_PREFIX_CACHE=1 XEN_PREFILL_CHUNK=4096 \
 XEN_DRAFTER=1 XEN_DRAFTER_MODEL=/path/to/muse-glimmer-1.5-30B-assistant \
 XEN_SEG_ROWS=8 XEN_DRAFTER_TREE=0 XEN_DRAFT_VOCAB=0 XEN_DRAFTER_INT4=1 \
 scripts/start-server.sh
 ```
 
 `XEN_STEP_ROWS=64` is refused for Muse; 8 slots share 32-row steps. The auto KV pool sizes to
-2,097,152 tokens on 2 × 32 GB Arc Pro B70.
+2,097,152 tokens on 2 × 32 GB Arc Pro B70. Chat clients such as ZCode resend ~30K context tokens
+each turn: with the prefix cache off and the default 2,048-token chunk, a turn took 75–104 s.
+`XEN_PREFIX_CACHE=1` with `XEN_PREFILL_CHUNK=4096` measured 51 s cold and 12 s on a follow-up turn
+(28,672 cached tokens) with identical answers. The prefix cache is shared across API clients, so
+disable it where clients must not infer each other's prompt prefixes.
 
 Chat clients that send `enable_thinking` or `thinking.type` at the top level (instead of inside
 `chat_template_kwargs`) are also honoured: the runtime maps them to the chat format's thinking flag
