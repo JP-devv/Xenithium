@@ -75,6 +75,11 @@ class MediaHook {
   virtual int32_t video_token() const { return -1; }
   virtual int32_t vision_start() const { return -1; }
   virtual int32_t vision_end() const { return -1; }
+  // Muse Glimmer numbers its image and video wrappers differently and puts a frame separator between temporal
+  // patches. The defaults keep every other arch's expansion exactly as before; Muse overrides all three.
+  virtual int32_t video_vision_start() const { return vision_start(); }
+  virtual int32_t video_vision_end() const { return vision_end(); }
+  virtual int32_t frame_separator() const { return -1; }
   // The pad token shown at a virtual id (image or video): prompt logprobs, penalties.
   virtual int32_t pad_token(int64_t id) const { (void)id; return image_token(); }
   // The image counters /metrics shows (xenithium:vision_*); nullopt = the hook keeps none (no series).

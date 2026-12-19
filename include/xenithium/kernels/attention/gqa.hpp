@@ -48,7 +48,9 @@ namespace xenithium::kernels {
 using gqa_bf16 = sycl::ext::oneapi::bfloat16;
 
 inline constexpr int kGqaSplits = 64;  // most context splits per (row, kv head)
-inline constexpr int kGqaWinSplits = 16;  // a windowed layer's splits (GqaShape::window)
+// A windowed layer's splits (GqaShape::window): a row's window spans <= kGqaWinSplits-1 tiles. Muse's
+// window is 2048 tokens (= 32 tiles of 64); a group of rows spans one more, so 40 covers it.
+inline constexpr int kGqaWinSplits = 40;
 // Page-selected decode attention (opt-in). A page's keys are bounded per kv head by their
 // elementwise min / max (GqaCache::kmin / kmax, kept by every K write when allocated); a step with GqaStep::select = B pages
 // scores every page of a segment's context per kv head by the largest over its rows' q heads of the page score below,
@@ -84,6 +86,13 @@ struct GqaShape {
   // <= kGqaWinSplits - 1 tiles, a group of 8 rows one more), so a row's bits stay its own; its KV may be a ring
   // (GqaCache::ring_pages).
   bool norm_plus1 = true;
+  // Arch muse_glimmer: `gate` selects the sigmoid output gate, but its columns come from a separate
+  // gate_proj appended behind q | k | v (rather than interleaved with q as in qwen35). q / k norms are
+  // weightless (no q_norm / k_norm tensors): gain q_scale for queries, 1 for keys, one bf16 round.
+  // `muse` changes the meaning of gate / qk_norm / q_n without affecting the other archs.
+  bool muse = false;
+  bool norm_weighted = true;
+  float q_scale = 1.f;
   int window = 0;
   // Arch flint: the merge with the splits across its 16 items (each item a quarter of the splits over all
   // 128 dims, the partial o / sums reduced through SLM in item order) instead of every item walking all splits for its
@@ -107,8 +116,10 @@ struct GqaShape {
   int hq() const { return q_heads / cards; }
   int hkv() const { return kv_heads / cards; }
   int grp() const { return q_heads / kv_heads; }
-  int q_n() const { return hq() * (gate ? 2 : 1) * head_dim; }  // q (| gate) per head
-  int qkv_n() const { return q_n() + 2 * hkv() * head_dim; }    // ... | k | v
+  int q_n() const { return hq() * (gate && !muse ? 2 : 1) * head_dim; }  // q (| gate) per head
+  int gate_off() const { return q_n() + 2 * hkv() * head_dim; }          // Muse: gate columns after k | v
+  int qkv_n() const { return q_n() + 2 * hkv() * head_dim + (muse && gate ? hq() * head_dim : 0); }
+  int qstride() const { return (gate && !muse ? 2 : 1) * head_dim; }      // row stride of q in the projection
   int o_k() const { return hq() * head_dim; }
   int kv_elem() const { return kv == QsaKv::bf16 ? 2 : 1; }  // K's element bytes (int8-v4: K int8)
   // int8-v4 = K int8 as int8 KV, V rotated per 32-dim block by H32 / sqrt(32) (vrot.hpp: every attention finish rotates

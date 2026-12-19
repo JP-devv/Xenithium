@@ -9,6 +9,8 @@
 
 #include "xenithium/arch/common/drafter_archs.hpp"
 #include "xenithium/arch/common/vision.hpp"
+#include "xenithium/arch/muse_glimmer/vision_device.hpp"
+#include "xenithium/kernels/pack.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/config.hpp"
 #include "xenithium/rt/card.hpp"
@@ -350,6 +352,214 @@ std::unique_ptr<server::MediaHook> make_vision_hook(arch::VisionStore &store, co
   else
     std::fprintf(stderr, "server: %s\n", why.c_str());
   return hook;
+}
+
+// ---- Muse Glimmer's own tower (parallel to the Qwen path; nothing above this line changes for Qwen) -----------
+
+namespace {
+
+// Muse's image processor: smart resize to patch*merge, bicubic u8, then bf16 patches in [C][T][P][P] raster order
+// (the checkpoint's [1536, 1176] patch embedding expects c outermost). The host preprocessing tables are computed
+// later by the tower from vision.hpp; they are deliberately not rebuilt here.
+bool muse_patchify(const arch::muse_glimmer::MuseVisionConfig &vc, const util::Image &img, int64_t max_pixels,
+                   arch::muse_glimmer::MuseVisionInput &out, std::string &err, bool video = false) {
+  using namespace xenithium::arch::muse_glimmer;
+  MuseGrid g;
+  if (!muse_smart_resize(img.h, img.w, g, err, vc.patch, vc.merge)) return false;
+  if (static_cast<int64_t>(g.height) * g.width > max_pixels) {
+    err = "the image is larger than the server's image cap";
+    return false;
+  }
+  util::Image rs;
+  model::resize_bicubic_u8(img, g.width, g.height, rs);
+  out.frames = 1;  // one temporal group: patch_temporal frames are already packed into each patch row
+  out.gh = g.height / vc.patch;
+  out.gw = g.width / vc.patch;
+  out.height = g.height;
+  out.width = g.width;
+  out.video = video;
+  const int P = vc.patch, T = vc.temporal, C = 3;
+  const int patch_elems = C * T * P * P;
+  out.patches.assign(static_cast<size_t>(out.gh) * out.gw * static_cast<size_t>(patch_elems), 0);
+  for (int pr = 0; pr < out.gh; ++pr)
+    for (int pc = 0; pc < out.gw; ++pc) {
+      size_t at = (static_cast<size_t>(pr) * out.gw + pc) * static_cast<size_t>(patch_elems);
+      for (int c = 0; c < C; ++c)
+        for (int t = 0; t < T; ++t)
+          for (int dy = 0; dy < P; ++dy)
+            for (int dx = 0; dx < P; ++dx) {
+              const int x = pc * P + dx, y = pr * P + dy;
+              const float v = (static_cast<float>(rs.rgb[static_cast<size_t>(y) * rs.w * 3 + static_cast<size_t>(x) * 3 + static_cast<size_t>(c)]) - 127.5f) / 127.5f;
+              out.patches[at++] = kernels::bf16_bits(v);
+            }
+    }
+  return true;
+}
+
+class MuseVisionHook final : public server::MediaHook {
+ public:
+  MuseVisionHook(arch::muse_glimmer::MuseVisionStore &st, const Options &o) : st_(st), video_max_pixels_(o.video_max_pixels), video_fps_(o.vision_ffmpeg.empty() ? 0 : o.video_fps) {
+    if (o.vision_ffmpeg.empty()) why_ = "video input is off on this server (--vision-ffmpeg is empty)";
+    else if (util::find_video_tools(o.vision_ffmpeg, tools_, why_)) video_ = true;
+  }
+
+  bool add_image(const util::Image &img, const util::ImageHostMs &, Tokens &out, int &status, std::string &err) override {
+    status = 400;
+    arch::muse_glimmer::MuseVisionInput in;
+    if (!muse_patchify(st_.config(), img, st_.max_pixels, in, err)) return false;
+    auto lease = st_.add(std::move(in), err);
+    if (!lease) {
+      status = err.rfind("no room", 0) == 0 ? 503 : 400;
+      return false;
+    }
+    out.base = lease->base;
+    out.count = lease->tokens;
+    out.lease = std::move(lease);
+    return true;
+  }
+
+  bool add_video(const std::string &bytes, std::chrono::steady_clock::time_point deadline, std::vector<Tokens> &frames,
+                 std::vector<std::string> &stamps, int &status, std::string &err) override {
+    status = 400;
+    if (!video_) return err = why_, false;
+    const auto &vc = st_.config();
+    const auto left = [&] { return std::chrono::duration<double>(deadline - std::chrono::steady_clock::now()).count(); };
+    util::VideoInfo vi;
+    if (left() <= 0) return err = "not read: the request's media work reached its time limit", false;
+    if (!util::probe_video(bytes, tools_, left(), vi, err)) return false;
+    int H = vi.height, W = vi.width;
+    if (vi.rotation % 180 == 90) std::swap(H, W);
+    const std::vector<int64_t> idx = model::video_frame_indices(vi.total_frames, vi.fps, video_fps_, 4, 768);
+    arch::muse_glimmer::MuseGrid g;
+    if (!arch::muse_glimmer::muse_smart_resize(H, W, g, err, vc.patch, vc.merge)) return false;
+    const int rh = g.height, rw = g.width;
+    if (static_cast<int64_t>(rh) * rw > std::min<int64_t>(video_max_pixels_, st_.max_pixels)) {
+      err = "the video's frames are larger than the server's image cap";
+      return false;
+    }
+    std::vector<util::Image> rs;
+    size_t got = 0;
+    bool bad = false;
+    if (!util::decode_video_frames(bytes, tools_, idx, left(),
+                                   [&](size_t, util::Image &&im) {
+                                     if (im.w != W || im.h != H) return !(bad = true);
+                                     rs.emplace_back();
+                                     model::resize_bicubic_u8(im, rw, rh, rs.back());
+                                     return true;
+                                   },
+                                   got, err))
+      return false;
+    if (bad) return err = "the video's frames change size", false;
+    const int n = static_cast<int>(rs.size());
+    if (n < vc.temporal) return err = "the video has " + std::to_string(n) + " readable frame(s); at least " + std::to_string(vc.temporal) + " are needed", false;
+    const std::vector<double> stamps_s = model::video_timestamps(idx, vi.fps, vc.temporal);
+    const int P = vc.patch, C = 3, T = vc.temporal, elems = C * T * P * P;
+    for (size_t t = 0; t + static_cast<size_t>(T) <= rs.size(); t += static_cast<size_t>(T)) {
+      arch::muse_glimmer::MuseVisionInput in;
+      in.frames = 1;  // each patch row already holds patch_temporal frames
+      in.gh = rh / P;
+      in.gw = rw / P;
+      in.height = rh;
+      in.width = rw;
+      in.video = true;
+      in.patches.assign(static_cast<size_t>(in.gh) * in.gw * static_cast<size_t>(elems), 0);
+      for (int pr = 0; pr < in.gh; ++pr)
+        for (int pc = 0; pc < in.gw; ++pc) {
+          const size_t base = (static_cast<size_t>(pr) * in.gw + pc) * static_cast<size_t>(elems);
+          for (int c = 0; c < C; ++c)
+            for (int dt = 0; dt < T; ++dt)
+              for (int dy = 0; dy < P; ++dy)
+                for (int dx = 0; dx < P; ++dx) {
+                  const int x = pc * P + dx, y = pr * P + dy;
+                  const util::Image &fr = rs[t + static_cast<size_t>(dt)];
+                  const float v = (static_cast<float>(fr.rgb[static_cast<size_t>(y) * fr.w * 3 + static_cast<size_t>(x) * 3 + static_cast<size_t>(c)]) - 127.5f) / 127.5f;
+                  in.patches[base + static_cast<size_t>(c) * T * P * P + static_cast<size_t>(dt) * P * P + static_cast<size_t>(dy) * P + static_cast<size_t>(dx)] =
+                      kernels::bf16_bits(v);
+                }
+        }
+      auto lease = st_.add(std::move(in), err);
+      if (!lease) {
+        status = err.rfind("no room", 0) == 0 ? 503 : 400;
+        return false;
+      }
+      Tokens tk;
+      tk.base = lease->base, tk.count = lease->tokens, tk.lease = std::move(lease);
+      frames.push_back(std::move(tk));
+      const size_t stamp = t / static_cast<size_t>(T);
+      stamps.push_back(stamp < stamps_s.size() ? model::video_timestamp_text(stamps_s[stamp]) : std::string());
+    }
+    return !frames.empty();
+  }
+
+  int32_t image_token() const override { return st_.image_token(); }
+  int32_t video_token() const override { return st_.video_token(); }
+  int32_t vision_start() const override { return 200080; }
+  int32_t vision_end() const override { return 200081; }
+  int32_t video_vision_start() const override { return 200082; }
+  int32_t video_vision_end() const override { return 200083; }
+  int32_t frame_separator() const override { return 200087; }
+  int32_t pad_token(int64_t id) const override { return st_.pad_token(id); }
+  int64_t max_pixels() const override { return st_.max_pixels; }
+
+ private:
+  arch::muse_glimmer::MuseVisionStore &st_;
+  int64_t video_max_pixels_ = 0;
+  double video_fps_ = 2;
+  util::VideoTools tools_;
+  bool video_ = false;
+  std::string why_;
+};
+
+}  // namespace
+
+MuseVisionPlan muse_vision_plan(const Options &o, const model::ModelConfig &cfg, int cards) {
+  using namespace xenithium::arch::muse_glimmer;
+  MuseVisionPlan v;
+  if (!o.vision) return v;
+  const json::Value *jv = cfg.root().get("vision_config");
+  if (!jv || !jv->get("use_ij_pos_encoding")) return v;  // not Muse: the Qwen plan owns it
+  v.vc = MuseVisionConfig::parse(cfg);
+  v.on = true;
+  const int64_t pp = static_cast<int64_t>(v.vc.patch) * v.vc.patch;
+  v.max_patches = static_cast<int>(o.vision_max_pixels / pp);
+  v.rows = static_cast<int64_t>(o.vision_images) * (v.max_patches / (v.vc.merge * v.vc.merge));
+  for (int c = 0; c < cards; ++c) {
+    v.bytes.push_back(MuseVisionTower::bytes_on(v.vc, v.max_patches, cards, c) +
+                      MuseVisionStore::pool_bytes(v.vc, v.rows, kMuseVisionProjectionOut));
+    v.gib.push_back(static_cast<double>(v.bytes.back()) / 1073741824.0);
+  }
+  return v;
+}
+
+std::unique_ptr<arch::muse_glimmer::MuseVisionStore> load_muse_vision(Fabric &fab, const Options &o, const MuseVisionPlan &vp,
+                                                                     int64_t vocab) {
+  using namespace xenithium::arch::muse_glimmer;
+  const auto t0 = std::chrono::steady_clock::now();
+  const auto ck = model::Checkpoint::open(o.model_dir);
+  auto tower = std::make_unique<MuseVisionTower>(fab, ck, vp.vc, vp.max_patches);
+  auto store = std::make_unique<MuseVisionStore>(fab, std::move(tower), vp.vc, vocab, vp.rows);
+  store->max_pixels = o.vision_max_pixels;
+  log_muse_vision(*store, vp.gib, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+  return store;
+}
+
+std::unique_ptr<server::MediaHook> make_muse_vision_hook(arch::muse_glimmer::MuseVisionStore &store, const Options &o) {
+  return std::make_unique<MuseVisionHook>(store, o);
+}
+
+void log_muse_vision(const arch::muse_glimmer::MuseVisionStore &store, const std::vector<double> &gib_per_card, double load_s) {
+  const auto &vc = store.config();
+  std::string gib;
+  for (const double g : gib_per_card) {
+    char b[32];
+    std::snprintf(b, sizeof b, "%s%.3f", gib.empty() ? "" : " / ", g);
+    gib += b;
+  }
+  std::fprintf(stderr,
+               "server: vision on: Muse tower %d blocks (hidden %d, %d heads) loaded in %.1f s; images up to %lld pixels, "
+               "%lld image rows on each of %d cards (%s GiB per card)\n",
+               vc.layers, vc.hidden, vc.heads, load_s, static_cast<long long>(store.max_pixels), static_cast<long long>(store.rows()),
+               store.cards(), gib.c_str());
 }
 
 void log_vision(const arch::VisionStore &store, const std::vector<double> &gib_per_card, double load_s) {

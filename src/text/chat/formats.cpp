@@ -21,7 +21,7 @@ class Glm47Chat final : public text::ChatFormat {
  public:
   bool render(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::string &out, std::string &err) const override {
     std::vector<Message> msgs;
-    if (!normalise_messages(messages, msgs, err, {.keep_developer = true, .images = opt.images})) return false;
+    if (!normalise_messages(messages, msgs, err, {.keep_developer = true, .images = opt.images, .muse_media = opt.muse_media})) return false;
     std::vector<Value> tl;
     const bool have_tools = tools && !tools->is_null();
     if (have_tools && !normalise_tools(*tools, tl, err)) return false;
@@ -59,7 +59,7 @@ class Qwen3Chat final : public text::ChatFormat {
   bool render(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::string &out,
               std::string &err) const override {
     std::vector<Message> msgs;
-    if (!normalise_messages(messages, msgs, err, {.images = opt.images})) return false;
+    if (!normalise_messages(messages, msgs, err, {.images = opt.images, .muse_media = opt.muse_media})) return false;
     std::vector<Value> tl;
     const bool have_tools = tools && !tools->is_null();
     if (have_tools && !normalise_tools(*tools, tl, err)) return false;
@@ -114,7 +114,7 @@ class Qwen4Chat final : public text::ChatFormat {
   bool render_segments(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::vector<text::PromptSegment> &out,
                        std::string &err) const override {
     std::vector<Message> msgs;
-    if (!normalise_messages(messages, msgs, err, {.keep_developer = true, .images = opt.images, .join_tool_parts = false})) return false;
+    if (!normalise_messages(messages, msgs, err, {.keep_developer = true, .images = opt.images, .muse_media = opt.muse_media, .join_tool_parts = false})) return false;
     std::vector<Value> tl;
     const bool have_tools = tools && !tools->is_null();
     if (have_tools && !normalise_tools(*tools, tl, err)) return false;  // validation; the tools render as sent
@@ -160,7 +160,7 @@ class JinjaChat final : public text::ChatFormat {
 
   bool render(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::string &out, std::string &err) const override {
     std::vector<Message> msgs;
-    if (!normalise_messages(messages, msgs, err, {.keep_developer = keep_developer_, .images = opt.images, .join_tool_parts = base_->join_tool_parts()}))
+    if (!normalise_messages(messages, msgs, err, {.keep_developer = keep_developer_, .images = opt.images, .muse_media = opt.muse_media, .join_tool_parts = base_->join_tool_parts()}))
       return false;
     std::vector<Value> tl;
     const bool have_tools = tools && !tools->is_null();

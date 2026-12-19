@@ -1,6 +1,7 @@
 #include "xenithium/arch/qwen35/step_model.hpp"
 
 #include "xenithium/arch/common/vision.hpp"
+#include "xenithium/arch/muse_glimmer/vision_device.hpp"
 #include "xenithium/core/sampler.hpp"
 #include "xenithium/kernels/head/logprob.hpp"
 
@@ -16,12 +17,18 @@ void StepModelAdapter::begin(int slot) {
 
 bool StepModelAdapter::prefill_inputs_begin(int slot, const int32_t *tokens, int n) {
   (void)slot;  // the images are the store's, not the slot's
+  // Muse's tower encodes synchronously in prepare(), so there is nothing to run ahead of the prefill.
+  if (m_.muse_vision()) return false;
   return m_.vision() && m_.vision()->encode_ahead(tokens, n);
 }
 
-bool StepModelAdapter::prefill_inputs_advance(double budget_ms) { return !m_.vision() || m_.vision()->encode_advance(budget_ms); }
+bool StepModelAdapter::prefill_inputs_advance(double budget_ms) {
+  if (m_.muse_vision()) return true;
+  return !m_.vision() || m_.vision()->encode_advance(budget_ms);
+}
 
 void StepModelAdapter::prefill_inputs_abort() {
+  if (m_.muse_vision()) return;
   if (m_.vision()) m_.vision()->encode_drop();
 }
 

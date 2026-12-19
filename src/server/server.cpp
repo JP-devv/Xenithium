@@ -2279,6 +2279,7 @@ struct Server::Impl final : core::EventSink {
       if ((!image_urls.empty() || !video_urls.empty()) && !p.media_lane)  // ran as text: it must not hold a text lane with media work
         return send_error({400, "write the image_url / video_url keys of media parts plainly, not with JSON escapes", "BadRequestError", "messages"});
       opt.images = cfg.media != nullptr;
+      opt.muse_media = cfg.arch == "muse_glimmer";  // Muse parts carry only the pad token; wrappers are added below by id
       std::vector<text::PromptSegment> segments;
       std::string terr;
       if (!chat_fmt->render_segments(*messages, tools, opt, segments, terr)) return send_error({400, terr});
@@ -2354,14 +2355,20 @@ struct Server::Impl final : core::EventSink {
           for (const server::MediaHook::Tokens& f : frames) frame_tokens += f.count;
           if (past_context(frame_tokens)) return context_refusal("video " + std::to_string(k + 1));
           std::vector<int32_t> ids;
+          // Muse wraps the whole video once (200082 ... 200083) and separates its temporal patches with 200087;
+          // every other arch keeps its per-frame <|vision_start|> ... <|vision_end|> expansion unchanged.
+          const int32_t sep = cfg.media->frame_separator();
+          if (sep >= 0) ids.push_back(cfg.media->video_vision_start());
           for (size_t f = 0; f < frames.size(); ++f) {
             if (f < stamps.size())
               for (int32_t t : tok.encode(stamps[f])) ids.push_back(t);
-            ids.push_back(cfg.media->vision_start());
+            if (sep < 0) ids.push_back(cfg.media->vision_start());
             for (int i = 0; i < frames[f].count; ++i) ids.push_back(static_cast<int32_t>(frames[f].base + i));
-            ids.push_back(cfg.media->vision_end());
+            if (sep < 0) ids.push_back(cfg.media->vision_end());
+            else if (f + 1 < frames.size()) ids.push_back(sep);
             p.media.push_back(std::move(frames[f].lease));
           }
+          if (sep >= 0) ids.push_back(cfg.media->video_vision_end());
           vids.push_back(std::move(ids));
         }
         const int32_t pad = cfg.media->image_token(), vpad = cfg.media->video_token();
@@ -2389,7 +2396,10 @@ struct Server::Impl final : core::EventSink {
         size_t k = 0, j = 0;
         for (int32_t t : prompt) {
           if (t == pad) {
+            // Muse's rendered part is pad-only; the arch's own image wrapper ids are inserted here numerically.
+            if (opt.muse_media) expanded.push_back(cfg.media->vision_start());
             for (int i = 0; i < imgs[k].count; ++i) expanded.push_back(static_cast<int32_t>(imgs[k].base + i));
+            if (opt.muse_media) expanded.push_back(cfg.media->vision_end());
             p.media.push_back(std::move(imgs[k].lease));
             ++k;
           } else if (vpad >= 0 && t == vpad) {

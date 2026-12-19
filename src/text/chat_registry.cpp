@@ -40,6 +40,9 @@ std::unique_ptr<ChatFormat> open_chat_format(std::string_view format_id) {
   if (format_id == "flint") return make_chat_format(ChatTemplate::flint);
   // Qwen4 (model_type qwen4_moe, served by arch qwen38): its Python encoder, segment-wise
   if (format_id == "qwen4") return make_chat_format(ChatTemplate::qwen4);
+  // Muse Glimmer ships its own richer Jinja template; the built-in Qwen renderer is the fallback base
+  // (and the checkpoint template is selected with XEN_CHAT_TEMPLATE=jinja).
+  if (format_id == "muse_glimmer") return make_chat_format(ChatTemplate::qwen38);
   return nullptr;
 }
 

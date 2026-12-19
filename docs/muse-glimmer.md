@@ -1,0 +1,74 @@
+# Muse-Glimmer-1.5-30B on Xenithium
+
+`muse_glimmer` is a dense 30B multimodal arch served by the qwen35 runtime: 52 layers,
+hidden 6656, 32 query / 2 kv heads (group 16) at head_dim 128, sliding-2048 and full-NoPE
+layers, weightless per-head q/k norms with a query-only ×3.87 scale, a separate sigmoid gate,
+a four-norm sandwich, and a soft-capped head (`logits × 0.196116`, then `20·tanh(x/20)`).
+The 50-block ViT-G/14 tower is included; it uses InternVL permutation, flipped axial RoPE,
+zero-padded grid embedding and a pixel-shuffle merge into 6144 adapter inputs.
+
+## Quantization recipe
+
+Plain GPTQ int4 g128 symmetric, **no AutoRound**. The source was
+`OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored` @ `20b65fa2a6ff8dd329bb6943aae2a3ea3f84509d`
+(BF16, 59.59 GB). The trunk Linears are `qweight`/`scales`/`qzeros` in the qwen35 GPTQ
+convention with the `0x77777777` symmetric sentinel and `desc_act=false`; the vision tower,
+projector, embeddings and `lm_head` stay bf16.
+
+```python
+QuantizeConfig(
+    bits=4, group_size=128, sym=True, desc_act=False, lm_head=False,
+    dynamic={"visual", "embed_tokens", "lm_head", "projector", "perception_emb_norm"},
+    true_sequential=True, offload_to_disk=True,
+)
+GPTQModel.load(path, qc).quantize(texts, batch_size=1, tokenizer=tok).save(out)
+```
+
+`batch_size=8` crashes in sdpa attention; use 1. Calibration used 129 chat-template-formatted
+general-text samples. Run inside a `python:3.12-slim` container with gptqmodel 7.3.2,
+torch 2.16.0+cpu, transformers 5.24.0 and tokenicer 0.0.30. Transformers 5.24.0 maps
+`MuseGlimmerForConditionalGeneration` only through `AutoModelForImageTextToText`, so the
+quantizer must register a `MuseGlimmerQModel(BaseQModel)` with that loader and an explicit
+trunk `module_tree` that omits vision. Export `quantization_config.quant_method = "gptq"`
+with `bits=4`, `group_size=128`, `sym=true`, `format="gptq"`, `pack_dtype="int32"`,
+`desc_act=false`.
+
+The verified bake is published as
+[`muni501/Muse-Glimmer-1.5-30B-GPTQ-Int4-G128`](https://huggingface.co/muni501/Muse-Glimmer-1.5-30B-GPTQ-Int4-G128).
+
+## Serving with the DFlash 2 drafter
+
+Muse has no MTP layer. Its block drafter is a separate `DFlash2DraftModel` checkpoint
+(`meta-models/Muse-Glimmer-1.5-30B-assistant`): hidden 6656, 5 layers, 32q/8kv × head_dim 128,
+vocab 202048, block 16, target layers 1/13/25/37/49. The arch profile enables the block
+drafter; the runtime clears `mtp_from`, draft trees, the wide path and `draft_vocab`, so the
+drafter runs alone as an 8-row chain with int4 matrices and the target's full lm_head.
+
+```bash
+XEN_MODEL=/path/to/muse-glimmer-1.5-30B-gptq-int4-g128 \
+XEN_TP=2 XEN_SERVED_NAME=muse-glimmer XEN_CHAT_TEMPLATE=jinja \
+XEN_VISION=1 XEN_SLOTS=8 XEN_KV_POOL_TOKENS=auto \
+XEN_DRAFTER=1 XEN_DRAFTER_MODEL=/path/to/muse-glimmer-1.5-30B-assistant \
+XEN_SEG_ROWS=8 XEN_DRAFTER_TREE=0 XEN_DRAFT_VOCAB=0 XEN_DRAFTER_INT4=1 \
+scripts/start-server.sh
+```
+
+`XEN_STEP_ROWS=64` is refused for Muse; 8 slots share 32-row steps. The auto KV pool sizes to
+2,097,152 tokens on 2 × 32 GB Arc Pro B70.
+
+## Benchmark
+
+`xenithium-bench --suite quick`, 2 × Intel Arc Pro B70, TP2, 8 slots, 2M-token KV pool,
+DFlash 2 + vision enabled; 125 requests, 0 failures.
+
+| Metric | Result |
+|---|---:|
+| Single-stream decode (benchmark mix) | 210 tok/s |
+| Agentic mix | 205 tok/s |
+| Throughput at 1 / 4 / 8 streams | 158 / 352 / 485 tok/s |
+| Prefill at 2K / 8K / 32K | 1,736 / 1,045 / 625 tok/s |
+| Decode at 32K context | 88.5 tok/s |
+| Accepted tokens per speculative step | 3.88 |
+
+Without the drafter, single-stream decode was 69–70 tok/s. Host gates `muse_glimmer`,
+`muse-math` and `muse-vision` pass.

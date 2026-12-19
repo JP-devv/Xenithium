@@ -3,6 +3,7 @@
 #include "xenithium/arch/qwen35/trained_qsa_device.hpp"
 
 #include "xenithium/arch/common/vision.hpp"
+#include "xenithium/arch/muse_glimmer/vision_device.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -25,6 +26,7 @@
 #include "xenithium/arch/flint/arch.hpp"
 #include "xenithium/arch/flint/moe.hpp"
 #include "xenithium/arch/llama/arch.hpp"
+#include "xenithium/arch/muse_glimmer/arch.hpp"
 #include "xenithium/kernels/linear_attention/gdn.hpp"
 #include "xenithium/kernels/linear_attention/gdn_rows.hpp"
 #include "xenithium/kernels/gemm/onednn_pf.hpp"
@@ -49,6 +51,7 @@ namespace k = kernels;
 
 struct Model::Card {
   std::vector<const bf16 *> in_norm, post_norm;  // [layer]
+  std::vector<const bf16 *> post_att_norm, post_ff_norm;  // Muse: the sandwich's two eps-1e-8 norms [layer]
   std::vector<k::GdnState> gdn;                  // [layer] (GDN layers)
   std::vector<k::GqaCache> kv;                   // [layer] (attention layers)
   k::GdnScratch gsc;
@@ -132,7 +135,7 @@ double ev_us(const sycl::event &e) {
 // (kernels::moe_aff_rows) and the fa attention body with the window, the KV ring and the sinks (prefill_attn 0 = the
 // decode attention per 64-row batch); int8 q.k as hi + lo codes with P hi only (qk 1 -> 2), no W4A8 (the checkpoint is
 // affine W4A16). Applied over whatever the caller asked; prefill_slices stays the caller's (the bit-identical scaffold).
-ModelOptions arch_options(ModelOptions o, bool llama, bool flint) {
+ModelOptions arch_options(ModelOptions o, bool llama, bool flint, bool muse) {
   if (llama) {
     if (o.prefill_attn != k::kGqaAttnBatch) o.prefill_attn = k::kGqaAttnFa;
     if (o.prefill_attn_qk == 1) o.prefill_attn_qk = 2;
@@ -146,11 +149,21 @@ ModelOptions arch_options(ModelOptions o, bool llama, bool flint) {
     if (o.prefill_attn_qk == 2) o.prefill_attn_p_lo = false;  // qk 2 runs with P hi only (gqa_attn_fa)
     o.prefill_w4_a8 = false;
   }
+  if (muse) {
+    // group 16 at head_dim 128: the fa body handles only group 8's window / sinks, so the many-row
+    // prefill runs on the batch body (the KV cache still holds the sliding window / full-NoPE pattern).
+    o.prefill_attn = k::kGqaAttnBatch;
+    o.prefill_attn_qk = 0;  // int8 q.k is the fa body's only
+    o.prefill_attn_p_lo = true;
+    o.prefill_defer = false;  // the sandwich norms the mixer/MLP sums in place, after the two-card sum
+  }
   return o;
 }
 
+ModelOptions arch_options(ModelOptions o, bool llama, bool flint) { return arch_options(o, llama, flint, false); }
+
 void Model::apply_arch_options(bool llama, bool flint) {
-  opt_ = arch_options(opt_, llama, flint);
+  opt_ = arch_options(opt_, llama, flint, cfg_.muse);
   if (llama || flint) k::w4a16_pf_set_a8(false);  // (process-wide)
 }
 
@@ -224,7 +237,7 @@ int segment_rows_of(const ModelOptions &opt) {
 int ring_rows_of(const Config &cfg, const ModelOptions &opt, int rows_cap) {
   // a step writes up to rows_cap rows of a sequence into a ring, a many-row prefill chunk prefill_chunk rows (its
   // attention reads the window before the chunk after the chunk's rows are written)
-  return cfg.flint && !opt.prefill_slices ? std::max(rows_cap, opt.prefill_chunk) : rows_cap;
+  return (cfg.flint || cfg.muse) && !opt.prefill_slices ? std::max(rows_cap, opt.prefill_chunk) : rows_cap;
 }
 
 int prefill_chunk_rows(const ModelOptions &opt) { return opt.prefill_chunk_run > 0 ? opt.prefill_chunk_run : opt.prefill_chunk; }
@@ -475,15 +488,22 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
   const auto arch = model::open_arch(mc);
   // arch llama (Nanbeige4.3): the same dense decoder with Llama semantics (Config flags: every layer full attention,
   // head_dim 128 without gate or q / k norms, plain RMSNorm, int4 g32 with zero points)
-  const bool llama = arch->id() == "llama", flint = arch->id() == "flint";
-  if (arch->id() != "qwen35" && !llama && !flint) throw std::runtime_error("qwen35 model: " + dir + " is arch " + std::string(arch->id()));
-  cfg_ = llama ? arch::llama::parse_config(mc) : flint ? arch::flint::runtime_config(mc) : Config::parse(mc);
+  const bool llama = arch->id() == "llama", flint = arch->id() == "flint", muse = arch->id() == "muse_glimmer";
+  if (arch->id() != "qwen35" && !llama && !flint && !muse)
+    throw std::runtime_error("qwen35 model: " + dir + " is arch " + std::string(arch->id()));
+  cfg_ = llama ? arch::llama::parse_config(mc)
+               : flint ? arch::flint::runtime_config(mc)
+               : muse ? arch::muse_glimmer::Config::parse(mc).runtime
+               : Config::parse(mc);
   // arch flint takes a DFlash 2 drafter (Flint-DFlash2); neither arch has an MTP layer
   if (llama && (opt.mtp || !opt.dflash_dir.empty())) throw std::invalid_argument("qwen35 model: arch llama has no drafter");
   if (flint && loads_mtp(opt))
     throw std::invalid_argument("qwen35 model: arch flint has no MTP layer (its drafter is a DFlash 2 checkpoint, mtp_from 0)");
-  if (flint && opt.dflash_tree > 0)  // the tree verify needs the GDN tree core's scratch and a KV move the rings lack
-    throw std::invalid_argument("qwen35 model: arch flint drafts chains (draft trees: dflash_tree 0)");
+  if (muse && loads_mtp(opt))
+    throw std::invalid_argument("qwen35 model: arch muse_glimmer has no MTP layer (its drafter is a DFlash 2 checkpoint, mtp_from 0)");
+  // flint's tree verify needs a KV move the rings lack; Muse's group-16 heads are outside the tree kernel's groups
+  if ((flint || muse) && opt.dflash_tree > 0)
+    throw std::invalid_argument("qwen35 model: arch " + std::string(arch->id()) + " drafts chains (draft trees: dflash_tree 0)");
   apply_arch_options(llama, flint);
   const int C = static_cast<int>(fab.size());
   if (C < 1 || C > 2) throw std::runtime_error("qwen35 model: runs on one card (TP1) or two (TP2)");
@@ -636,7 +656,13 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
     for (int l = 0; l < L; ++l) {
       const std::string Lp = P + "layers." + std::to_string(l) + ".";
       cd->in_norm.push_back(reinterpret_cast<const bf16 *>(dense_->at(c, Lp + "input_layernorm.weight").ptr));
-      cd->post_norm.push_back(reinterpret_cast<const bf16 *>(dense_->at(c, Lp + "post_attention_layernorm.weight").ptr));
+      if (cfg_.muse) {  // the four-norm sandwich: the qwen35 second norm slot becomes pre-FFN
+        cd->post_norm.push_back(reinterpret_cast<const bf16 *>(dense_->at(c, Lp + "pre_feedforward_layernorm.weight").ptr));
+        cd->post_att_norm.push_back(reinterpret_cast<const bf16 *>(dense_->at(c, Lp + "post_attention_layernorm.weight").ptr));
+        cd->post_ff_norm.push_back(reinterpret_cast<const bf16 *>(dense_->at(c, Lp + "post_feedforward_layernorm.weight").ptr));
+      } else {
+        cd->post_norm.push_back(reinterpret_cast<const bf16 *>(dense_->at(c, Lp + "post_attention_layernorm.weight").ptr));
+      }
     }
     const auto gs = gdn_.shape_of(c);
     const auto as = attn_.shape_of(c);
@@ -1384,7 +1410,7 @@ size_t sliding_ring_bytes(const AttnSet &attn, int ring_rows, int slots, int car
 
 size_t sliding_ring_bytes(const Config &cfg, const ModelOptions &opt, int cards) {
   const bool eight_rows = cfg.llama() || cfg.flint;
-  const ModelOptions run = arch_options(opt, cfg.llama(), cfg.flint);
+  const ModelOptions run = arch_options(opt, cfg.llama(), cfg.flint, cfg.muse);
   const ModelDims dims = model_dims(cfg, run, cards, eight_rows);
   const AttnSet attn = AttnSet::layout(cfg, cards, run.kv);
   size_t most = 0;
@@ -2143,6 +2169,7 @@ void Model::submit_layers(int rows, int seg_rows, int pb, StepEvents *sev) {
   const size_t C = cards_.size();
   const int H = cfg_.hidden;
   const float eps = static_cast<float>(cfg_.rms_eps);
+  const float eps_post = cfg_.muse ? static_cast<float>(cfg_.muse_final_eps) : eps;
   std::vector<const bf16 *> xn(C), mlp_out(C);  // mlp_out: the last layer's MLP (or MoE) output per card
   for (size_t c = 0; c < C; ++c) {
     xn[c] = head_->card(static_cast<int>(c)).xn;
@@ -2198,6 +2225,10 @@ void Model::submit_layers(int rows, int seg_rows, int pb, StepEvents *sev) {
         auto ev = k::gdn_decode(q, gdn_.shape_of(static_cast<int>(c)), rows, x, gdn_.w[c][l], st, parity_, cd.gsc, wire, mix_parity_, cd.mix);
         if (pc) sev->gev.push_back(ev);
       }
+      if (cfg_.muse) {  // post-attention norm (eps 1e-8): mix becomes the residual add
+        auto e = k::rms_norm(q, rows, H, cd.mix, nullptr, nullptr, cd.post_att_norm[l], eps_post, cd.mix, plain_norm());
+        if (pc) sev->norms.push_back(e);
+      }
       {
         auto e = k::rms_norm(q, rows, H, res, cd.mix, nullptr, cd.post_norm[l], eps, x, plain_norm());
         if (pc) sev->norms.push_back(e);
@@ -2223,6 +2254,10 @@ void Model::submit_layers(int rows, int seg_rows, int pb, StepEvents *sev) {
     for (size_t c = 0; c < C; ++c) mw[c] = mlp_weights(static_cast<int>(c), l);
     mlp_->run(rows, xn, mw, gu_ks);
     for (size_t c = 0; c < C; ++c) mlp_out[c] = mlp_->card(static_cast<int>(c)).out;
+    if (cfg_.muse)  // post-FFN norm (eps 1e-8): its output is the add of the next layer / final norm
+      for (size_t c = 0; c < C; ++c)
+        k::rms_norm(fab_.compute(c), rows, H, const_cast<bf16 *>(mlp_out[c]), nullptr, nullptr, cards_[c]->post_ff_norm[l], eps_post,
+                    const_cast<bf16 *>(mlp_out[c]), plain_norm());
     if (pr) sev->mev.push_back(mlp_->events(opt_.profile_card));
   }
   head_->final_norm(rows, mlp_out);
@@ -2932,6 +2967,11 @@ void Model::pf_start(const int32_t *ids, int m, bool head_all, const std::functi
     vis_->prepare(ids, m, vis_ids_.data());
     pf_.ids.assign(vis_ids_.begin(), vis_ids_.end());
     if (next_tok >= cfg_.vocab) vis_->prepare(&pf_.next, 1, &pf_.next);
+  } else if (muse_vis_) {  // Muse: same id mapping, but no M-RoPE rows (pf_rope_rows above only runs for vis_)
+    vis_ids_.resize(static_cast<size_t>(m));
+    muse_vis_->prepare(ids, m, vis_ids_.data());
+    pf_.ids.assign(vis_ids_.begin(), vis_ids_.end());
+    if (next_tok >= cfg_.vocab) muse_vis_->prepare(&pf_.next, 1, &pf_.next);
   }
 }
 
@@ -3023,6 +3063,23 @@ void Model::set_vision(VisionStore *store) {
   head_->set_ext(pools, static_cast<int32_t>(cfg_.vocab));
   attn_.shape.mrope = true;
   if (mtp_) mtp_->set_mrope(true);
+}
+
+void Model::set_muse_vision(muse_glimmer::MuseVisionStore *store) {
+  if (!store) return;
+  if (opt_.prefill_slices || opt_.prefill_attn_slices)
+    throw std::invalid_argument("qwen35 model: Muse image input runs the many-row prefill only");
+  if (store->vocab() != cfg_.vocab) throw std::invalid_argument("qwen35 model: the Muse image store's vocabulary differs");
+  if (store->cards() < static_cast<int>(cards_.size()))
+    throw std::invalid_argument("qwen35 model: the Muse image store holds rows on " + std::to_string(store->cards()) +
+                                " cards, the model gathers on " + std::to_string(cards_.size()));
+  muse_vis_ = store;
+  // No M-RoPE: the trunk's rotary rows come from position alone (attn_.shape.mrope stays false) and no delta is
+  // tracked for image rows. Only the embedding gather is extended with the store's pool on each card.
+  std::vector<const bf16 *> pools;
+  for (size_t c = 0; c < cards_.size(); ++c)
+    pools.push_back(static_cast<const bf16 *>(store->pool(static_cast<int>(c))));
+  head_->set_ext(pools, static_cast<int32_t>(cfg_.vocab));
 }
 
 size_t Model::cap_gdn_off(int c, int l) const {
@@ -3200,6 +3257,7 @@ bool Model::pf_step(int layers) {
   const int l0 = pf_.l, l1 = std::min(cfg_.layers, l0 + std::max(layers, 1));
   const size_t C = cards_.size();
   const int H = cfg_.hidden, S = (m + 3) / 4;
+  const float eps_post = cfg_.muse ? static_cast<float>(cfg_.muse_final_eps) : static_cast<float>(cfg_.rms_eps);
   const size_t sl = static_cast<size_t>(4) * H;  // elements per slice
   std::vector<int32_t> pos(static_cast<size_t>(S)), acc(static_cast<size_t>(S));
   std::vector<int> par(static_cast<size_t>(S)), rows(static_cast<size_t>(S));
@@ -3628,6 +3686,9 @@ bool Model::pf_step(int layers) {
       pf_parity_ ^= 1;
     }
     mark(full ? pf_prof_.attn : pf_prof_.gdn);
+    if (cfg_.muse)  // post-attention norm (eps 1e-8): pf_mix becomes the residual add of pre-FFN
+      for (size_t c = 0; c < C; ++c)
+        k::rms_norm(fab_.compute(c), m, H, cards_[c]->pf_mix, nullptr, nullptr, cards_[c]->post_att_norm[l], eps_post, cards_[c]->pf_mix, plain_norm());
     // with the mixer sum pending, the MLP's gate|up runs on the card's own rows before the wait
     const uint32_t pend_mid = pend_seq_;
     const bool moe_l = moe_ && moe_->has(l);  // arch flint: the MoE block
@@ -3697,6 +3758,9 @@ bool Model::pf_step(int layers) {
                                  static_cast<size_t>(rows[s]) * H * 2);
       }
     }
+    if (cfg_.muse)  // post-FFN norm (eps 1e-8): pf_mlp is the add of the next layer / final norm
+      for (size_t c = 0; c < C; ++c)
+        k::rms_norm(fab_.compute(c), m, H, cards_[c]->pf_mlp, nullptr, nullptr, cards_[c]->post_ff_norm[l], eps_post, cards_[c]->pf_mlp, plain_norm());
     if (lh)
       for (size_t c = 0; c < C; ++c) {
         if (lh == 1 && split && !opt_.prefill_slices)
