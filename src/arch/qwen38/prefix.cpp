@@ -25,6 +25,10 @@ std::vector<std::pair<void *, size_t>> Model::snap_pieces(int c, int slot) const
   const Card &K = *cards_.at(static_cast<size_t>(c));
   const size_t s = static_cast<size_t>(slot);
   std::vector<std::pair<void *, size_t>> v;
+  if (c >= na_) {  // TP5's fifth card: no attention state, its PLE ring only
+    v.push_back({K.ple_st.ring + s * K.ple_st.slot_elems, K.ple_st.slot_elems * 2});
+    return v;
+  }
   for (int l : gs_.layers) {
     const k::GdnState &st = K.gst[static_cast<size_t>(l)];
     v.push_back({st.S + s * st.slot_S, st.slot_S * sizeof(float)});
@@ -99,6 +103,67 @@ int Model::snap_save(int slot) {
   return id;
 }
 
+// ---- a snapshot from inside a prefill call ----
+// The call's kernels write the pieces at the armed position into cap_buf_ (prefill.cpp: each GDN layer's S and the
+// window the next call reads, each QSA layer's and the drafter's raw-key ring, the PLE ring); snap_take copies the
+// buffer to a snapshot's host memory. The window the next call writes first is not captured (never read before).
+bool Model::snap_inside() const {
+  return cap_buf_[0] != nullptr && opt_.gdn_scan && pf_lane_count(kPfOwnerMinRows) > 0 && (!mtp_ || (mtp_pf_ == MtpPrefill::rows && ms_.shape.tp));
+}
+
+void Model::snap_arm(int slot, int64_t pos) {
+  if (slot < 0 || slot >= slots()) throw std::invalid_argument("qwen38 model: no such slot");
+  cap_arm_slot_ = slot;
+  cap_arm_pos_ = pos;
+}
+
+void *Model::cap_piece(int c, int kind, int layer) const {
+  const Card &K = *cards_.at(static_cast<size_t>(c));
+  char *base = static_cast<char *>(cap_buf_[c]);
+  size_t off = 0;
+  if (c < na_) {  // snap_pieces' order
+    for (int l : gs_.layers) {
+      const k::GdnState &st = K.gst[static_cast<size_t>(l)];
+      if (l == layer && kind >= 0 && kind <= 2) return base + off + (kind >= 1 ? st.slot_S * sizeof(float) : 0) + (kind == 2 ? st.slot_win * 2 : 0);
+      off += st.slot_S * sizeof(float) + 2 * st.slot_win * 2;
+    }
+    const size_t ring = static_cast<size_t>(k::kQsaRing) * k::kQsaIdxDim * 2;
+    for (int l : qs_.layers) {
+      if (l == layer && kind == 3) return base + off;
+      off += ring;
+    }
+    if (kind == 5 && mtp_) return base + off + K.ple_st.slot_elems * 2;
+  }
+  if (kind == 4) return base + off;
+  throw std::logic_error("qwen38 model: no such capture piece");
+}
+
+int Model::snap_take() {
+  if (!capt_.ready) return -2;
+  int id = -1;
+  for (size_t i = 0; i < snaps_.size() && id < 0; ++i)
+    if (!snaps_[i].used) id = static_cast<int>(i);
+  if (id < 0) {
+    if (static_cast<int>(snaps_.size()) >= snap_cap_) return -1;
+    snaps_.emplace_back();
+    id = static_cast<int>(snaps_.size()) - 1;
+  }
+  SnapRec &r = snaps_[static_cast<size_t>(id)];
+  for (int c = 0; c < nc_; ++c)
+    if (!r.host[c]) r.host[c] = fab_.alloc_host(std::max<size_t>(snap_bytes(c), 4096));
+  r.pos = capt_.pos;
+  r.rope_delta = capt_.rope_delta;
+  r.gdn_par = capt_.gdn_par;
+  r.ple = capt_.ple;
+  r.used = true;
+  for (int c = 0; c < nc_; ++c) {  // after the call's kernels (the capture's writes) and the PLE ring's copy
+    auto &q = fab_.compute(c);
+    cap_ev_[c] = q.memcpy(r.host[c], cap_buf_[c], snap_bytes(c), {q.ext_oneapi_submit_barrier(), cap_ev_[c]});
+  }
+  capt_.ready = false;
+  return id;
+}
+
 int Model::snap_prepin(int n) {
   int done = 0;
   while (done < n && static_cast<int>(snaps_.size()) < snap_cap_) {
@@ -149,7 +214,7 @@ void Model::snap_fork(int dst, int src, int id) {
     pairs[static_cast<size_t>(i)] = kvp_.page(src, i);
     pairs[static_cast<size_t>(n + i)] = kvp_.page(dst, i);
   }
-  for (int c = 0; c < nc_; ++c) {
+  for (int c = 0; c < na_; ++c) {  // the cards that hold pages
     auto &q = fab_.compute(c);
     // waited: kv_copy_pages reads the pairs right behind, and the in-order queue alone did not order a copy and the
     // next kernel on the B60 (L0 v2)

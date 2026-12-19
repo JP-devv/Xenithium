@@ -1353,6 +1353,17 @@ sycl::event ring_tail(sycl::queue &q, int m, int ldi, const SegW &sw, const floa
   });
 }
 
+// The ring as a call ending after `row` rows leaves it (QsaRowsScratch::snap_ring; row's position a multiple of 16, so
+// row - 16 + i sits at ring entry i).
+class QsaRingAtK;
+sycl::event ring_at(sycl::queue &q, int row, int ldi, const float *yi, bf16 *ring) {
+  const int r0 = row - kQsaRing;
+  return q.parallel_for<QsaRingAtK>(sycl::nd_range<1>(static_cast<size_t>(kQsaRing) * kID, kID), [=](sycl::nd_item<1> it) {
+    const int i = static_cast<int>(it.get_group(0)), d = static_cast<int>(it.get_local_id(0));
+    ring[static_cast<size_t>(i) * kID + d] = bf16(bfr(yi[static_cast<size_t>(r0 + i) * ldi + kQsaIdxHeads * kID + d]));
+  });
+}
+
 // Tiles per prefill attention work-group; XEN_QSA_PF_TILES=1 selects the decode's tiling (the bits of
 // qsa_rows == the decode path, test-qsa's contract).
 int pf_tiles() {
@@ -1494,8 +1505,14 @@ size_t qsa_part_floats(const QsaShape &s, int rows) { return static_cast<size_t>
 size_t qsa_part_floats_tiles(const QsaShape &s, int rows, int tpw) {
   return static_cast<size_t>(rows) * s.hkv() * qsa_part_slots(tpw) * s.attn_grp() * kPartStride;
 }
-bool qsa_pf_xmx_fits(const QsaShape &s) { return s.kv == QsaKv::i8v4 && s.lgrp() == kQsaPfXmxGroup && s.kv_ways() == 1; }
-size_t qsa_pf_xmx_qcode_bytes(const QsaShape &s, int rows) { return static_cast<size_t>(rows) * s.hkv() * kQsaPfXmxQcodeBytes; }
+bool qsa_pf_xmx_split_fits(const QsaShape &s) { return s.kv == QsaKv::i8 && s.kv_ways() == 2 && s.hkv() == 1 && s.attn_grp() == 12; }
+bool qsa_pf_xmx_fits(const QsaShape &s) {
+  return (s.kv == QsaKv::i8v4 && s.lgrp() == kQsaPfXmxGroup && s.kv_ways() == 1) || qsa_pf_xmx_split_fits(s);
+}
+// (the split's kernel makes q's codes in the work-group: a token buffer so the scratch pointer is set)
+size_t qsa_pf_xmx_qcode_bytes(const QsaShape &s, int rows) {
+  return qsa_pf_xmx_split_fits(s) ? 256 : static_cast<size_t>(rows) * s.hkv() * kQsaPfXmxQcodeBytes;
+}
 
 QsaEvents qsa_decode(sycl::queue &q, const QsaShape &s, int rows, const bf16 *x, const QsaWeights &w, const QsaCache &c, const bf16 *rope,
                      const QsaStep &step, const QsaScratch &sc, const PairWire *wire, int wire_parity, bf16 *out, int qkv_ks, int o_ks) {
@@ -1652,7 +1669,9 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   check_heads(s, "qsa_rows");
   if ((s.cards > 1) != (wire != nullptr)) throw std::invalid_argument("qsa_rows: a wire is needed exactly with more than one card");
   if (wire && wire->split && s.cards != 2 && s.cards != kWireCardsMax) throw std::invalid_argument("qsa_rows: the split sum is two- or four-card");
-  if (wire && wire->split && wire->send && wire->send->sp && wire->send->sp->cards != s.cards)
+  // (five cards in the split with the shape's four: TP5, the fifth card the split's silent source)
+  if (wire && wire->split && wire->send && wire->send->sp && wire->send->sp->cards != s.cards &&
+      !(s.cards == kWireCardsMax && wire->send->sp->cards == kCardsMax && wire->send->sp->silent == kWireCardsMax))
     throw std::invalid_argument("qsa_rows: the split's cards differ from the shape's");
   if (!rs.q || !rs.iq || !rs.nblk || !rs.sel || !rs.sel_n || !rs.score || !rs.part)
     throw std::invalid_argument("qsa_rows: the stage-B scratch is not allocated");
@@ -1684,6 +1703,12 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   const SegW all{words, rec_stride, 0};
   e.prep = traced(QsaStage::prep, prep_kv(q, s, m, w, c, rope, all, v, m));
   traced(QsaStage::prep, ring_tail(q, m, w.idx.n, all, rs.yi, c.ring));
+  if (rs.snap_ring) {
+    if (rs.snap_row < kQsaRing || rs.snap_row > m || (pos0 + rs.snap_row) % kQsaRing)
+      throw std::invalid_argument("qsa_rows: a snapshot's ring takes 16+ rows of the call before a position that is a multiple of 16");
+    traced(QsaStage::prep, ring_at(q, rs.snap_row, w.idx.n, rs.yi, rs.snap_ring));
+  }
+  if (rs.kv_only) return e;
   // the batch's scratch: its rows of the per-row buffers, the shared per-batch ones
   auto batch_of = [&](int b) {
     QsaScratch u = v;
@@ -1764,7 +1789,11 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   if (whole) {
     QsaScratch u = batch_of(0);  // the call's rows of q / sel / sel_n
     u.pend = rs.pend, u.pair = rs.pair, u.pair_parity = rs.pair_parity;
-    e.attn = traced(QsaStage::attention, attn_kv(q, s, m, c, all, u, kQsaSplitPfTiles));
+    if (xmx)  // the integer-XMX form of the split (qsa_pf_xmx.cpp): the same states to the pair
+      e.attn = traced(QsaStage::attention, qsa_attn_pf_xmx_split(q, m, s.kv_side(), c, all.rec, all.stride, all.seg_rows, u.q, u.sel, u.sel_n, u.pend,
+                                                                 u.pair, u.pair_parity));
+    else
+      e.attn = traced(QsaStage::attention, attn_kv(q, s, m, c, all, u, kQsaSplitPfTiles));
   }
   // the split: one combine of the pair's states over the call's rows
   if (split) e.merge = traced(QsaStage::attention, pair_combine(q, s, m, w.qkv.n, rs.y, rs.pend, rs.pair, rs.pair_parity, rs.attn));

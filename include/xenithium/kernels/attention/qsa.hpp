@@ -203,6 +203,8 @@ inline constexpr int kQsaPfXmxGroup = 8;  // the q heads per kv head the xmx ker
 inline constexpr int kQsaPfXmxQcodeBytes = 3 * kQsaDim * kQsaPfXmxGroup + 64;  // 6,208
 // The xmx kernel serves this card's shape: int8-v4 KV, 8 q heads per kv head, no split by tokens.
 bool qsa_pf_xmx_fits(const QsaShape &s);
+// ... or the split by tokens' form: int8 K and V, two cards per kv head, 12 q heads per kv head (Flash-Next on four cards).
+bool qsa_pf_xmx_split_fits(const QsaShape &s);
 // Bytes of xmx_qcodes for `rows` rows on this card.
 size_t qsa_pf_xmx_qcode_bytes(const QsaShape &s, int rows);
 
@@ -345,6 +347,11 @@ struct QsaRowsScratch {
   uint8_t *xmx_qcodes = nullptr;
   PfA8 a8;                       // set = the qkv and o GEMMs run W8A8 (pf_dense.hpp; idx stays bf16)
   QsaTrace *trace = nullptr;     // prefill profiling: every launch's event by stage (stage_trace.hpp); null = none
+  // A snapshot inside the call (the prefix cache): the raw-key ring a call ending after the call's first snap_row rows
+  // leaves also goes to snap_ring ([kQsaRing][kQsaIdxDim], the sequence ring's layout: position % kQsaRing). snap_row in
+  // [kQsaRing, m], at a position that is a multiple of kQsaRing.
+  int snap_row = -1;
+  qsa_bf16 *snap_ring = nullptr;
   // The indexer by owner rows. With `between` set and sel_hi > sel_lo,
   // score + select run for the call's rows [sel_lo, sel_hi) only (sel_lo a multiple of kQsaRows; every row's selection is
   // the same bits whichever rows share its batch: the select is an exact top-k), then `between` (the caller sends this
@@ -357,6 +364,9 @@ struct QsaRowsScratch {
   float *pend = nullptr;  // [rows_max][hq][kQsaPairWords]
   QsaPairMail pair{};
   int pair_parity = 0;
+  // the rows' K / V, compressed keys and indexer ring only (projections + prep): no score, select, attention, output or
+  // sum (the wire is not touched). A later call over rows after these reads them as any call's.
+  bool kv_only = false;
 };
 QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const qsa_bf16 *x, const QsaWeights &w, const QsaCache &c, const qsa_bf16 *rope,
                    const int32_t *words, int word_stride, int64_t pos0, const QsaScratch &sc, const QsaRowsScratch &rs, const PairRowsWire *wire,

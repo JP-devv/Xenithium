@@ -15,7 +15,8 @@ constexpr Choice kEmuCardChoices[] = {{"off", "off (the real cards)"}, {"b65", "
     {"b60", "Arc Pro B60 (20 cores, 24 GB)"}, {"b50", "Arc Pro B50 (16 cores, 16 GB)"}};
 constexpr Choice kLaunchProfileChoices[] = {{"auto", "auto (from the card)"}, {"b70", "Arc Pro B70 (32 cores)"}, {"b65", "Arc Pro B65 (20 cores)"},
     {"b60", "Arc Pro B60 (20 cores)"}, {"b50", "Arc Pro B50 (16 cores)"}};
-constexpr Choice kQ38TpChoices[] = {{"2", "TP2 (cards 0 and 1)"}, {"4", "TP4 (cards 0-3)"}, {"1", "TP1 (one card)"}};
+constexpr Choice kQ38TpChoices[] = {
+    {"2", "TP2 (cards 0 and 1)"}, {"4", "TP4 (cards 0-3)"}, {"5", "TP5 (cards 0-4: attention on 0-3, experts / mixers / head on all five)"}, {"1", "TP1 (one card)"}};
 constexpr Choice kQ38CardChoices[] = {{"0"}, {"1"}};
 constexpr Choice kKvPoolTokensChoices[] = {{"auto", "auto (sized for the model)"}};
 constexpr std::string_view kKvPoolTokensWords[] = {"auto"};
@@ -114,16 +115,20 @@ constexpr Setting kEntries[] = {
          "Unlike `XEN_EMU_CARD` it hides no memory, so a model that needs a B70's memory runs with a smaller card's shapes. A card with more "
          "cores than the card runs with is refused. The load log's `profile:` line names what was chosen."},
     {.key = "XEN_Q38_TP", .flag = "--tp", .label = "Cards (tensor parallel)", .group = Group::capacity, .kind = Kind::choice,
-     .bounds = {.choices = kQ38TpChoices}, .bind = bind<&serve::Options::tp>(), .value_hint = "1|2|4", .needs = {Capability::moe_runtime_cards},
+     .bounds = {.choices = kQ38TpChoices}, .bind = bind<&serve::Options::tp>(), .value_hint = "1|2|4|5", .needs = {Capability::moe_runtime_cards},
      .moves_memory = true, .file = FileScope::model,
      .brief = "qwen38: how many cards it runs on (kept apart from qwen35's setting).\n"
          "\n"
          "`2`  cards 0 and 1\n"
          "`4`  cards 0-3, every matrix and expert in quarters\n"
+         "`5`  cards 0-4: attention on cards 0-3 as with 4; experts, mixers and heads in fifths on all five\n"
          "`1`  one card (`XEN_Q38_CARD`), every expert whole on it\n"
          "\n"
          "Gives (4): + decode speed, + prompt reading speed, + KV pool: every expert fits in VRAM.\n"
          "Takes (4): - all four cards. No CPU expert path (nothing is cold).\n"
+         "Gives (5): + decode speed, + prompt reading speed and + KV pool over 4 (the fifth card takes a fifth of every expert off the four "
+         "that hold the KV); docs/qwen38-flash-next/five-cards.md has the measurements.\n"
+         "Takes (5): - all five cards. No CPU expert path, no block drafter (DFlash), no steering, no calibration; the KV split by tokens.\n"
          "Gives (1): + a free card for a second server.\n"
          "Takes (1): - decode and prompt reading speed (far fewer experts fit in VRAM), - KV pool.\n"
          "Note: each card count keeps its own settings in `models/<id>.tp<N>.env`. Changing this loads that file; `s` saves into it."},

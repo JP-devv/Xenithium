@@ -56,9 +56,15 @@ struct PickWire {
   uint32_t *error = nullptr;
   uint64_t wait_cycles = rt::wait_bound_cycles(1000);  // >= 1 s
   uint32_t *peer2_inbox = nullptr;  // four cards: card ^ 2's inbox (null = two cards)
+  // five cards: card 4 is card 0's satellite. sat 1 (card 0): card 4's key (region 2) joins before the hops, the max goes
+  // to sat_inbox (card 4's, region 3) after them; sat 2 (card 4): its key to sat_inbox (card 0's, region 2), the max from
+  // its own region 3. The max of five keys on every card (a max: any order, the same key).
+  uint32_t *sat_inbox = nullptr;
+  int sat = 0;
 };
 inline constexpr size_t kPickWireWords = 2 * kPickMaxRows * 2;
 inline constexpr size_t kPickWireWords4 = 2 * kPickWireWords;  // four cards: a region per hop
+inline constexpr size_t kPickWireWords5 = 4 * kPickWireWords;  // five cards: + card 4's key, + the max back to it
 
 // logits fp32 [rows][ld]; tokens int32 [rows] (global indices). wire null = one card.
 // Returns the merge launch; chunks_event (optional) receives the first launch's event.
@@ -108,7 +114,9 @@ sycl::event head_select_tiles(sycl::queue &q, const float *logits, int ld, int r
 // token, so for k <= T the k best of the union of both cards' candidates are the row's k best. Returns the gather;
 // select_event (optional) receives the selection's last launch.
 sycl::event head_cand_tiles(sycl::queue &q, const float *logits, int ld, int rows, int n, int T, void *scratch, int32_t *tiles, float *vals,
-                            sycl::event *select_event = nullptr);
+                            sycl::event *select_event = nullptr, int32_t *tiles_copy = nullptr);
+// tiles_copy (optional): the gather also stores each tile's id there ([rows][P x T], as tiles): with vals and tiles_copy in
+// host USM memory the candidates need no copy back.
 
 // ---- host reference --------------------------------------------------------------------------
 // head_select_tiles' set for one row: the T tiles with the largest fp32 maxima (ties to the lowest tile), ascending (per part).

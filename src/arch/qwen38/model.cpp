@@ -17,6 +17,8 @@
 #include <tuple>
 
 #include "xenithium/util/env.hpp"
+#include <utility>
+#include <source_location>
 #include "xenithium/kernels/comm/wire.hpp"
 #include "xenithium/kernels/residual/hc.hpp"
 #include "xenithium/kernels/head/logprob.hpp"
@@ -38,6 +40,12 @@
 namespace xenithium::arch::qwen38 {
 
 namespace k = xenithium::kernels;
+namespace {
+void alloc_note(int c, size_t bytes, const std::source_location &at) {
+  static const int on = util::env_int_or("XEN_VRAM_TRACE", 0);
+  if (on >= 2 && c == 0 && bytes >= (8u << 20)) std::fprintf(stderr, "alloc-trace card 0: %8.1f MiB at model.cpp:%u\n", bytes / 1048576.0, at.line());
+}
+}  // namespace
 using bf16 = sycl::ext::oneapi::bfloat16;
 
 std::vector<double> vram_free_per_card(const l0::Loader &loader, const Fabric &fab, int cards) {
@@ -170,13 +178,16 @@ bool gdn_qkvz_int8(const Config &cfg, const ModelOptions &opt) {
 
 DensePlan dense_plan_of(const model::Checkpoint &ck, const model::Arch &arch, const ModelOptions &opt, int cards) {
   model::DeployParams p;
-  p.cards = cards;
+  p.cards = attn_cards(cards);  // TP5: the plan at four cards, its attention kept there (DenseSpec::cards), the rest on all five
   p.context = slot_capacity(opt);
   p.kv_shard = opt.kv_split == k::QsaKvSplit::tokens ? model::DeployParams::KvShard::tokens : model::DeployParams::KvShard::heads;
   p.kv_bytes = opt.kv == k::QsaKv::bf16 ? 2 : 1;
   p.kv_v4 = k::qsa_kv_v4(opt.kv);
   DensePlan out{.specs = arch.dense_plan(ck, p)};
   auto &plan = out.specs;
+  if (cards > kAttnCardsMax)
+    for (auto &sp : plan)
+      if (sp.comp == model::Component::attention || sp.comp == model::Component::linear_attention) sp.cards = kAttnCardsMax;
   out.bf16_overrides = to_bf16(plan, opt.bf16_tensors);
   if (opt.gdn_w4 & (kGdnW4Qkvz | kGdnW4Out))  // GDN projections from the directory's int4 GPTQ tensors (xenithium-bake gdn4-calib)
     for (auto &sp : plan) {
@@ -215,8 +226,11 @@ DensePlan dense_plan_of(const model::Checkpoint &ck, const model::Arch &arch, co
   return out;
 }
 
-DensePlan mtp_dense_plan_of(const model::Checkpoint &ck, const ModelOptions &opt, bool kv_by_tokens) {
+DensePlan mtp_dense_plan_of(const model::Checkpoint &ck, const ModelOptions &opt, bool kv_by_tokens, int cards) {
   DensePlan out{.specs = mtp_dense_plan(ck, kv_by_tokens)};
+  if (const int na = attn_cards(cards); cards > na)  // TP5: the drafter's attention on the target's attention cards
+    for (auto &sp : out.specs)
+      if (sp.name.find(".self_attn.") != std::string::npos) sp.cards = na;
   out.bf16_overrides = to_bf16(out.specs, opt.mtp_bf16_tensors);  // the calibration targets' BF16 drafter
   return out;
 }
@@ -224,30 +238,33 @@ DensePlan mtp_dense_plan_of(const model::Checkpoint &ck, const ModelOptions &opt
 Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, const ModelOptions &opt)
     : loader_(&loader), fab_(fab), opt_(opt), ck_(model::Checkpoint::open(dir)) {
   const auto t_all = std::chrono::steady_clock::now();
-  if (fab.size() != 1 && fab.size() != 2 && fab.size() != static_cast<size_t>(kMaxCards))
-    throw std::runtime_error("qwen38 model: runs on one card (TP1), two (TP2 + EP2) or four (TP4)");
-  nc_ = static_cast<int>(fab.size());  // TP1, TP2 or TP4
+  if (fab.size() != 1 && fab.size() != 2 && fab.size() != 4 && fab.size() != 5)
+    throw std::runtime_error("qwen38 model: runs on one card (TP1), two (TP2 + EP2), four (TP4) or five (TP5: attention on four)");
+  nc_ = static_cast<int>(fab.size());  // TP1, TP2, TP4 or TP5
+  na_ = attn_cards(nc_);
   if (nc_ == 1 && !opt.moe_tp) throw std::invalid_argument("qwen38 model: TP1 needs the expert TP layout (every expert whole on the card)");
-  if (nc_ == 4 && !opt.moe_tp) throw std::invalid_argument("qwen38 model: TP4 needs the expert TP layout (every expert in quarters; there is no EP4)");
+  if (nc_ >= 4 && !opt.moe_tp) throw std::invalid_argument("qwen38 model: TP4 needs the expert TP layout (every expert in quarters; there is no EP4)");
   if (nc_ != 2 && opt.calib) throw std::invalid_argument("qwen38 model: calibration runs at TP2");
-  if (opt.kv_split == k::QsaKvSplit::tokens && nc_ != kMaxCards)
+  if (opt.kv_split == k::QsaKvSplit::tokens && na_ != kAttnCardsMax)
     throw std::invalid_argument("qwen38 model: the KV split by tokens needs four cards (TP4: the two cards of a kv head split its tokens)");
   const auto mc = model::ModelConfig::load(dir);
   const auto arch = model::open_arch(mc);
   cfg_ = Config::parse(mc);
   if (const auto why = experts_option_conflict(cfg_, opt, nc_)) throw std::invalid_argument("qwen38 model: " + *why);
+  if (nc_ == 5 && (!opt.dflash_dir.empty() || !opt.steering.empty() || opt.moe_cpu.mode != "off" || opt.calib || opt.kv_split != k::QsaKvSplit::tokens))
+    throw std::invalid_argument("qwen38 model: TP5 runs with the KV split by tokens, without DFlash, steering, the MoE CPU path or calibration");
   cap_ = slot_capacity(opt);
   // with the DFlash drafter a sequence's segment carries up to 8 rows (the 7 drafts' verify): the GDN
   // pending logs hold 8 rows, its 8-row core runs the segments of more than 4 rows or accepts
   seg_rows_max_ = seg_rows_max_of(opt);
   if (cap_ > k::kQsaMaxTokens) throw std::runtime_error("qwen38 model: context above the select limit (1,048,576)");
   // 17-64 slots on four cards (opt-in: more streams in one step)
-  if (opt.slots < 1 || opt.slots > (nc_ == k::kWireCardsMax ? k::kMaxSegs : k::kSegs16))
-    throw std::invalid_argument("qwen38 model: slots 1.." + std::to_string(nc_ == k::kWireCardsMax ? k::kMaxSegs : k::kSegs16) + " (" + std::to_string(nc_) + " cards)");
+  if (opt.slots < 1 || opt.slots > (nc_ >= k::kWireCardsMax ? k::kMaxSegs : k::kSegs16))
+    throw std::invalid_argument("qwen38 model: slots 1.." + std::to_string(nc_ >= k::kWireCardsMax ? k::kMaxSegs : k::kSegs16) + " (" + std::to_string(nc_) + " cards)");
   if (opt.step_rows_cap != 0 && opt.step_rows_cap != k::kStepRows32 && opt.step_rows_cap != k::kStepRows64 && opt.step_rows_cap != k::kMaxRows)
     throw std::invalid_argument("qwen38 model: step_rows_cap 0, 32, 64 or 128, got " + std::to_string(opt.step_rows_cap));
   step_cap_ = step_capacity(opt);
-  if (step_cap_ > k::kStepRows32 && nc_ != k::kWireCardsMax)
+  if (step_cap_ > k::kStepRows32 && nc_ < k::kWireCardsMax)
     throw std::invalid_argument("qwen38 model: steps above 32 rows need four cards (their rows run by owner)");
   const size_t NS = static_cast<size_t>(opt.slots);
   seqs_.resize(NS);
@@ -266,6 +283,17 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     }
   }
 
+  auto vram_trace = [&](const char *stage) {
+    if (util::env_int_or("XEN_VRAM_TRACE", 0) == 0 || opt.calib) return;
+    for (int c = 0; c < nc_; ++c) fab.compute(c).wait();
+    const std::vector<double> f = vram_free_per_card(loader, fab, nc_);
+    std::string line = std::string("vram-trace ") + stage + ": free GiB";
+    for (double v : f) line += " " + std::to_string(v / 1073741824.0).substr(0, 6);
+    line += " | allocated GiB";
+    for (int c = 0; c < nc_; ++c) line += " " + std::to_string(fab.allocated(static_cast<size_t>(c)) / 1073741824.0).substr(0, 6);
+    std::fprintf(stderr, "%s\n", line.c_str());
+  };
+  vram_trace("start");
   // ---- non-expert weights ----
   DensePlan dense_plan = dense_plan_of(ck_, *arch, opt, nc_);
   ls_.bf16_overrides = dense_plan.bf16_overrides;
@@ -290,15 +318,17 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   }
   dense_->load(ck_, plan, opt.threads);
   ls_.dense_s = dense_->stats().total_s;
+  vram_trace("dense");
   head_ = std::make_unique<Head>(fab, *dense_, cfg_, buf_rows(), opt.head_rescore);
+  vram_trace("head");
   cands_ = std::make_unique<HeadCands>(fab, head_->vocab_per_card(), buf_rows());  // before any VRAM fit
   hs_ = HcSet::from(*dense_, cfg_, nc_);
   ms_ = MoeSet::from(*dense_, cfg_, nc_, opt.moe_tp);
   ms_.shape = model_moe_shape(cfg_, opt, nc_);  // the options' numerics, the scratch by the largest step
   if (step_cap_ > k::kStepRows32 && (ms_.shape.rot || ms_.shape.a8 || !opt.moe_tp || opt.moe_cpu.mode != "off"))
     throw std::invalid_argument("qwen38 model: steps above 32 rows run the W4A16 experts tensor-parallel, without rotation and without the CPU path");
-  gs_ = GdnSet::from(*dense_, cfg_, nc_);
-  qs_ = QsaSet::from(*dense_, cfg_, nc_, opt.kv, opt.kv_split);
+  gs_ = GdnSet::from(*dense_, cfg_, na_);  // (TP5: on cards 0-3)
+  qs_ = QsaSet::from(*dense_, cfg_, na_, opt.kv, opt.kv_split);
   qsa_ord_.assign(static_cast<size_t>(cfg_.layers), -1);
   for (size_t i = 0; i < qs_.layers.size(); ++i) qsa_ord_[static_cast<size_t>(qs_.layers[i])] = static_cast<int>(i);
   ps_ = PleSet::from(*dense_, cfg_, nc_);
@@ -330,6 +360,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   pf_ple_ = static_cast<uint16_t *>(fab.alloc_host(static_cast<size_t>(opt.prefill_chunk + 4) * ps_.shape.emb * 2));
   std::memset(pf_ple_, 0, static_cast<size_t>(opt.prefill_chunk + 4) * ps_.shape.emb * 2);
 
+  vram_trace("before states");
   // ---- states, caches, scratch, wires ----
   const int H = cfg_.hidden, L = cfg_.layers;
   const ModelDims dims = model_dims(cfg_, opt, nc_);  // every buffer's size (runtime_vram.hpp; the memory plan's too)
@@ -359,8 +390,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     auto card = std::make_unique<Card>();
     Card &K = *card;
     auto &q = fab.compute(c);
-    auto dev = [&](size_t bytes) {
+    auto dev = [&](size_t bytes, std::source_location at = std::source_location::current()) {
       bytes = floored(bytes, kBufFloorBytes);
+      alloc_note(c, bytes, at);
       void *ptr = fab.alloc(c, bytes);
       q.memset(ptr, 0, bytes);
       K.mem.push_back(ptr);
@@ -383,6 +415,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       K.mem.push_back(K.pw.inbox);
     }
     K.pw.error = static_cast<uint32_t *>(dev(z.wire_error));
+    if (c >= na_) K.zero = static_cast<float *>(dev(z.zero));  // (dev zeroes it; nothing writes it)
     K.lp = static_cast<float *>(dev(z.lp));
     // MoE
     K.msc.logits = static_cast<float *>(dev(z.moe_logits));
@@ -412,6 +445,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     K.gsc.y = static_cast<float *>(dev(z.gdn_y));
     K.gst.resize(static_cast<size_t>(L));
     for (int l : gs_.layers) {
+      if (c >= na_) break;  // TP5's fifth card: no GDN, no states
       k::GdnState &st = K.gst[static_cast<size_t>(l)];
       st.slot_S = z.gdn_slot_S;
       st.slot_win = z.gdn_slot_win;
@@ -436,8 +470,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     K.qc.resize(static_cast<size_t>(L));
     for (int l : qs_.layers) {
       k::QsaCache &cc = K.qc[static_cast<size_t>(l)];
-      cc.ring = static_cast<bf16 *>(dev(z.qsa_ring));
-      if (z.qsa_tkc > 0)  // a tree step's per-row compressed keys (DFlash trees)
+      if (c < na_) cc.ring = static_cast<bf16 *>(dev(z.qsa_ring));  // (TP5's fifth card: no QSA)
+      if (z.qsa_tkc > 0 && c < na_)  // a tree step's per-row compressed keys (DFlash trees)
         cc.tkc = static_cast<bf16 *>(dev(z.qsa_tkc));
       cc.pages = kv_table_[c];
       cc.max_tokens = static_cast<int>(cap_);
@@ -478,6 +512,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     {
       const PrefillBytes pz = prefill_bytes(cfg_, opt, dims, c);
       const int R = pz.rows;
+      pf_hc_rows_ = pz.hc_rows;
       for (int i = 0; i < PrefillBytes::kStateBuffers; ++i) {
         K.pf.res[i] = static_cast<bf16 *>(dev(pz.res));
         K.pf.lora[i] = static_cast<float *>(dev(pz.lora));
@@ -487,6 +522,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       K.pf.xm = static_cast<bf16 *>(dev(pz.act));
       K.pf.ym = static_cast<bf16 *>(dev(pz.act));
       K.pf.ids = static_cast<int32_t *>(dev(pz.ids));
+      if (nc_ > na_) K.pf.zero = static_cast<float *>(dev(pz.zero));  // TP5: rows x hidden fp32 zeros (the silent source's slot)
       calib_tmp_[c] = static_cast<float *>(dev(pz.calib_tmp));
       K.pf.words = static_cast<int32_t *>(dev(pz.words));
       K.pf.lane_words = static_cast<int32_t *>(dev(pz.lane_words));
@@ -538,7 +574,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
           K.pf.lp_xt = static_cast<float *>(dev(pz.lp_xt));
           K.pf.lp_rec = static_cast<float *>(dev(pz.lp_rec));
         }
-        K.pf.mw.rows_max = R;
+        K.pf.mw.rows_max = pz.wire_rows;
         if (nc_ > 1) {
           K.pf.mw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(c, pz.moe_inbox));
           K.mem.push_back(K.pf.mw.inbox);
@@ -565,7 +601,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         g.o = static_cast<bf16 *>(dev(pz.gdn_o));
         g.y = static_cast<bf16 *>(dev(pz.gdn_o));
         g.partial = static_cast<float *>(dev(pz.gdn_partial));
-        K.pf.pw.rows_max = R;
+        K.pf.pw.rows_max = pz.wire_rows;
         K.pf.pw.n_max = H;
         if (nc_ > 1) {
           K.pf.pw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(c, pz.pair_inbox));
@@ -573,6 +609,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         }
         K.pf.pw.error = K.pw.error;
         K.pf.pw.bf16 = opt.prefill_wire_bf16;
+        K.pf.pw.half = opt.prefill_wire_bf16 && pf_wire_half(nc_ > na_);
         if (nc_ > 1) {  // TP1 has no split sum; TP4: a quarter per card
           // the split sum: the other cards' parts of a chunk's partial, and the flag lines
           K.pf.split.rows_max = R;
@@ -594,6 +631,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
           K.pf.split.error = K.pw.error;
           if (opt.prefill_wire_bf16) {  // the bf16 wire's stage (the peer's rows converted before the copy)
             K.pf.split.bf16 = true;
+            K.pf.split.half = pf_wire_half(nc_ > na_);
             K.pf.split.stage = static_cast<bf16 *>(dev(pz.split_stage));
           }
           {
@@ -645,6 +683,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         pr.emb = static_cast<bf16 *>(dev(pz.ple_emb));
         pr.kv = static_cast<float *>(dev(pz.ple_kv));
         pr.gated = static_cast<bf16 *>(dev(pz.ple_gated));
+        pr.rows_kv = pz.ple_rows_kv;
         pr.x = static_cast<bf16 *>(dev(pz.ple_x));
       }
     }
@@ -666,7 +705,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       k::moe_rows_wire_init(fab.compute(c), ms_.shape_of(c), K.pf.mw.rows_max, K.pf.mw.inbox).wait();
     }
   }
-  if (nc_ == kMaxCards) {  // the split sums' four cards: every card's recv and flags
+  if (nc_ >= k::kWireCardsMax) {  // the split sums' four / five cards: every card's recv and flags
     for (int c = 0; c < nc_; ++c)
       for (int d = 0; d < nc_; ++d) {
         cards_[static_cast<size_t>(c)]->pf.split.recv_of[d] = cards_[static_cast<size_t>(d)]->pf.split.recv;
@@ -678,7 +717,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   for (int c = 0; c < nc_ && nc_ > 1; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
     auto &q = fab.compute(c);
-    auto zeroed = [&](size_t bytes) {
+    auto zeroed = [&](size_t bytes, std::source_location at = std::source_location::current()) {
+      alloc_note(c, bytes, at);
       void *ptr = fab.alloc(static_cast<size_t>(c), bytes);
       q.memset(ptr, 0, bytes);
       K.mem.push_back(ptr);
@@ -701,6 +741,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       s.flags = static_cast<uint32_t *>(fab.alloc_mailbox(c, pz.sel_flags));
       K.mem.push_back(s.flags);
       q.memset(s.flags, 0, pz.sel_flags);
+      if (nc_ > na_) s.cards = na_;  // TP5: QSA's cards share the selection
     }
     q.wait();
   }
@@ -711,7 +752,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         s.peer_recv = cards_[static_cast<size_t>(1 - c)]->pf.lane[j].recv;
         s.peer_flags = cards_[static_cast<size_t>(1 - c)]->pf.lane[j].flags;
       }
-      for (int d = 0; d < nc_ && nc_ == kMaxCards; ++d) {
+      for (int d = 0; d < nc_ && nc_ >= k::kWireCardsMax; ++d) {
         s.recv_of[d] = cards_[static_cast<size_t>(d)]->pf.lane[j].recv;
         s.flags_of[d] = cards_[static_cast<size_t>(d)]->pf.lane[j].flags;
       }
@@ -721,10 +762,11 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     for (int j = 0; j < kPfLanesMax; ++j) {
       k::PairSplit &s = cards_[static_cast<size_t>(c)]->pf.sel[j];
       if (nc_ == 2) s.peer_flags = cards_[static_cast<size_t>(1 - c)]->pf.sel[j].flags;
-      for (int d = 0; d < nc_ && nc_ == kMaxCards; ++d) s.flags_of[d] = cards_[static_cast<size_t>(d)]->pf.sel[j].flags;
+      for (int d = 0; d < nc_ && nc_ >= k::kWireCardsMax; ++d) s.flags_of[d] = cards_[static_cast<size_t>(d)]->pf.sel[j].flags;
     }
-  if (nc_ == kMaxCards) {  // the four-card wires (TP4): every card's inbox in each, by the host
+  if (nc_ >= k::kWireCardsMax) {  // the four- / five-card wires (TP4, TP5): every card's inbox in each, by the host
     k::WireQuad dq, mq, rq, mrq;  // decode pair / decode MoE / rows pair / rows MoE inboxes
+    dq.cards = mq.cards = rq.cards = mrq.cards = nc_;
     for (int c = 0; c < nc_; ++c) {
       const Card &K = *cards_[static_cast<size_t>(c)];
       dq.inbox[c] = K.pw.inbox, mq.inbox[c] = K.mw.inbox, rq.inbox[c] = K.pf.pw.inbox, mrq.inbox[c] = K.pf.mw.inbox;
@@ -733,7 +775,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       Card &K = *cards_[static_cast<size_t>(c)];
       K.pw.quad = dq, K.mw.quad = mq, K.pf.pw.quad = rq;
       K.pw.quad.card = K.mw.quad.card = K.pf.pw.quad.card = c;
-      if (K.qsc.pair.inbox) {  // the KV split by tokens: the pair's mailboxes (card ^ 1)
+      // TP5: the attention sums' wire (the target's and the drafter's): card 4 adds zeros on every use (XEN_DEC_SILENT4=0: it sends them)
+      if (nc_ > na_ && util::env_int_or("XEN_DEC_SILENT4", 1) != 0) K.pw.quad.silent = nc_ - 1;
+      if (K.qsc.pair.inbox && c < na_) {  // the KV split by tokens: the pair's mailboxes (card ^ 1)
         K.qsc.pair.peer_inbox = cards_[static_cast<size_t>(c ^ 1)]->qsc.pair.inbox;
         K.pf.qsa.pair.peer_inbox = cards_[static_cast<size_t>(c ^ 1)]->pf.qsa.pair.inbox;
       }
@@ -750,6 +794,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   }
   pf_gdn_owner_init();
   pf_ready_peer_targets();  // after every prefill buffer (pf_gdn_owner_init's too)
+  vram_trace("states");
   // ---- the MTP drafter: before the placement (its weights, experts and KV come out of the VRAM
   // the target's hot experts would get) ----
   // both drafters only with the step count that hands the steps to the MTP layer
@@ -804,11 +849,16 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     for (int c = 0; c < nc_; ++c) {
       snap_stage_[c] = fab.alloc(c, floored(snap_bytes(c), kPageFloorBytes));
       cards_[static_cast<size_t>(c)]->mem.push_back(snap_stage_[c]);
+      if (snap_inside_on(opt, nc_)) {  // the in-call capture (prefix.cpp)
+        cap_buf_[c] = fab.alloc(c, floored(snap_bytes(c), kPageFloorBytes));
+        cards_[static_cast<size_t>(c)]->mem.push_back(cap_buf_[c]);
+      }
       fork_pages_[c] = static_cast<int32_t *>(fab.alloc(c, floored(fork_pages_bytes(dims), kPageFloorBytes)));
       cards_[static_cast<size_t>(c)]->mem.push_back(fork_pages_[c]);
     }
   }
 
+  vram_trace("drafters");
   // ---- the KV pool's pages: after everything but the routed experts, so an auto pool (kv_pool_fill) takes the VRAM
   // every expert leaves ----
   // Blobs per card: EP = the card's experts; TP = its 1/2 of every expert (half the bytes each).
@@ -825,6 +875,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     if (pool.keeps_graph_room) warm_up_keep_gib = 0;
   }
 
+  vram_trace("kv pool");
   // ---- calibration mode: one layer's TP blobs per card, filled by the caller ----
   if (opt.calib) {
     if (!opt.moe_tp) throw std::invalid_argument("qwen38 model: calib needs moe_tp");
@@ -966,6 +1017,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     }
   }
   experts_->load(ck_, so);
+  vram_trace("experts");
   ls_.experts_s = experts_->stats().total_s;
   if (snap_cap_ > 0)  // the snapshots come on first use: cut them to the host RAM the cold experts left
   {
@@ -1024,6 +1076,26 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   exchange_setup(opt, so.rank);
   xstats_setup(opt);
   dsprof_ = util::env_flag("XEN_DEC_PROFILE");
+  // default (four cards and more): the mixers' up GEMMs beside the sums (single stream: up + mix 0.90 -> 0.58 ms a step)
+  dec_pf_ = util::env_int_or("XEN_DEC_PF", nc_ >= k::kWireCardsMax ? 6 : 0);
+  dec_pf_head_mb_ = util::env_int_or("XEN_DEC_PF_HEAD_MB", 3);
+  dec_pf_items_ = static_cast<uint32_t>(util::env_int_or("XEN_DEC_PF_ITEMS", 32));  // (128: the sums slower)
+  dec_pf_delay_ = static_cast<uint32_t>(util::env_int_or("XEN_DEC_PF_DELAY", 0));
+  // XEN_C4_ROUTE: the fifth card routes first (it stages its MLP mixer and router in L2 while the four others attend)
+  // and sends the router's logits; the attention cards take them in place of their router GEMM (4-row-shape steps)
+  c4_route_ = nc_ == k::kCardsMax && na_ == nc_ - 1 && na_ == 4 && c4_route_env(nc_) && !ms_.shape_of(0).a8 && !cpu_on_;
+  if (c4_route_) {
+    lg_n_ = ms_.w[0][0].router.n;
+    const size_t words = 2ull * k::kMoeLogitsRows * static_cast<size_t>(lg_n_);
+    for (int c = 0; c < na_; ++c) {
+      auto *inbox = static_cast<uint32_t *>(fab_.alloc_mailbox(static_cast<size_t>(c), words * sizeof(uint32_t)));  // (DecodeBytes::lg_inbox)
+      cards_[static_cast<size_t>(c)]->mem.push_back(inbox);
+      fab_.compute(c).fill(inbox, k::kMoeMailEmpty, words).wait();
+      lg_inbox_[c] = inbox;
+    }
+    std::fprintf(stderr, "decode: the fifth card routes first and sends the router's logits (XEN_C4_ROUTE; steps of up to %d rows)\n", k::kMoeLogitsRows);
+  }
+  if (nc_ >= k::kWireCardsMax && util::env_int_or("XEN_PF_THREADS", 1) != 0) pf_pool_ = std::make_unique<util::CardPool>(nc_);
   if (dsprof_)
     for (int c = 0; c < nc_; ++c) {
       dec_stamps_[c] = static_cast<uint64_t *>(fab.alloc(static_cast<size_t>(c), kDecStampWords * 8));
@@ -1106,7 +1178,7 @@ void Model::begin_sequence() {
   Seq &sq = seqs_[static_cast<size_t>(slot_)];
   if (sq.pending) throw std::logic_error("qwen38 model: begin_sequence while a verify waits for its commit");
   const size_t s = static_cast<size_t>(slot_);
-  for (int c = 0; c < nc_; ++c) {
+  for (int c = 0; c < na_; ++c) {  // (TP5's fifth card holds no GDN state)
     auto &q = fab_.compute(c);
     const Card &K = *cards_[static_cast<size_t>(c)];
     for (int l : gs_.layers) {
@@ -1149,7 +1221,7 @@ void Model::pf_stage_alloc(int c, const ColdBytes &z) {
 void Model::pf_gdn_owner_init() {
   if (!pf_gdn_owner_on(cfg_, opt_, nc_)) return;
   for (int l : gs_.layers)
-    for (int c = 0; c < nc_; ++c)
+    for (int c = 0; c < na_; ++c)
       if (gs_.w[c][l].qkvz4.w || gs_.w[c][l].qkvz.kind != k::DenseKind::i8)  // (an int4 qkvz reads bf16 x)
         throw std::logic_error("qwen38 model: layer " + std::to_string(l) + "'s GDN qkvz did not load as int8, against gdn_qkvz_int8");
   const GdnOwnerBytes z = gdn_owner_bytes(model_dims(cfg_, opt_, nc_));
@@ -1157,7 +1229,8 @@ void Model::pf_gdn_owner_init() {
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
     auto &q = fab_.compute(c);
-    auto zeroed = [&](size_t bytes) {
+    auto zeroed = [&](size_t bytes, std::source_location at = std::source_location::current()) {
+      alloc_note(c, bytes, at);
       void *p = fab_.alloc(static_cast<size_t>(c), bytes);
       q.memset(p, 0, bytes);
       K.mem.push_back(p);
@@ -1170,7 +1243,7 @@ void Model::pf_gdn_owner_init() {
     for (int l : gs_.layers) {
       auto *w = static_cast<bf16 *>(fab_.alloc(static_cast<size_t>(c), z.ab_weights));
       K.mem.push_back(w);
-      for (int s = 0; s < nc_; ++s) {  // card s's a | b, copied on card s's queue
+      for (int s = 0; s < na_; ++s) {  // card s's a | b, copied on card s's queue (the GDN cards')
         const k::GdnWeights &from = gs_.w[s][l];
         auto &cq = fab_.compute(s);
         cq.memcpy(w + (2 * s) * head, from.a, head * sizeof(bf16));
@@ -1220,6 +1293,10 @@ void Model::lend_setup(const ModelOptions &opt, const std::vector<double> *rank)
   ls_.kv_lend = "off";
   if (!opt.kv_lend) return;
   auto refuse = [&](const std::string &why) { ls_.kv_lend = "off (" + why + ")"; };
+  if (nc_ > na_) {
+    refuse("TP5: the fifth card holds no pages");
+    return;
+  }
   if (!kvp_.shared()) return refuse("needs the shared KV pool");
   if (opt.kv_pool_scramble) return refuse("the pool is scrambled");
   if (!opt.moe_tp || !experts_) return refuse("needs the expert TP layout");
@@ -1439,7 +1516,7 @@ memory::PoolAfterExpertsPages Model::kv_pool_pages_for(const std::vector<double>
   const double graphs_gib = pool_fill_keep_gib(cap_) + drafter_warm_up_gib(opt_);
   const double graphs_bytes = graphs_gib * kGiB;
   int64_t beside_experts = all, beside_graphs = all;
-  for (int c = 0; c < nc_; ++c) {
+  for (int c = 0; c < na_; ++c) {  // the cards that hold pages (TP5: the four attention cards)
     const double page = static_cast<double>(kv_page_bytes(c));
     const double left = vram_free[static_cast<size_t>(c)] - (opt_.reserve_gib + ls_.onednn_gib) * kGiB - expert_bytes;
     beside_experts = std::min<int64_t>(beside_experts, left > 0 ? static_cast<int64_t>(left / page) : 0);
@@ -1479,13 +1556,15 @@ void Model::kv_pool_alloc(int pool_pages) {
       cc.tree_row0 = area ? static_cast<int>(PP * s.hkv() * s.page_tokens()) : -1;
     };
     Card &K = *cards_[static_cast<size_t>(c)];
-    for (int l : qs_.layers) pages(K.qc[static_cast<size_t>(l)], qs_.shape_of(c), K.mem);
-    if (mtp_) {
-      const auto ms = mtp_shape(qs_, opt_.mtp_kv, c);
-      pages(mtp_->cards[static_cast<size_t>(c)].qc, ms, mtp_->mem);
-      if (c == 0) ls_.mtp_vram += PP * qsa_page_bytes(ms);
+    if (c < na_) {  // TP5's fifth card runs no attention: no pages (13 GiB a card at the auto pool)
+      for (int l : qs_.layers) pages(K.qc[static_cast<size_t>(l)], qs_.shape_of(c), K.mem);
+      if (mtp_) {
+        const auto ms = mtp_shape(qs_, opt_.mtp_kv, c);
+        pages(mtp_->cards[static_cast<size_t>(c)].qc, ms, mtp_->mem);
+        if (c == 0) ls_.mtp_vram += PP * qsa_page_bytes(ms);
+      }
     }
-    kv_bytes_[c] = PP * kv_page_bytes(c);
+    kv_bytes_[c] = c < na_ ? PP * kv_page_bytes(c) : 0;
     q.memcpy(kv_table_[c], kvp_.table().data(), kvp_.table().size() * 4);
     q.wait();
   }
@@ -1605,7 +1684,7 @@ void Model::commit_batch(const std::vector<int> &n, const std::vector<const int 
       k::QsaMove mv;
       mv.n = n[i];
       for (int x = 0; x < n[i]; ++x) mv.from[x] = paths[i][x];
-      k::qsa_kv_move(q, qs_.shape_of(c), qc.data(), static_cast<int>(qc.size()), run_slots_[i], static_cast<int>(p0[i]), row0[i], mv);
+      if (c < na_) k::qsa_kv_move(q, qs_.shape_of(c), qc.data(), static_cast<int>(qc.size()), run_slots_[i], static_cast<int>(p0[i]), row0[i], mv);
       k::ple_move(q, ps_.shape, K.ple_st, run_slots_[i], static_cast<int>(p0[i]), paths[i], n[i]);  // a leading chain: nothing
     }
   }
@@ -1621,6 +1700,20 @@ void Model::commit_batch(const std::vector<int> &n, const std::vector<const int 
 }
 
 void Model::verify_batch(const std::vector<SeqRows> &segs) {
+  static const bool drain_first = util::env_flag("XEN_STEP_DRAIN");
+  if (drain_first) {
+    static double sum[65] = {};
+    static int cnt[65] = {};
+    const auto td = std::chrono::steady_clock::now();
+    for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
+    const size_t k = std::min<size_t>(segs.size(), 64);
+    sum[k] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td).count();
+    if (++cnt[k] == 256) {
+      std::fprintf(stderr, "verify-drain (%zu seq): %.3f ms of queued work before the step\n", k, sum[k] / 256);
+      sum[k] = 0, cnt[k] = 0;
+    }
+  }
+  const auto t_entry = std::chrono::steady_clock::now();
   const int ns = static_cast<int>(segs.size());
   if (ns < 1 || ns > k::kMaxSegs) throw std::invalid_argument("qwen38 model: 1..64 segments per step");
   const int sr = segs[0].rows;
@@ -1741,6 +1834,9 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
     run_graph(rows, sk, need);
   else
     submit_step(rows, sk, static_cast<int>(need));
+  // the sampling candidates of these rows, queued behind the step (cands_ahead: logits_cands(rows, T) follows)
+  if (const int T = std::exchange(cands_ahead_T_, 0); T > 0 && cands_ && !profiling_)
+    cands_->queue(per_card([&](int c) -> const float * { return head_->card(c).logits; }), rows, T);
   const auto t2 = std::chrono::steady_clock::now();
   {  // the rows while the step runs; published even when the read fails (the step then ends, the error follows)
     std::exception_ptr err;
@@ -1767,6 +1863,21 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   if (gdn_cap_rows_ > 0) gdn_cap_deliver();
   t_.submit = std::chrono::duration<double, std::milli>(t2 - t1).count();
   t_.wait = since_ms(t2);
+  {
+    static const bool hs = util::env_flag("XEN_STEP_HOST");
+    if (hs && ns <= 64) {
+      static double a[65][5] = {};
+      static int n[65] = {};
+      double *A = a[ns];
+      A[0] += std::chrono::duration<double, std::milli>(t1 - t_entry).count(), A[1] += t_.submit, A[2] += t_.ple_read, A[3] += t_.wait, A[4] += rows;
+      if (++n[ns] == 256) {
+        std::fprintf(stderr, "verify-host (%d seq, rows %.1f): ids %.3f, graph submit %.3f, rows read %.3f, submit -> done %.3f ms\n", ns, A[4] / 256, A[0] / 256,
+                     A[1] / 256, A[2] / 256, A[3] / 256);
+        std::fill(A, A + 5, 0.0);
+        n[ns] = 0;
+      }
+    }
+  }
   const HitsShare share(*this);  // one copy of the reads histogram for every tick below
   if (rec_ && rec_->due()) save_ranking();  // once a period, the step done (a ~0.1 MB copy + the file)
   exchange_tick();  // the live expert exchange's next stage (between steps: nothing reads a blob now)
@@ -1842,6 +1953,7 @@ void Model::dec_owner_init() {
   auto mailboxes = [&](size_t bytes) {
     const size_t words = bytes / sizeof(uint32_t);
     k::OwnerMail mail;
+    mail.cards = nc_;
     for (int c = 0; c < nc_; ++c) {
       auto *inbox = static_cast<uint32_t *>(fab_.alloc_mailbox(static_cast<size_t>(c), bytes));
       cards_[static_cast<size_t>(c)]->mem.push_back(inbox);
@@ -1853,7 +1965,11 @@ void Model::dec_owner_init() {
   const k::OwnerMail attn_sum = mailboxes(z.sum_inbox), moe_sum = mailboxes(z.sum_inbox);
   const k::OwnerMail xa = mailboxes(z.hidden_share_inbox), xm = mailboxes(z.hidden_share_inbox), out = mailboxes(z.hidden_share_inbox),
                      feat = mailboxes(z.hidden_share_inbox), res = mailboxes(z.res_share_inbox),
-                     sel = mailboxes(z.sel_share_inbox);  // sel rows as bf16 pairs
+                     sel = [&] {  // sel rows as bf16 pairs; QSA's cards only (TP5: four)
+                       k::OwnerMail m = mailboxes(z.sel_share_inbox);
+                       m.cards = na_;
+                       return m;
+                     }();
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
     auto on_card = [&](k::OwnerMail mail) {
@@ -1861,6 +1977,8 @@ void Model::dec_owner_init() {
       return mail;
     };
     auto share = [&](const k::OwnerMail &mail) { return k::OwnerShare{on_card(mail), K.pw.error, K.pw.wait_cycles}; };
+    // XEN_DEC_WIRE16 (default on), five cards: the decode sums' 16-bit operands (kernels' PairWire::half16), on every wire alike
+    K.pw.half16 = K.mw.half16 = nc_ > na_ && util::env_int_or("XEN_DEC_WIRE16", 1) != 0;
     K.own.pw = K.pw;
     K.own.pw.owner = on_card(attn_sum);
     K.own.mw = K.mw;
@@ -1869,18 +1987,20 @@ void Model::dec_owner_init() {
   }
   // The copy path (kernels::OwnerFlags; steps of kOwnerCopyMinRows rows and more): per use every card's flag lines
   // (mailbox memory) and its count line, zeroed.
-  auto zeroed = [&](int c, size_t bytes, bool mailbox = false) {
+  auto zeroed = [&](int c, size_t bytes, bool mailbox = false, std::source_location at = std::source_location::current()) {
     bytes = floored(bytes, kPageFloorBytes);
+    alloc_note(c, bytes, at);
     void *p = mailbox ? fab_.alloc_mailbox(static_cast<size_t>(c), bytes) : fab_.alloc(static_cast<size_t>(c), bytes);
     cards_[static_cast<size_t>(c)]->mem.push_back(p);
     fab_.compute(c).memset(p, 0, bytes).wait();
     return p;
   };
   auto flags = [&]() {
-    std::array<k::OwnerFlags, k::kWireCardsMax> fl{};
-    std::array<uint32_t *, k::kWireCardsMax> lines{};
+    std::array<k::OwnerFlags, k::kCardsMax> fl{};
+    std::array<uint32_t *, k::kCardsMax> lines{};
     for (int c = 0; c < nc_; ++c) lines[static_cast<size_t>(c)] = static_cast<uint32_t *>(zeroed(c, z.copy_flags, true));
     for (int c = 0; c < nc_; ++c) {
+      fl[static_cast<size_t>(c)].cards = nc_;
       fl[static_cast<size_t>(c)].lines = lines;
       fl[static_cast<size_t>(c)].count = static_cast<uint32_t *>(zeroed(c, z.copy_count));
     }
@@ -1905,9 +2025,9 @@ void Model::dec_owner_init() {
   }
   // The owner sums: every card's receive buffer of the use; the MoE's also takes its rows' fp32 sums (MoeScratch::acc).
   auto sum_copy = [&]() {
-    std::array<k::OwnerSumCopy, k::kWireCardsMax> cp{};
+    std::array<k::OwnerSumCopy, k::kCardsMax> cp{};
     const auto fl = flags();
-    std::array<float *, k::kWireCardsMax> recv{};
+    std::array<float *, k::kCardsMax> recv{};
     for (int c = 0; c < nc_; ++c) recv[static_cast<size_t>(c)] = static_cast<float *>(zeroed(c, z.sum_recv));
     for (int c = 0; c < nc_; ++c) cp[static_cast<size_t>(c)].recv = recv, cp[static_cast<size_t>(c)].flags = fl[static_cast<size_t>(c)];
     return cp;
@@ -1932,10 +2052,17 @@ void Model::dec_owner_init() {
 
 k::HcEvents Model::dec_mixer(int c, int rows, const DecMixer &m) {
   auto &q = fab_.compute(c);
+  k::HcScratch hsc = head_->scratch(c);
+  static const bool pf_test = util::env_flag("XEN_DEC_PF_TEST");  // diagnostic: the mixer's weights into L2 first (serial)
+  if (pf_test) {
+    k::l2_prefetch(q, m.weights->down.w, m.weights->down.bytes());
+    k::l2_prefetch(q, m.weights->up.w, m.weights->up.bytes());
+  }
+  hsc.stamps = dec_inner_stamps(c, kMarkHc, kHcStamped);
   if (!dec_by_owner(rows))
-    return k::hc_mixer(q, hs_.shape, rows, head_->state(c), m.block, *m.weights, head_->scratch(c), m.out, k::HcPath::three, opt_.hc_dec_down_ksplit,
+    return k::hc_mixer(q, hs_.shape, rows, head_->state(c), m.block, *m.weights, hsc, m.out, k::HcPath::three, opt_.hc_dec_down_ksplit,
                        opt_.hc_dec_up_ksplit);
-  k::HcEvents e = k::hc_mixer_at(q, hs_.shape, k::owner_rows(c, rows), head_->state(c), m.block, *m.weights, head_->scratch(c), m.out);
+  k::HcEvents e = k::hc_mixer_at(q, hs_.shape, k::owner_rows(c, rows, nc_), head_->state(c), m.block, *m.weights, hsc, m.out);
   // the copy path's buffers: every card's xa, or every card's xm
   const bool xa = m.out == cards_[static_cast<size_t>(c)]->xa;
   const k::OwnerShare share = share_into(*m.share, nc_, [&](int d) { return xa ? cards_[static_cast<size_t>(d)]->xa : cards_[static_cast<size_t>(d)]->xm; });
@@ -1947,7 +2074,7 @@ sycl::event Model::dec_ple_combine(int c, int rows, const bf16 *block) {
   auto &q = fab_.compute(c);
   auto &st = head_->state(c);
   if (!dec_by_owner(rows)) return k::hc_combine(q, hs_.shape, rows, st, block);
-  k::hc_combine_at(q, hs_.shape, k::owner_rows(c, rows), st, block);
+  k::hc_combine_at(q, hs_.shape, k::owner_rows(c, rows, nc_), st, block);
   // the combine flipped this card's residual buffer; every card's flips in the same order, so a peer's buffer of the
   // same index is the one its own combine leaves current
   const int cur = st.cur;
@@ -1970,7 +2097,7 @@ void Model::dec_feature(int c, int rows, int feature) {
   // The card's own rows of the whole mean into ya (free until this layer's GDN / QSA sum), shared, then the card's
   // columns of every row (the prefill's rows by owner do the same: pf_lane_mixers). Features alternate the parity.
   const int H = cfg_.hidden;
-  const k::RowRange own = k::owner_rows(c, rows);
+  const k::RowRange own = k::owner_rows(c, rows, nc_);
   k::df_mean_cols(q, own.rows(), res + static_cast<size_t>(own.lo) * hs_.shape.width(), hs_.shape.streams, H, 0, K.ya + static_cast<size_t>(own.lo) * H, H, 0, H);
   k::owner_share(q, rows, H, K.ya, share_into(K.own.feat, nc_, [&](int d) { return cards_[static_cast<size_t>(d)]->ya; }), feature);
   dflash_->capture(c, q, feature, K.ya, rows, dflash_->step_features(c));
@@ -2023,6 +2150,7 @@ void Model::gdn_cap_deliver() {
 }
 
 void Model::submit_step(int rows, int seg_key, int bound) {
+  if (cands_) cands_->drop();  // the head's rows are written again: a selection queued on the last ones is stale
   const int L = cfg_.layers, per = ms_.shape.per_card();
   const int seg_rows = seg_key_code(seg_key);  // the key's rows per segment (or seg_het)
   // and its GDN accept bound; 1 with p1
@@ -2080,7 +2208,31 @@ void Model::submit_step(int rows, int seg_key, int bound) {
       if (dflash_ && df_feat_at_[static_cast<size_t>(l)] >= 0)  // a drafter feature (the mixer combined the block)
         dec_feature(c, rows, df_feat_at_[static_cast<size_t>(l)]);
       const k::PairWire *pair_wire = by_owner ? &K.own.pw : wire_of(K.pw);
-      if (cfg_.full_attention[l]) {
+      k::PairWire pw_pf;  // XEN_DEC_PF & 2: the layer's MLP mixer's up GEMM and router beside the attention sum
+      if ((dec_pf_ & 2) && pair_wire && !pair_wire->copy.on()) {
+        pw_pf = *pair_wire;
+        pw_pf.pf.items = dec_pf_items_, pw_pf.pf.delay = dec_pf_delay_;
+        if (dec_pf_ & 32) pw_pf.pf.add(hs_.mlp[c][l].down.w, hs_.mlp[c][l].down.bytes());  // (experiment)
+        pw_pf.pf.add(hs_.mlp[c][l].up.w, hs_.mlp[c][l].up.bytes());
+        if (dec_pf_ & 16) pw_pf.pf.add(ms_.w[c][l].router.w, ms_.w[c][l].router.bytes());  // (no faster from L2: latency-bound)
+        pair_wire = &pw_pf;
+      }
+      // XEN_C4_ROUTE: the fifth card's attention-sum launch waits for most of the attention: it stages the layer's MLP
+      // mixer (down, up) and router in its L2 there (the steps whose loads go through L2: 1-8 rows, kernels::DenseL2)
+      if (c4_route_ && c >= na_ && rows <= 2 * k::kMoeLogitsRows && pair_wire && !pair_wire->copy.on()) {
+        pw_pf = *pair_wire;
+        pw_pf.pf = k::L2Pf{};
+        pw_pf.pf.items = dec_pf_items_, pw_pf.pf.delay = 0;
+        pw_pf.pf.add(hs_.mlp[c][l].down.w, hs_.mlp[c][l].down.bytes());
+        pw_pf.pf.add(hs_.mlp[c][l].up.w, hs_.mlp[c][l].up.bytes());
+        pw_pf.pf.add(ms_.w[c][l].router.w, ms_.w[c][l].router.bytes());
+        pair_wire = &pw_pf;
+      }
+      if (c >= na_) {  // TP5's fifth card: no attention, a zero partial into the layer's sum (+ 0: the four cards' bits)
+        const auto e = k::pair_reduce(q, rows, cfg_.hidden, K.zero, pair_wire, pair_parity_, K.ya);
+        mark(c, cfg_.full_attention[l] ? StepProfile::qsa : StepProfile::gdn, e, e);
+        dec_stamp(c, cfg_.full_attention[l] ? StepProfile::qsa : StepProfile::gdn);
+      } else if (cfg_.full_attention[l]) {
         k::QsaStep qst{K.seg, bound, k::kSegRec, seg_rows};
         qst.tree = tree;
         qst.every = bound <= kDecEveryBound;  // the first bound bucket selects every block
@@ -2089,7 +2241,7 @@ void Model::submit_step(int rows, int seg_key, int bound) {
         // from kDecSelOwnerFrom tokens of step bound each owner scores and selects its own rows and shares their
         // selection (the same bits as every card selecting every row)
         if (by_owner && bound >= kDecSelOwnerFrom) {
-          const k::RowRange own = k::owner_rows(c, rows);
+          const k::RowRange own = k::owner_rows(c, rows, na_);  // (QSA's cards)
           qsc.sel_lo = own.lo, qsc.sel_hi = own.hi;
           qsc.sel_share = &K.own.sel;
           qsc.sel_parity = pair_parity_;
@@ -2103,7 +2255,11 @@ void Model::submit_step(int rows, int seg_key, int bound) {
         g.accept_max = accept_max;
         g.commit = gdn_commit;
         g.tree = gdn_tree, g.tree_S = K.tree_S;
-        const auto e = k::gdn_decode(q, gs_.shape_of(c), rows, K.xa, gs_.w[c][l], g, step_parity_, K.gsc, pair_wire, pair_parity_, K.ya,
+        k::GdnScratch gsc = K.gsc;
+        gsc.stamps = dec_inner_stamps(c, kMarkGdn, kGdnStamped);
+        gsc.pf_core.items = dec_pf_items_;
+        if (dec_pf_ & 1) gsc.pf_core.add(gs_.w[c][l].out.w, gs_.w[c][l].out.bytes());  // the out projection beside the core
+        const auto e = k::gdn_decode(q, gs_.shape_of(c), rows, K.xa, gs_.w[c][l], g, step_parity_, gsc, pair_wire, pair_parity_, K.ya,
                                      opt_.gdn_dec_qkvz_ksplit, opt_.gdn_dec_out_ksplit);
         mark(c, StepProfile::gdn, e.qkvz, e.reduce);
         dec_stamp(c, StepProfile::gdn);
@@ -2124,6 +2280,23 @@ void Model::submit_step(int rows, int seg_key, int bound) {
       if (c == 0 && hits_) sc.hits = hits_ + static_cast<size_t>(l) * cfg_.experts;  // the ranking's reads
       if (cpu_on_) w.cold = K.cold + static_cast<size_t>(l) * per;  // the CPU path picks among the cold
       sc.stamps = dec_inner_stamps(c, kMarkMoe, kMoeStamped);  // the layer's split
+      if ((dec_pf_ & 4) && l + 1 < L) {  // the next layer's attention mixer's up GEMM beside the combine and its sum
+        sc.pf.items = dec_pf_items_, sc.pf.delay = dec_pf_delay_;
+        if (dec_pf_ & 32) sc.pf.add(hs_.attn[c][l + 1].down.w, hs_.attn[c][l + 1].down.bytes());  // (experiment)
+        sc.pf.add(hs_.attn[c][l + 1].up.w, hs_.attn[c][l + 1].up.bytes());
+        // & 8: and the head of the next layer's first projection (its first kDecPfHeadBytes)
+        if ((dec_pf_ & 8) && c < na_) {
+          const k::DenseWeights &nx = cfg_.full_attention[l + 1] ? qs_.w[c][l + 1].qkv : gs_.w[c][l + 1].qkvz;
+          sc.pf.add(nx.w, std::min<size_t>(nx.bytes(), static_cast<size_t>(dec_pf_head_mb_) << 20));
+        }
+      }
+      if (c4_route_ && rows <= k::kMoeLogitsRows && !by_owner) {  // the fifth card's logits to the attention cards
+        const size_t par = static_cast<size_t>(moe_parity_ & 1) * k::kMoeLogitsRows * static_cast<size_t>(lg_n_);
+        if (c >= na_)
+          for (int d = 0; d < na_; ++d) sc.lg_put[d] = lg_inbox_[d] + par;
+        else
+          sc.lg_take = lg_inbox_[c] + par;
+      }
       const auto me = k::moe_decode(q, ms_.shape_of(c), rows, K.xm, w, sc, by_owner ? &K.own.mw : wire_of(K.mw), moe_parity_, K.ym, opt_.moe_gu_ksplit, opt_.moe_dn_ksplit,
                                     cpu_on_ ? &cpu_link_[c] : nullptr);
       mark(c, StepProfile::moe, me.router, me.combine);
@@ -2289,19 +2462,35 @@ void Model::record_step_graph(int rows, int seg_rows, int64_t bound) {
       st.lcur = start_hc[static_cast<size_t>(c)].lcur;
       st.lora_ld = start_hc[static_cast<size_t>(c)].lora_ld;
     }
+    const double rec_sub_ms = since_ms(t0);
     try {
-      for (int c = 0; c < nc_; ++c) e.exec.push_back(g[static_cast<size_t>(c)].finalize());
+      e.exec = finalize_cards(g);
     } catch (const std::exception &x) {  // the host state is the start's again: the caller may retry or run eagerly
       throw GraphRecordError(std::string("qwen38 model: step graph finalize: ") + x.what());
     }
     graphs_->map.emplace(key, std::move(e));
+    if (static const int glk = util::env_int_or("XEN_GRAPH_LOG", 0); glk >= 2)
+      std::fprintf(stderr, "graph-key step rows %d seg %d sp %d pp %d mp %d bound %lld\n", rows, seg_rows, sp, pp, mp, static_cast<long long>(bound));
     t_.record = since_ms(t0);
+    if (static const bool glog2 = util::env_flag("XEN_GRAPH_LOG"); glog2) {
+      static double a_sub = 0, a_fin = 0, a_rows = 0;
+      static int a_n = 0;
+      a_sub += rec_sub_ms, a_fin += t_.record - rec_sub_ms, a_rows += rows;
+      if (++a_n % 8 == 0) {
+        std::fprintf(stderr, "graph-log: last 8 step graphs (%.0f rows each): launches recorded in %.1f ms, finalize %.1f ms each\n", a_rows / 8, a_sub / 8, a_fin / 8);
+        a_sub = a_fin = a_rows = 0;
+      }
+    }
     ++graphs_n_;
     graphs_ms_ += t_.record;
+    if (static const bool glog = util::env_flag("XEN_GRAPH_LOG"); glog && graphs_n_ % 16 == 0)
+      std::fprintf(stderr, "graph-log: step graphs recorded %d in %.0f ms, drafter %d in %.0f ms; alive %d, evicted %lld, keep %d\n", graphs_n_, graphs_ms_,
+                   mtp_graphs_recorded(), mtp_graph_record_ms(), graphs_alive(), static_cast<long long>(graphs_evicted_), graph_keep_);
   }
 }
 
 void Model::run_graph(int rows, int seg_rows, int64_t need) {
+  if (cands_) cands_->drop();  // as submit_step
   if (!graphs_) graphs_ = std::make_unique<Graphs>();
   const int64_t bound = bound_bucket(need);
   const auto key = std::make_tuple(rows, seg_rows, step_parity_, pair_parity_, moe_parity_, bound);
@@ -2517,17 +2706,45 @@ void Model::dec_finish() {
     for (int p = 0; p < StepProfile::kParts; ++p) dp_.launches[c][p] = dec_pend_.launches[c][p];
   if (dp_.steps >= 512) {  // a server prints its totals every 512 replayed steps (the probe resets per pass, before this)
     const DecProfile d = dec_profile();
-    std::string line = "decode stamps (512 replayed steps, ms per step, card 0 / 1):";
-    char b[96];
+    const int cl = nc_ > 2 ? nc_ - 1 : 1;  // the last card (TP5: the fifth, which runs no attention)
+    std::string line = "decode stamps (512 replayed steps, ms per step, card 0 / 1 / " + std::to_string(cl) + "):";
+    char b[128];
     for (int p = 0; p < StepProfile::kParts; ++p) {
-      std::snprintf(b, sizeof b, " %s %.3f / %.3f;", StepProfile::name(p), d.ms[0][p] / d.steps, d.ms[1][p] / d.steps);
+      std::snprintf(b, sizeof b, " %s %.3f / %.3f / %.3f;", StepProfile::name(p), d.ms[0][p] / d.steps, d.ms[1][p] / d.steps, d.ms[cl][p] / d.steps);
       line += b;
     }
-    std::snprintf(b, sizeof b, " span %.3f / %.3f", d.span[0] / d.steps, d.span[1] / d.steps);
+    std::snprintf(b, sizeof b, " span %.3f / %.3f / %.3f", d.span[0] / d.steps, d.span[1] / d.steps, d.span[cl] / d.steps);
     std::fprintf(stderr, "%s%s\n", line.c_str(), b);
+    line = "decode launches (last step, card 0 / " + std::to_string(cl) + "):";
+    for (int p = 0; p < StepProfile::kParts; ++p) {
+      std::snprintf(b, sizeof b, " %s %d / %d;", StepProfile::name(p), dp_.launches[0][p], dp_.launches[cl][p]);
+      line += b;
+    }
+    std::fprintf(stderr, "%s\n", line.c_str());
     line = "decode stamps, QSA stages (ms per step, card 0 / 1):";
     for (int st = 0; st < static_cast<int>(k::QsaStage::kCount); ++st) {
       std::snprintf(b, sizeof b, " %s %.3f / %.3f;", k::qsa_stage_name(static_cast<k::QsaStage>(st)), d.qsa[0][st] / d.steps, d.qsa[1][st] / d.steps);
+      line += b;
+    }
+    std::fprintf(stderr, "%s\n", line.c_str());
+    line = "decode stamps, MoE stages (ms per step, card 0 / " + std::to_string(cl) + "):";
+    for (int st = 0; st <= kMoeStamped; ++st) {
+      static const char *mn[] = {"router", "route", "gate_up", "down", "combine + all-reduce"};
+      std::snprintf(b, sizeof b, " %s %.3f / %.3f;", mn[st], dp_.moe[0][st] / d.steps, dp_.moe[cl][st] / d.steps);
+      line += b;
+    }
+    std::fprintf(stderr, "%s\n", line.c_str());
+    line = "decode stamps, GDN stages (ms per step, card 0 / 1):";
+    for (int st = 0; st <= kGdnStamped; ++st) {
+      static const char *gn[] = {"qkvz", "core", "out", "sum"};
+      std::snprintf(b, sizeof b, " %s %.3f / %.3f;", gn[st], dp_.gdn[0][st] / d.steps, dp_.gdn[1][st] / d.steps);
+      line += b;
+    }
+    std::fprintf(stderr, "%s\n", line.c_str());
+    line = "decode stamps, HC mixer stages (ms per step, card 0 / " + std::to_string(cl) + "):";
+    for (int st = 0; st <= kHcStamped; ++st) {
+      static const char *hn[] = {"combine + norm", "down", "up + mix (+ share)"};
+      std::snprintf(b, sizeof b, " %s %.3f / %.3f;", hn[st], dp_.hc[0][st] / d.steps, dp_.hc[cl][st] / d.steps);
       line += b;
     }
     std::fprintf(stderr, "%s\n", line.c_str());
@@ -2566,6 +2783,16 @@ void Model::dec_read(const std::vector<std::pair<int, int>> (&marks)[kMaxCards],
         dp_.qsa[c][kMarkQsa - p] += v;
       } else if (p == StepProfile::qsa && prev == kMarkQsaLast) {
         dp_.qsa[c][static_cast<int>(k::QsaStage::out)] += v;
+      } else if (p <= kMarkGdn && p >= kMarkGdnLast) {
+        dp_.ms[c][StepProfile::gdn] += v;
+        dp_.gdn[c][kMarkGdn - p] += v;
+      } else if (p == StepProfile::gdn && prev == kMarkGdnLast) {
+        dp_.gdn[c][kGdnStamped] += v;
+      } else if (p <= kMarkHc && p >= kMarkHcLast) {
+        dp_.ms[c][StepProfile::hc] += v;
+        dp_.hc[c][kMarkHc - p] += v;
+      } else if (p == StepProfile::hc && prev == kMarkHcLast) {
+        dp_.hc[c][kHcStamped] += v;
       }
     }
     dp_.span[c] += ms(0, marks[c].size() - 1);

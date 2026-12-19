@@ -195,8 +195,33 @@ void StepModelAdapter::verify(const std::vector<SpecSeg> &segs) {
     s.push_back({g.slot, g.tokens, g.rows, g.parent});  // a tree's parent rows (DFlash trees)
     vr_.push_back(g.rows);
   }
+  dt_mark(0);
   m_.verify_batch(s);
   vsegs_ = static_cast<int>(segs.size());
+}
+
+// XEN_DRAFT_TIME: 0 at a verify call, 1 at accept's entry, 2 at its return
+void StepModelAdapter::dt_mark(int at) {
+  static const bool on = util::env_flag("XEN_DRAFT_TIME");
+  if (!on) return;
+  using clk = std::chrono::steady_clock;
+  static clk::time_point t[3];
+  static bool have[3] = {};
+  static double sum[3] = {};  // [0] verify -> accept, [1] accept, [2] accept -> next verify
+  static int n = 0;
+  const auto now = clk::now();
+  auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+  if (at == 0 && have[2]) {
+    sum[2] += ms(t[2], now);
+    if (++n % 256 == 0) {
+      std::fprintf(stderr, "adapter: %d steps, %d segments last, last 256: verify -> accept %.3f ms, accept %.3f, accept -> verify %.3f\n", n, vsegs_, sum[0] / 256,
+                   sum[1] / 256, sum[2] / 256);
+      sum[0] = sum[1] = sum[2] = 0;
+    }
+  }
+  if (at == 1 && have[0]) sum[0] += ms(t[0], now);
+  if (at == 2 && have[1]) sum[1] += ms(t[1], now);
+  t[at] = now, have[at] = true;
 }
 
 int StepModelAdapter::pass1_next(const std::vector<SpecAccept> &a, int32_t *nx) const {
@@ -210,7 +235,10 @@ int StepModelAdapter::pass1_next(const std::vector<SpecAccept> &a, int32_t *nx) 
 
 std::vector<std::vector<int32_t>> StepModelAdapter::accept(const std::vector<SpecAccept> &a) {
   if (static_cast<int>(a.size()) != vsegs_) throw std::invalid_argument("qwen38 adapter: one accept per verified segment");
-  return m_.mtp_drafts(vsegs_) ? accept_mtp(a) : accept_dflash(a);
+  dt_mark(1);
+  auto out = m_.mtp_drafts(vsegs_) ? accept_mtp(a) : accept_dflash(a);
+  dt_mark(2);
+  return out;
 }
 
 // Commit, then one DFlash pass: the verified rows into the context, the drafts from each segment's token after its kept
@@ -258,6 +286,13 @@ std::vector<std::vector<int32_t>> StepModelAdapter::accept_mtp(const std::vector
   // position), no picks.
   bool any_depth = false;
   for (int k = 0; k < vsegs_; ++k) any_depth |= a[static_cast<size_t>(k)].depth > 0;
+  {  // the chains after this step: pass 1 sends their passes' segment records with its own (Model::draft_chain_ahead)
+    std::vector<int> ahead;
+    int depth = 0;
+    for (int k = 0; k < vsegs_; ++k)
+      if (const auto &x = a[static_cast<size_t>(k)]; x.depth > 1) ahead.push_back(row0[static_cast<size_t>(k)] + x.n - 1), depth = std::max(depth, std::min(x.depth, kDepth));
+    if (!ahead.empty()) m_.draft_chain_ahead(ahead, depth);
+  }
   m_.draft_pass1(nx, rows, kv_only_ && !any_depth);
   m_.commit_batch(keep);
   std::vector<std::vector<int32_t>> out(static_cast<size_t>(vsegs_));

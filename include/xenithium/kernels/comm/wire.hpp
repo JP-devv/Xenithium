@@ -28,21 +28,34 @@ inline constexpr int kPairRows = kMaxRows;  // rows a decode step can carry (row
 // writes bf16((p0 + p1) + (p2 + p3)), the same bits on all four whatever the rows or the columns per item. An inbox then
 // holds a slot region per hop (its words x kQuadHops, hop 2's region after hop 1's).
 inline constexpr int kWireCardsMax = 4;
+// Five cards (qwen38 TP5). The per-card arrays of the wires hold kCardsMax entries; a wire's `cards` says how many are in
+// use. A five-card WireQuad is the penta sum: cards 0..3 run the quad's two hops and card 4 joins at hop 2 - it stores
+// its partial p4 into cards 0 and 1, which add it to their pair's sum before hop 2, and cards 0 and 2 store their raw
+// pair sums into card 4, which adds them itself. Every card writes bf16(((p0 + p1) + p4) + (p2 + p3)): one hop more
+// than the quad only for the words of card 4, which travel beside the quad's hops (measured at 4 rows: ~11 us against
+// the quad's ~9.5 us, where a direct five-way exchange takes ~14.5 us). Its slot regions: the quad's two, then three
+// (p4 on cards 0 / 1, pair01 and pair23 on card 4).
+inline constexpr int kCardsMax = 5;
 inline constexpr int kQuadHops = 2;
+inline constexpr int kPentaRegions = 5;
 struct WireQuad {
-  int card = -1;                                  // this card in [0, 4); -1 = off (the two-card wire: peer_inbox)
-  std::array<uint32_t *, kWireCardsMax> inbox{};  // every card's inbox, this card's included
+  int card = -1;                                  // this card in [0, cards); -1 = off (the two-card wire: peer_inbox)
+  int cards = kWireCardsMax;                      // 4 (the quad) or 5 (the penta)
+  std::array<uint32_t *, kCardsMax> inbox{};      // every card's inbox, this card's included
+  // The penta's card 4 when its partial is zeros on every use of this wire (TP5's attention sums): it sends none and
+  // cards 0 and 1 add a zero for it (the same add: the same bits). -1 = none.
+  int silent = -1;
   bool on() const { return card >= 0; }
   // on, with this card in range and every card's inbox named (a null peer inbox would fault the device)
   bool complete() const {
-    if (card < 0 || card >= kWireCardsMax) return false;
-    for (const uint32_t *ib : inbox)
-      if (!ib) return false;
+    if ((cards != kWireCardsMax && cards != kCardsMax) || card < 0 || card >= cards) return false;
+    for (int c = 0; c < cards; ++c)
+      if (!inbox[static_cast<size_t>(c)]) return false;
     return true;
   }
 };
-// The slot regions an inbox needs for `cards` cards (1 or 2: one; 4: one per hop).
-inline constexpr int wire_hops(int cards) { return cards == kWireCardsMax ? kQuadHops : 1; }
+// The slot regions an inbox needs for `cards` cards (1 or 2: one; 4: one per hop; 5: the penta's).
+inline constexpr int wire_hops(int cards) { return cards == kCardsMax ? kPentaRegions : cards == kWireCardsMax ? kQuadHops : 1; }
 
 // ---- a decode step's rows by owner (four cards) --------------------------------------------
 // Work that is the same on every card (qwen38's residual mixers) runs each row of a step on one card,
@@ -57,18 +70,20 @@ inline constexpr int wire_hops(int cards) { return cards == kWireCardsMax ? kQua
 //                input) into every other card's inbox slot [parity][row]; the others take them into the same rows of
 //                their own buffer.
 // The rows of a `rows`-row step card `card` owns (rows.hpp RowRange), and the card that owns row r (inverse of each other).
-constexpr RowRange owner_rows(int card, int rows) { return {rows * card / kWireCardsMax, rows * (card + 1) / kWireCardsMax}; }
-constexpr int row_owner(int r, int rows) { return (kWireCardsMax * r + kWireCardsMax - 1) / rows; }
+// (`cards` 5 on five cards: card c owns rows [rows c / 5, rows (c + 1) / 5).)
+constexpr RowRange owner_rows(int card, int rows, int cards = kWireCardsMax) { return {rows * card / cards, rows * (card + 1) / cards}; }
+constexpr int row_owner(int r, int rows, int cards = kWireCardsMax) { return (cards * r + cards - 1) / rows; }
 // One use's mailbox on every card (a sum's, or one shared buffer's): each use needs its own, because a slot holds one
 // pending message. Off by default (card -1).
 struct OwnerMail {
-  int card = -1;                                  // this card in [0, 4)
-  std::array<uint32_t *, kWireCardsMax> inbox{};  // every card's inbox for this use, this card's included
+  int card = -1;                                  // this card in [0, cards)
+  int cards = kWireCardsMax;                      // 4 or 5 (the owners; five cards sum ((p0 + p1) + p4) + (p2 + p3), as the penta)
+  std::array<uint32_t *, kCardsMax> inbox{};      // every card's inbox for this use, this card's included
   bool on() const { return card >= 0; }
   bool complete() const {  // on, this card in range, every inbox named (a null peer inbox would fault the device)
-    if (card < 0 || card >= kWireCardsMax) return false;
-    for (const uint32_t *ib : inbox)
-      if (!ib) return false;
+    if ((cards != kWireCardsMax && cards != kCardsMax) || card < 0 || card >= cards) return false;
+    for (int c = 0; c < cards; ++c)
+      if (!inbox[static_cast<size_t>(c)]) return false;
     return true;
   }
 };
@@ -85,8 +100,9 @@ struct OwnerMail {
 // there before): a kernel reads them past L1 once - the sum itself, or the share's take launch, which stores them
 // back so every later reader sees them.
 struct OwnerFlags {  // one use's
-  std::array<uint32_t *, kWireCardsMax> lines{};  // every card's flag lines: kOwnerCopyLineBytes of mailbox memory, zeroed once
+  std::array<uint32_t *, kCardsMax> lines{};  // every card's flag lines: kOwnerCopyLineBytes of mailbox memory, zeroed once
   uint32_t *count = nullptr;  // this card: kOwnerCopyCountBytes of device memory, zeroed once (its sends)
+  int cards = kWireCardsMax;
   bool on() const { return count != nullptr; }
 };
 // Measured in the step (sums and shares together): 16 rows +0.2 %, 20 rows -0.3 %, 24 rows -0.7 %, 28 rows -1.2 %, 64
@@ -94,13 +110,13 @@ struct OwnerFlags {  // one use's
 // copies gain from 12 rows (-0.3 % at 12, -0.8 % at 16, -1.1 % at 20 rows; at 8 rows they lose).
 inline constexpr int kOwnerCopyMinRows = 24;
 inline constexpr int kOwnerShareCopyMinRows = 12;
-inline constexpr size_t kOwnerCopyLineBytes = kWireCardsMax * 64, kOwnerCopyCountBytes = 64;
+inline constexpr size_t kOwnerCopyLineBytes = kCardsMax * 64, kOwnerCopyCountBytes = 64;
 // A share by copies. The owner writes its rows into the same rows of every other card's buffer, so the caller's order
 // must keep a card from writing while a peer still reads the last share: between two shares into one buffer every card
 // finishes an exchange that blocks on every peer after that peer's readers of it (the owner sum of the module that
 // reads the buffer). Off by default.
 struct OwnerCopy {
-  std::array<sycl::ext::oneapi::bfloat16 *, kWireCardsMax> buf{};  // this call: every card's buffer, this card's included
+  std::array<sycl::ext::oneapi::bfloat16 *, kCardsMax> buf{};  // this call: every card's buffer, this card's included
   OwnerFlags flags{};
   bool on() const { return flags.on(); }
 };
@@ -108,10 +124,34 @@ struct OwnerCopy {
 // region per parity and source card: a card's next sum cannot land where its peer still reads), the owner sums its own
 // rows with the three received ones in the mailbox's order: the same bits. Off by default.
 struct OwnerSumCopy {
-  std::array<float *, kWireCardsMax> recv{};  // every card's receive buffer of this use: owner_sum_copy_elems(n_max) fp32
+  std::array<float *, kCardsMax> recv{};  // every card's receive buffer of this use: owner_sum_copy_elems(n_max) fp32
   OwnerFlags flags{};
   bool on() const { return flags.on(); }
 };
+// L2 prefetch beside a launch: a latency-bound launch (a sum waiting on its peers, a core of few work-groups) runs
+// extra work-groups that prefetch these byte ranges into L2 (the next launches' weights; the B70's L2 holds ~24 MB and
+// reads at ~2.4 TB/s against 0.6 from memory) while its own work-groups wait. Hints only: no result depends on them.
+inline constexpr int kL2PfRanges = 3;
+inline constexpr uint32_t kL2PfItems = 128;  // the prefetch items (threads) a launch adds
+struct L2Pf {
+  const void *p[kL2PfRanges] = {};  // 256-byte aligned
+  uint32_t lines[kL2PfRanges] = {};  // 256-byte lines from p
+  uint32_t items = kL2PfItems;  // the prefetch items the launch adds
+  uint32_t delay = 0;  // GPU timestamp ticks each prefetch item waits before its first prefetch (after the sum's sends)
+  bool on() const { return lines[0] > 0; }
+  // host: a range's whole 256-byte lines (ignored once every range is taken)
+  void add(const void *at, size_t bytes) {
+    if (!at || bytes < 512) return;
+    const uintptr_t a = reinterpret_cast<uintptr_t>(at), a0 = (a + 255) & ~uintptr_t{255};
+    const uint32_t n = static_cast<uint32_t>((a + bytes - a0) / 256);
+    for (int i = 0; i < kL2PfRanges; ++i)
+      if (!lines[i]) {
+        p[i] = reinterpret_cast<const void *>(a0), lines[i] = n;
+        return;
+      }
+  }
+};
+
 struct PairWire {
   uint32_t *inbox = nullptr;       // this card's (peer-written), 2 x 8 x n_max words
   uint32_t *peer_inbox = nullptr;  // the other card's
@@ -126,11 +166,17 @@ struct PairWire {
   // (peer)): 72 bytes per 64 columns against the bf16 wire's 128. Lossy (each partial rounded to 8 bits per
   // 32-column group): opt-in. Both cards must agree. Two cards only (refused with quad).
   bool i8 = false;
+  // Decode, four / five cards: every card's partial takes the value of its IEEE half (clamped to the half range) on
+  // every path - the 1-5-row tree (fp32 words), the owner sums (the halves packed two per word: half the bytes; the
+  // copy path is not taken) - so a row's bits do not depend on the path. A numerics change (11 significant bits per
+  // operand before the fp32 sum). Every card and every wire of a model alike.
+  bool half16 = false;
   WireQuad quad{};  // four cards (inbox / peer_inbox unused)
   // On = the owner sum (above; it rules over quad): out gets this card's own rows only. fp32 partials
   // (bf16 / i8 refused); rows >= 4, so every card owns one. Each inbox: owner_sum_words(n_max), owner_mail_init.
   OwnerMail owner{};
   OwnerSumCopy copy{};  // on (with owner): sums of kOwnerCopyMinRows rows and more go by copies
+  L2Pf pf{};  // pair_reduce (the decode sums, not the copy path): prefetched beside the sum
 };
 // words of one card's inbox for `cards` cards (pair_wire_init fills them)
 size_t pair_wire_words(int n_max, int cards = 2);
@@ -178,6 +224,9 @@ struct PairRowsWire {
   // the bf16 wire (bf16(own) sent packed, bf16(own) + bf16(peer) summed in fp32), as
   // PairWire::bf16; both cards alike
   bool bf16 = false;
+  // With bf16 on a five-card wire: the operands take the half encoding's rounding instead of bf16's (PairSplit::half;
+  // the same bits as the owner sums' rows).
+  bool half = false;
   WireQuad quad{};  // four cards, as PairWire::quad (split stays two-card)
 };
 size_t pair_rows_wire_words(int rows_max, int n_max, int cards = 2);
@@ -204,8 +253,8 @@ inline constexpr int kPairSplitSendMinRows = 128;
 // The consumer takes the peer's rows late (pair_split_finish without its wait) from this many
 // rows; under it its mixer halves cost more than the back copy they hide.
 inline constexpr int kPairSplitDeferMinRows = 256;
-inline constexpr int kPairSplitRecvWord = 0, kPairSplitOutWord = 16;  // flag lines (words) in `flags`
-inline constexpr size_t kPairSplitFlagBytes = 128;
+inline constexpr int kPairSplitRecvWord = 0, kPairSplitOutWord = 32;  // flag lines (words) in `flags` (five cards' recv lines: words 0..19)
+inline constexpr size_t kPairSplitFlagBytes = 256;
 inline constexpr uint32_t kPairSplitSeqs = 4096;  // seq in [1, kPairSplitSeqs): callers wrap (pair_split_next_seq)
 inline uint32_t pair_split_next_seq(uint32_t seq) { return seq % (kPairSplitSeqs - 1) + 1; }
 inline constexpr size_t kPairSplitSeqTabBytes = kPairSplitSeqs * 16;
@@ -213,6 +262,11 @@ sycl::event pair_split_seq_tab_init(sycl::queue &q, uint32_t *tab);
 struct PairSplit {
   float *recv = nullptr;          // this card: pair_split_recv_elems fp32 (written by the peer's copy)
   uint32_t *flags = nullptr;      // this card's mailbox, kPairSplitFlagBytes, zeroed once (peer-written)
+  // A silent source (four / five cards; -1 = none): a card that sends nothing to this sum (TP5's fifth card in the
+  // attention sums: its partial is zero). Its slot reads `zero` (fp32 zeros of at least rows_max x n_max on this card;
+  // a bf16 slot reads its zero bits), its flag line is not waited for; it must not call pair_split_send.
+  int silent = -1;
+  const float *zero = nullptr;
   float *peer_recv = nullptr;     // the other card's recv
   uint32_t *peer_flags = nullptr; // the other card's flags
   uint32_t *error = nullptr;      // device word, 1 after a timed-out wait
@@ -231,14 +285,18 @@ struct PairSplit {
   // bf16 wire (PairWire::bf16). Both cards set it alike; recv then holds bf16.
   bool bf16 = false;
   sycl::ext::oneapi::bfloat16 *stage = nullptr;
+  // With bf16, four / five cards: the 16-bit values on the wire are IEEE halves of the scaled partial (11 significant
+  // bits against bf16's 8; split_sum_esimd.hpp kHalfWireScale), and every operand of the owner's sum is that rounded
+  // value (its own partial too: a row's bits do not depend on its owner). The stage and the recv slots hold halves.
+  bool half = false;
   // cards 4 (TP4): card c owns rows [m c / 4, m (c + 1) / 4); each card copies every other card's rows of
   // its partial into that card's recv (a slot per source card), the owner writes bf16((p0 + p1) + (p2 + p3)) (+ add), the
   // four-card mailbox's order and bits (bf16 wire: each operand bf16), and copies its rows into every other card's out.
   // Flag lines per source card: recv at kPairSplitRecvWord + 4 s, out at kPairSplitOutWord + 4 s. recv_of / flags_of:
   // every card's (by the host); peer_recv / peer_flags unused. stage (bf16): pair_split_stage_elems.
   int cards = 2, card = 0;
-  float *recv_of[kWireCardsMax] = {};
-  uint32_t *flags_of[kWireCardsMax] = {};
+  float *recv_of[kCardsMax] = {};
+  uint32_t *flags_of[kCardsMax] = {};
 };
 size_t pair_split_recv_elems(int rows_max, int n_max, int cards = 2);
 size_t pair_split_stage_elems(int rows_max, int n_max, int cards = 2);  // the bf16 wire's stage
@@ -248,8 +306,8 @@ struct PairSplitAdd {
   const float *scale = nullptr;  // [m]
 };
 struct PairSplitEvents {
-  sycl::event sum[kWireCardsMax], done[kWireCardsMax];  // done: out complete on that card (its later kernels are ordered after)
-  sycl::event copy[kWireCardsMax], recv[kWireCardsMax], back[kWireCardsMax];  // per card: its partial copy, its wait for the peer's, its rows' copy back
+  sycl::event sum[kCardsMax], done[kCardsMax];  // done: out complete on that card (its later kernels are ordered after)
+  sycl::event copy[kCardsMax], recv[kCardsMax], back[kCardsMax];  // per card: its partial copy, its wait for the peer's, its rows' copy back
 };
 // Every card in one call (sp[0].cards of them): q[c], part[c], out[c], sp[c] per card; seq: a number never used before on
 // these flags (pair_split_next_seq from 0, so it differs from the line's last value). add: null, or one per card.
@@ -288,13 +346,16 @@ PairSplitEvents pair_split_finish(sycl::queue *const q[2], sycl::queue *const si
 // exactly as pair_split_finish does, so the sum's other readers find the same rows.
 struct QuadOwnerSum {
   const float *own = nullptr;                           // this card's partial at its first own row (row stride n)
-  const float *slot[kWireCardsMax] = {};                // each source card's recv slot at the same row (bf16 wire: bf16)
+  const float *slot[kCardsMax] = {};                    // each source card's recv slot at the same row (bf16 wire: bf16)
   const uint32_t *recv_flags = nullptr;                 // this card's recv flag lines (one per source card)
   const float *add_p = nullptr, *add_scale = nullptr;  // the shared term at the first own row, or null
   sycl::ext::oneapi::bfloat16 *out = nullptr;          // the sum at the first own row
   int card = 0, rows = 0, n = 0;                        // rows: the card's own rows of the m-row sum
+  int silent = -1;  // a source whose slot reads zeros, its flag line not waited for (PairSplit::silent)
+  int cards = kWireCardsMax;                            // 4, or 5: ((p0 + p1) + p4) + (p2 + p3)
   uint32_t seq = 0;
   bool bf16 = false;
+  bool half = false;  // (with bf16) PairSplit::half
   uint64_t wait_cycles = 0;
   uint32_t *error = nullptr;
   uint64_t *wait_span = nullptr;  // as PairSplit::wait_span: [0, 1] = the wait for the partials
@@ -317,6 +378,7 @@ sycl::event pair_split_wait(sycl::queue &q, const PairSplit &sp, uint32_t seq);
 struct SplitShare {
   void *const *bufs = nullptr;  // every card's buffer, by card: [m] rows of row_bytes each
   size_t row_bytes = 0;
+  int tail = 0;  // > 0: only the last `tail` of the card's own rows of this set go
 };
 // tail > 0: only the last `tail` of the card's own rows go (the rows a neighbour's window reads; every row still flags).
 sycl::event pair_split_share(sycl::queue &q, sycl::queue *side, int card, int m, std::span<const SplitShare> sets, const PairSplit &sp,
@@ -325,6 +387,8 @@ sycl::event pair_split_share(sycl::queue &q, sycl::queue *side, int card, int m,
 // rdtsc; it runs at the GT frequency, so convert with a calibration over a known span) into *at, in
 // order on q. No event or barrier is needed to read it.
 sycl::event stamp(sycl::queue &q, uint64_t *at);
+// The bytes [p, p + bytes) into L2 (prefetch messages; p 256-byte aligned, the tail rounded up to whole 256 bytes).
+sycl::event l2_prefetch(sycl::queue &q, const void *p, size_t bytes);
 // Diagnostic: the GT-clock counter's rate. One work-item reads the counter, spins until it has advanced by `ticks`, and
 // writes [start, end] into at[0..1]; the launch's own event time over end - start is the ns per tick. Both reads are in
 // one hardware thread (stamps from different kernels may run on different cores, whose counters need not agree).

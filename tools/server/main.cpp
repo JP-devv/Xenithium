@@ -256,6 +256,23 @@ int server_main(int argc, char **argv) {
   // device is opened or plan computed (rt/card.hpp); the flag wins over an inherited XEN_EMU_CARD
   setenv("XEN_EMU_CARD", o.emu_card.c_str(), 1);
   setenv("XEN_LAUNCH_PROFILE", o.launch_profile.c_str(), 1);  // the same way (rt/launch_profile.hpp)
+  // The driver's command buffer size (compute-runtime's OverrideCmdListCmdBufferSizeInKb, read with NEOReadDebugKeys):
+  // a recorded graph is a command list per card, and the default first buffer (1 MiB) made every step or drafter graph
+  // hold ~1.2 MiB of VRAM whatever it carried. With 64 KiB buffers (a drafter pass fits one, a step graph chains them)
+  // the same graphs take about 40 % of that, measured with no change in step time: more graphs stay recorded in the
+  // room the KV pool leaves. Set before any device is opened. XEN_L0_CMDBUF_KB=0: the driver's default.
+  if (const int kb = xenithium::util::env_int_or("XEN_L0_CMDBUF_KB", 64); kb > 0 && !xenithium::util::env_set("OverrideCmdListCmdBufferSizeInKb")) {
+    setenv("NEOReadDebugKeys", "1", 0);
+    setenv("OverrideCmdListCmdBufferSizeInKb", std::to_string(kb).c_str(), 1);
+  }
+  // The driver's post-sync write per kernel launch (compute-runtime's EnableWalkerPostSyncSkip): with it a launch that
+  // signals no event programs none. A recorded step is ~780 such launches a card: on qwen38 with five cards a 4-row
+  // verify went 7.42 -> 7.29 ms and a 64-row one 25.9 -> 25.8, with the same bits. Set before any device is opened.
+  // XEN_L0_POSTSYNC_SKIP=0: the driver's default.
+  if (xenithium::util::env_int_or("XEN_L0_POSTSYNC_SKIP", 1) > 0 && !xenithium::util::env_set("EnableWalkerPostSyncSkip")) {
+    setenv("NEOReadDebugKeys", "1", 0);
+    setenv("EnableWalkerPostSyncSkip", "1", 1);
+  }
   core::AdmissionConfig adm;
   core::parse_queue_policy(o.queue_policy, adm.policy);  // one of the catalog's choices (checked at parse)
   adm.aging_s = o.queue_aging_s;

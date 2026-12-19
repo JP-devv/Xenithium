@@ -32,6 +32,10 @@ class HeadCands {
   // wrote them), waits, and fills ids / vals [rows][n] with n = cards x P x T x 16 per row (global ids, bf16-rounded values;
   // card 0's tiles first, ascending; P = kernels::head_select_parts(vpc): 1 under TP2, 2 for TP1's whole vocabulary). Returns n.
   int run(const std::vector<const float *> &logits, int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals);
+  // The same launches and copies submitted without waiting (behind the step that writes the rows): the next run of the
+  // same (rows, T) only waits and unpacks. drop() forgets them (the rows are about to be written again).
+  void queue(const std::vector<const float *> &logits, int rows, int T);
+  void drop() { queued_ = false; }
 
  private:
   Fabric &fab_;
@@ -41,6 +45,9 @@ class HeadCands {
   std::vector<float *> vals_;
   int32_t *host_tiles_ = nullptr;  // pinned [cards][rows][kHeadTilesMax]
   float *host_vals_ = nullptr;     // pinned [cards][rows][kHeadTilesMax][16]
+  bool queued_ = false;            // queue()'s launches are in flight or done for (q_rows_, q_T_)
+  int q_rows_ = 0, q_T_ = 0;
+  std::vector<sycl::event> q_ev_;  // [card] the last copy
 };
 
 }  // namespace xenithium::arch

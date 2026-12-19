@@ -86,6 +86,7 @@ struct HcScratch {
   hc_bf16 *xn = nullptr;  // [4][S * hidden]
   hc_bf16 *s = nullptr;  // unfused path only: [4][lowrank]
   float *gate = nullptr;  // unfused path only: [4][S * hidden]
+  uint64_t *stamps = nullptr;  // XEN_DEC_PROFILE, decode only: stamps after combine + norm (0), down (1)
 };
 enum class HcPath : uint8_t {
   unfused,  // 5 launches: combine+norm, down, silu, up, gate mix (SYCL element-wise)

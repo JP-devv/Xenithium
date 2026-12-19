@@ -444,8 +444,8 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
       return p;
     };
     k::OwnerMail sum_mail, share_mail;
-    std::array<uint32_t *, k::kWireCardsMax> sum_lines{}, share_lines{};
-    std::array<float *, k::kWireCardsMax> recv{};
+    std::array<uint32_t *, k::kCardsMax> sum_lines{}, share_lines{};
+    std::array<float *, k::kCardsMax> recv{};
     for (int c = 0; c < C; ++c) {
       const size_t sc = static_cast<size_t>(c);
       sum_mail.inbox[sc] = static_cast<uint32_t *>(zeroed(c, k::owner_sum_words(H) * 4, true));

@@ -51,18 +51,28 @@ HeadCands::~HeadCands() {
 
 int HeadCands::max_tiles() { return k::kHeadTilesMax; }
 
-int HeadCands::run(const std::vector<const float *> &logits, int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) {
+void HeadCands::queue(const std::vector<const float *> &logits, int rows, int T) {
   const size_t C = fab_.size();
   if (logits.size() != C || rows < 1 || rows > rows_ || T < 1 || T > k::kHeadTilesMax) throw std::invalid_argument("HeadCands::run: shape");
+  queued_ = false;
+  // Each card's selection; its gather stores the values and the tiles' ids straight into the pinned host buffers (the
+  // layout a copy of tiles_ / vals_ had), so nothing is copied back: a copy to host memory waits for its queue to drain.
+  const size_t TM = static_cast<size_t>(k::kHeadTilesMax * k::head_select_parts(vpc_)), R = static_cast<size_t>(rows_);
+  q_ev_.assign(C, sycl::event{});
+  for (size_t c = 0; c < C; ++c)
+    q_ev_[c] = k::head_cand_tiles(fab_.compute(c), logits[c], vpc_, rows, vpc_, T, scratch_[c], tiles_[c], host_vals_ + c * R * TM * 16, nullptr,
+                                  host_tiles_ + c * R * TM);
+  q_rows_ = rows, q_T_ = T;
+  queued_ = true;
+}
+
+int HeadCands::run(const std::vector<const float *> &logits, int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) {
+  if (!queued_ || q_rows_ != rows || q_T_ != T) queue(logits, rows, T);
+  queued_ = false;
+  const size_t C = fab_.size();
   const int PT = k::head_select_parts(vpc_) * T;  // tiles per row and card
   const size_t TM = static_cast<size_t>(k::kHeadTilesMax * k::head_select_parts(vpc_)), R = static_cast<size_t>(rows_);
-  std::vector<sycl::event> ev(C);
-  for (size_t c = 0; c < C; ++c) {
-    sycl::queue &q = fab_.compute(c);
-    k::head_cand_tiles(q, logits[c], vpc_, rows, vpc_, T, scratch_[c], tiles_[c], vals_[c]);
-    q.memcpy(host_tiles_ + c * R * TM, tiles_[c], static_cast<size_t>(rows) * PT * 4);
-    ev[c] = q.memcpy(host_vals_ + c * R * TM * 16, vals_[c], static_cast<size_t>(rows) * PT * 16 * 4);
-  }
+  std::vector<sycl::event> &ev = q_ev_;  // the gathers
   const int n = static_cast<int>(C) * PT * 16;
   ids.resize(static_cast<size_t>(rows) * n);
   vals.resize(ids.size());

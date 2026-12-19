@@ -63,7 +63,7 @@ class StepModelAdapter final : public core::StepModel {
   int prefill_layers() const override { return m_.config().layers; }
   // Four cards: every prompt call while others decode is a whole prefill_chunk call run in parts of whole layers
   // (serve.cpp prefill_part_ms 90), long prompts too, instead of the stall budget's calls.
-  bool prefill_long_parts() const override { return m_.cards() == 4; }
+  bool prefill_long_parts() const override { return m_.cards() >= 4; }
   void prefill_begin(int slot, const int32_t *tokens, int n, int32_t next) override;
   bool prefill_advance(int layers) override { return m_.prefill_advance(layers); }
   void prefill_abort() override { m_.prefill_abort(); }
@@ -192,6 +192,7 @@ class StepModelAdapter final : public core::StepModel {
   void picks(int rows, int32_t *out) override;
   void logits(int rows, std::vector<float> &out) override { m_.logits(rows, out); }
   int cand_tiles() const override { return HeadCands::max_tiles(); }
+  void cands_ahead(int T) override { m_.cands_ahead(T); }
   int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) override { return m_.logits_cands(rows, T, ids, vals); }
   // The shared KV pool (ModelOptions::kv_pool_tokens); 0 with the fixed per-slot layout.
   int64_t kv_pool_tokens() const override { return m_.kv_shared() ? m_.kv_pool_tokens() : 0; }
@@ -216,6 +217,12 @@ class StepModelAdapter final : public core::StepModel {
   void snap_restore(int slot, int id) override { m_.snap_restore(slot, id); }
   void snap_fork(int dst, int src, int id) override { m_.snap_fork(dst, src, id); }
   void snap_free(int id) override { m_.snap_free(id); }
+  // The cut's snapshot from inside the call that spans it (Model::snap_arm / snap_take): calls by owner rows, from a
+  // call start and at a position that are multiples of 64, 64+ rows on either side (the call then has 128+ rows).
+  bool snap_inside() const override { return m_.snap_inside(); }
+  bool snap_inside_at(int64_t lo, int64_t pos, int64_t end) const override { return lo % 64 == 0 && pos % 64 == 0 && pos - lo >= 64 && end - pos >= 64; }
+  void snap_arm(int slot, int64_t pos) override { m_.snap_arm(slot, pos); }
+  int snap_take() override { return m_.snap_take(); }
   bool snap_live(int slot) const override { return m_.live_ok(slot); }
   void resume(int slot) override { m_.use_slot(slot); }
   void kv_trim(int slot, int64_t tokens) override { m_.kv_trim(slot, tokens); }
@@ -247,6 +254,7 @@ class StepModelAdapter final : public core::StepModel {
   std::vector<std::vector<int32_t>> accept_mtp(const std::vector<SpecAccept> &a);
   // pass 1's next tokens: each verified row's following token (rows past n[k] repeat the segment's last kept one)
   int pass1_next(const std::vector<SpecAccept> &a, int32_t *nx) const;
+  void dt_mark(int at);  // XEN_DRAFT_TIME (step_model.cpp)
 };
 
 }  // namespace xenithium::arch::qwen38

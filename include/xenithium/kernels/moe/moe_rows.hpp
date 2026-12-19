@@ -55,6 +55,9 @@ struct MoeRowsScratch {
   int32_t *row = nullptr;  // [rows_max * topk]: list position -> row
   int32_t *seg = nullptr;  // [moe_rows_max_segs][4]: expert, first list position, rows, -
   int32_t *seg_n = nullptr;  // [16]: [0] = segments
+  // [experts], 1 = this card leaves the expert out of the call (another card runs it whole): group lists none of its rows
+  // (slot -1) and combine adds nothing for them. Null = every routed expert.
+  const uint8_t *skip = nullptr;
   // With blk set (and blk_n), the group launch also lists blocks of <= kMoeBlkRows list rows of one expert, and the
   // W4A16 and FP8 gate_up and down run a work-group per block (the block's x / h rows staged once in SLM per k group,
   // every weight tile loaded once per 32 rows instead of per 16 or 8): the same bits (each (row, column) keeps the
@@ -112,6 +115,11 @@ struct MoeRowsWire {
   int rows_max = 0;
   uint64_t wait_cycles = rt::wait_bound_cycles(4000);  // >= 4 s (a chunk's launches are long)
   bool split = false;  // no exchange here; combine leaves the card's fp32 sum in MoeRowsScratch:part
+  // Not with split: every card's operand of the sum at the value the split sums' 16-bit wire gives it (PairSplit::bf16:
+  // 1 = rounded to bf16; with PairSplit::half: 2 = to the IEEE half), its own partial included. The exchange then
+  // writes the bits of that split sum for the same rows, so a row's bits do not depend on which of the two sums the
+  // size of its call selects. 0 = fp32 operands. Every card sets it alike.
+  int w16 = 0;
   // Split only: the peer's rows of part are combined first and sent (pair_split_send) while
   // the shared expert and the own rows run; the caller then calls pair_split_finish.
   const PairSplitSend *send = nullptr;

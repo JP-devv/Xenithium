@@ -78,9 +78,17 @@ struct Dev {
   uint64_t dstamp[kDenseSlotsMax] = {};
   uint64_t dclock = 0;
   uint32_t *diff = nullptr;  // onednn_words_differ's counter
+  std::mutex mu;  // this device's state (the card threads of a prompt call run their GEMMs at once)
 };
-std::mutex g_mu;
+std::mutex g_mu;  // the device list
 std::vector<std::unique_ptr<Dev>> g_devs;
+
+Dev &dev_of(sycl::queue &q);
+// The queue's device state, found (or made) under the list's lock; its own lock is the caller's to take.
+Dev &dev_find(sycl::queue &q) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  return dev_of(q);
+}
 
 Dev &dev_of(sycl::queue &q) {
   for (auto &d : g_devs)
@@ -296,6 +304,7 @@ void w4a16_pf_set_onednn(int min_n) {
   g_min_n = min_n;
   std::lock_guard<std::mutex> lk(g_mu);
   for (auto &d : g_devs) {
+    std::lock_guard<std::mutex> dl(d->mu);
     for (auto &key : d->wkey) key = nullptr;  // weights may have been reloaded at the same address
     d->keep.clear();
   }
@@ -303,15 +312,15 @@ void w4a16_pf_set_onednn(int min_n) {
 
 void onednn_pf_keep(sycl::queue &q, const uint8_t *w_packed, int n, int k, uint8_t *dst) {
   if (dst && (reinterpret_cast<uintptr_t>(dst) % 4096 || n < 16 || n % 16 || k < 128 || k % 128)) throw std::invalid_argument("onednn_pf_keep: shape / alignment");
-  std::lock_guard<std::mutex> lk(g_mu);
-  Dev &d = dev_of(q);
+  Dev &d = dev_find(q);
+  std::lock_guard<std::mutex> lk(d.mu);
   if (!dst) d.keep.erase(w_packed);
   else d.keep[w_packed] = Dev::Keep{dst, n, k, false};
 }
 
 void onednn_pf_reserve(sycl::queue &q, size_t matrix_bytes) {
-  std::lock_guard<std::mutex> lk(g_mu);
-  Dev &d = dev_of(q);
+  Dev &d = dev_find(q);
+  std::lock_guard<std::mutex> lk(d.mu);
   for (int i = 0; i < d.slots && i < 2; ++i)
     if (d.wcap[i] < matrix_bytes) {
       q.wait();  // (grow frees the old scratch)
@@ -321,8 +330,8 @@ void onednn_pf_reserve(sycl::queue &q, size_t matrix_bytes) {
 }
 
 int onednn_pf_keep_fill(sycl::queue &q, int max_n) {
-  std::lock_guard<std::mutex> lk(g_mu);
-  Dev &d = dev_of(q);
+  Dev &d = dev_find(q);
+  std::lock_guard<std::mutex> lk(d.mu);
   int done = 0;
   for (auto &[w, e] : d.keep) {
     if (done >= max_n) break;
@@ -335,8 +344,8 @@ int onednn_pf_keep_fill(sycl::queue &q, int max_n) {
 }
 
 void onednn_pf_keep_count(sycl::queue &q, int *kept, int *filled) {
-  std::lock_guard<std::mutex> lk(g_mu);
-  Dev &d = dev_of(q);
+  Dev &d = dev_find(q);
+  std::lock_guard<std::mutex> lk(d.mu);
   int f = 0;
   for (const auto &[w, e] : d.keep) f += e.filled;
   if (kept) *kept = static_cast<int>(d.keep.size());
@@ -351,8 +360,8 @@ bool onednn_pf_takes(int m, int n_out) { return g_min_n > 0 && n_out >= g_min_n 
 
 sycl::event onednn_w4a8_pf(sycl::queue &q, int m, int n, int k, const int8_t *aq, const float *as, int lds, const uint8_t *w_packed, const sycl::half *scales,
                            float *c, int ldc, bf16 *h, int ldh, bf16 **gu_out, const float **tab_out, const float *as_rows) {
-  std::lock_guard<std::mutex> lk(g_mu);
-  Dev &d = dev_of(q);
+  Dev &d = dev_find(q);
+  std::lock_guard<std::mutex> lk(d.mu);
   uint8_t *wr = nullptr;
   if (const auto kept = d.keep.find(w_packed); kept != d.keep.end() && kept->second.n == n && kept->second.k == k) {
     // the layout stays in lent memory (onednn_pf_keep)
@@ -411,8 +420,8 @@ sycl::event onednn_i8_pf(sycl::queue &q, int m, int n, int k, const int8_t *w_pa
   using namespace dnnl;
   if ((f32 != nullptr) == (b16 != nullptr) || m < 1 || n % 16 || k % 16 || ld < n || ks < 1 || k % ks || (k / ks) % 16 || (ks > 1 && !f32))
     throw std::invalid_argument("onednn_i8_pf: shape / output");
-  std::lock_guard<std::mutex> lk(g_mu);
-  Dev &d = dev_of(q);
+  Dev &d = dev_find(q);
+  std::lock_guard<std::mutex> lk(d.mu);
   const int8_t *wr = dense_slot(d, w_packed, n, k);
   const int mode = ks > 1 ? 1 : 0;
   const dt ddt = f32 ? dt::f32 : dt::bf16;
@@ -435,8 +444,8 @@ sycl::event onednn_i8_pf(sycl::queue &q, int m, int n, int k, const int8_t *w_pa
 }
 
 void onednn_dense_forget(sycl::queue &q, const int8_t *w_packed) {
-  std::lock_guard<std::mutex> lk(g_mu);
-  Dev &d = dev_of(q);
+  Dev &d = dev_find(q);
+  std::lock_guard<std::mutex> lk(d.mu);
   for (int i = 0; i < d.dslots; ++i)
     if (d.dkey[i] == w_packed && d.dscr[i]) {
       q.wait();
@@ -449,8 +458,8 @@ size_t onednn_words_differ(sycl::queue &q, const void *x, const void *y, int par
   if (row_bytes % 4 || ld_bytes % 4 || part_bytes % 4) throw std::invalid_argument("onednn_words_differ: alignment");
   uint32_t *cnt = nullptr;
   {
-    std::lock_guard<std::mutex> lk(g_mu);
-    Dev &d = dev_of(q);
+    Dev &d = dev_find(q);
+    std::lock_guard<std::mutex> lk(d.mu);
     if (!d.diff) d.diff = sycl::malloc_device<uint32_t>(1, q);
     cnt = d.diff;
   }

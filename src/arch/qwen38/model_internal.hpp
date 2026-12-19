@@ -3,6 +3,7 @@
 #pragma once
 
 #include <stdexcept>
+#include <string>
 
 #include <chrono>
 #include <cstdint>
@@ -10,6 +11,8 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <exception>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -25,6 +28,7 @@
 #include "xenithium/kernels/comm/copy.hpp"
 #include "xenithium/load/dense_store.hpp"
 #include "xenithium/model/checkpoint.hpp"
+#include "xenithium/util/env.hpp"
 
 namespace xenithium::arch::qwen38 {
 
@@ -42,6 +46,48 @@ struct GraphRecordError : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
+// Every card's recorded graph finalized, [card]: a thread per card (each card has its own SYCL context and queue; a
+// finalize builds that card's command lists on the host), so a recording's finalizes take the longest one's time
+// instead of their sum. The first failure is rethrown once every thread is done. XEN_GRAPH_FINALIZE_PAR=0: in a row.
+// The 16-bit prompt wire's encoding (kernels::PairSplit::half): at five cards the half encoding (11 significant bits
+// per operand in the bf16 wire's two bytes), on four cards bf16 as before. XEN_PF_WIRE16=bf16 / half says otherwise
+// (half below five cards is refused by the caller: the four-card mailbox has no half form).
+inline bool pf_wire_half(bool five) {
+  static const std::string v{util::env_text("XEN_PF_WIRE16").value_or("")};
+  if (v == "half" && !five) throw std::invalid_argument("XEN_PF_WIRE16=half: the half encoding is the five-card prompt wire's");
+  return five && v != "bf16";
+}
+
+template <class Graph>
+auto finalize_cards(std::vector<Graph> &g) {
+  using Exec = decltype(g[0].finalize());
+  static const bool par = util::env_int_or("XEN_GRAPH_FINALIZE_PAR", 1) != 0;
+  std::vector<Exec> out;
+  out.reserve(g.size());
+  if (!par || g.size() < 2) {
+    for (auto &x : g) out.push_back(x.finalize());
+    return out;
+  }
+  std::vector<std::optional<Exec>> part(g.size());
+  std::vector<std::exception_ptr> err(g.size());
+  auto one = [&](size_t c) {
+    try {
+      part[c].emplace(g[c].finalize());
+    } catch (...) {
+      err[c] = std::current_exception();
+    }
+  };
+  std::vector<std::thread> th;
+  th.reserve(g.size() - 1);
+  for (size_t c = 1; c < g.size(); ++c) th.emplace_back(one, c);
+  one(0);
+  for (auto &t : th) t.join();
+  for (auto &x : err)
+    if (x) std::rethrow_exception(x);
+  for (auto &x : part) out.push_back(std::move(*x));
+  return out;
+}
+
 // One card's per-step buffers and the sequence slots' states (every slot's copy in one allocation).
 struct Model::Card {
   using bf16 = sycl::ext::oneapi::bfloat16;
@@ -52,6 +98,7 @@ struct Model::Card {
   kernels::MoeScratch msc;                                          // msc.route: [layer] records
   kernels::MoeWire mw;
   const uint8_t **tab = nullptr;                                    // [layer][per_card] expert blobs
+  uint8_t *pf_skip = nullptr;                                       // [layer][experts] XEN_PF_SKIP_HOT (experiment): left out of prompt reads
   uint8_t *cold = nullptr;                                          // [layer][per_card] 1 = cold (staging)
   kernels::GdnScratch gsc;
   std::vector<kernels::GdnState> gst;                               // [layer] (linear layers)
@@ -59,6 +106,7 @@ struct Model::Card {
   kernels::QsaScratch qsc;
   std::vector<kernels::QsaCache> qc;                                // [layer] (full layers)
   float *lp = nullptr;                                              // logprob records [kLpMaxRows][kLpRec]
+  float *zero = nullptr;  // TP5's fifth card: [buf_rows][hidden] fp32 zeros, its partial of every attention sum
   kernels::PleState ple_st;
   kernels::PleScratch ple_sc;
   // A decode step's rows by owner (four cards only): the owner sums' wires (pw / mw with their owner mailboxes on) and
@@ -110,6 +158,7 @@ struct Model::Card {
     std::vector<std::vector<const uint8_t *>> hsrc;  // [layers]
     kernels::QsaRowsScratch qsa;         // QSA's chunk projections (stage A)
     kernels::PleRowsScratch ple;         // the many-row PLE block
+    float *zero = nullptr;               // TP5's fifth card: [rows][hidden] fp32 zeros, its partial of every attention sum
     // The GDN layers' attention input by owner (prefill.cpp pf_gdn_owner_inputs; null = off): each row's x quantised per
     // row for the W8A8 qkvz ([rows][hidden] int8, [rows] scales) and the a | b dots of every card's heads ([rows][card]
     // [ab_n]), at the rows' places in the chunk; and every card's a | b weights stacked per layer ([card][a | b][hidden]
@@ -178,6 +227,7 @@ struct Model::Mtp {
   };
   std::unique_ptr<load::DenseStore> vdense;            // the draft vocabulary head's store (from the target checkpoint)
   int sub_k = 0, sub_s0 = 0, sub_n = 0;                // ids [0, sub_k) + [sub_s0, sub_s0 + 128); sub_n rows per card
+  int vcards = 0;  // the cards holding its rows (TP5: the four attention cards)
   bool rot = false;                                    // the drafter's experts in the block-Hadamard basis (its config)
   std::vector<Card> cards;
   std::vector<void *> mem;                             // device allocations (released by ~Model)
@@ -195,6 +245,10 @@ struct Model::Mtp {
   std::vector<kernels::DraftNoiseRec> noise_host;  // [slots] the host values of cards[].noise
   bool noise_dirty = true;                             // noise_host changed since the last upload
   int last_rows = 0;                                   // rows of the last pass 1
+  // draft_chain_ahead's (rows, depth) for the next pass 1; then the chains whose records that pass 1 sent (sent_passes
+  // passes of them: draft_chains(sent_rows, .) skips their copies)
+  std::vector<int> ahead_rows, sent_rows;
+  int ahead_depth = 0, sent_passes = 0;
   // The last pass 1's segments (several slots): (slot, position of its first row), in row order, laid out by
   // p1_seg_rows: rows per segment, or a kernels::seg_het word for unequal segments. draft_chain follows its row's
   // segment (p1_row).
@@ -247,9 +301,18 @@ struct Model::PfRun {
   int m = 0, row_base = 0, slices = 0;
   int32_t next_after = -1;
   std::function<void(int, int)> on_rows;
+  bool light = false;          // the call's end shared no state: the drafter's pass runs by owner (pf_state_light)
   int slot = 0;
   int64_t pos0 = 0;
   int gp0 = 0;
+  // The in-call snapshot (Model::snap_arm): the position captured (-1 none), the GDN parity and the PLE n-gram context a
+  // call from there starts with, the owners' copies of the PLE ring's rows to the host, and what was captured so far.
+  int64_t snap = -1;
+  int snap_par = 0;
+  kernels::PleContext snap_ple;
+  std::vector<sycl::event> snap_ple_ev;
+  int snap_ple_rows = 0;
+  bool snap_mtp = false;
   std::vector<kernels::HcState> cs;  // the chunk's HC state per card
   int start_cur[kMaxCards] = {}, start_lcur[kMaxCards] = {};
   int l = 0;                   // the next layer

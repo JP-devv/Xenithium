@@ -147,6 +147,9 @@ struct DenseSpec {
   std::string key;  // the store's name for it (empty = name): one tensor stored twice under two names
   bool w4_mse = false;  // w4r: the scale by an MSE clip search (alpha 0.70..1.0 of the RTN scale), not plain RTN
   int dense_bytes = 2;  // w4d only: the dense precision 1 = int8 per row, 2 = bf16
+  // Placed on the first `cards` cards only, split (or replicated) over them as at that card count; 0 = every card.
+  // qwen38 TP5: attention (GDN, QSA) on four of five cards, the rest over all five.
+  int cards = 0;
 };
 
 // DenseSpec:row_ranges under a rows split: the source row ranges card `card` of `cards` holds (its contiguous 1/cards

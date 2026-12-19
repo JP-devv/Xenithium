@@ -281,6 +281,9 @@ class StepModel {
   // largest T the model serves (0 = none: logits() only). The engine uses it when every host request of the step reads
   // only its top_k (Sampler::cands_ok, no mask, no logprobs).
   virtual int cand_tiles() const { return 0; }
+  // A hint before a verify: the rows it verifies will be read by logits_cands(rows, T). A model may queue that selection
+  // behind the verify; nothing else changes (logits_cands returns the same candidates with or without it).
+  virtual void cands_ahead(int /*T*/) {}
   virtual int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) {
     (void)rows, (void)T, (void)ids, (void)vals;
     return 0;
@@ -345,6 +348,9 @@ class StepModel {
   virtual bool snap_inside() const { return false; }
   virtual void snap_arm(int slot, int64_t pos) { (void)slot, (void)pos; }
   virtual int snap_take() { return -2; }
+  // snap_inside_at(lo, pos, end): a call that starts at lo, in a prompt of `end` tokens, captures at pos (lo < pos < end)
+  // when it spans it. false: a call ends at pos instead.
+  virtual bool snap_inside_at(int64_t lo, int64_t pos, int64_t end) const { (void)lo, (void)pos, (void)end; return true; }
   // Whether continuing slot's state (snapshot id, -1 = its live state) keeps the model's own derived per-position state
   // complete (qwen35: the trained sparse-attention selector's resident index; false = the continuation runs without it).
   // Reported by the XEN_PC_LCP_LOG diagnostic.

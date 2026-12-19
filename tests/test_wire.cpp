@@ -457,7 +457,7 @@ static void test_owner(const xenithium::l0::Loader &loader) {
     return p;
   };
   for (k::OwnerFlags *use : {sum_flags, share_flags}) {
-    std::array<uint32_t *, kC> lines{};
+    std::array<uint32_t *, k::kCardsMax> lines{};
     for (int c = 0; c < kC; ++c) lines[static_cast<size_t>(c)] = static_cast<uint32_t *>(zeroed(c, k::kOwnerCopyLineBytes, true));
     for (int c = 0; c < kC; ++c) use[c].lines = lines, use[c].count = static_cast<uint32_t *>(zeroed(c, k::kOwnerCopyCountBytes, false));
   }

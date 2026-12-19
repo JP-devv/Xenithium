@@ -1,11 +1,13 @@
 #include "xenithium/rt/fabric.hpp"
 
+#include <cstdio>
 #include <stdexcept>
 
 #include <sycl/ext/oneapi/backend/level_zero.hpp>
 
 #include "xenithium/rt/card.hpp"
 #include "xenithium/rt/device.hpp"
+#include "xenithium/util/env.hpp"
 
 namespace xenithium {
 
@@ -65,6 +67,8 @@ Fabric::Fabric(const l0::Loader &loader, std::vector<size_t> ranks, bool profili
 }
 
 void *Fabric::alloc_mailbox(size_t r, size_t bytes) {
+  static const bool trace = util::env_int_or("XEN_VRAM_TRACE", 0) >= 2;
+  if (trace && r == 0 && bytes >= (1u << 20)) std::fprintf(stderr, "alloc-trace card 0: %8.1f MiB mailbox\n", static_cast<double>(bytes) / 1048576.0);
   void *p = alloc(r, bytes);
   for (size_t o = 0; o < devs_.size(); ++o) {
     if (o == r) continue;

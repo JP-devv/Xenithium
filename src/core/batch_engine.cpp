@@ -284,6 +284,7 @@ void BatchEngine::parallel(size_t n, const std::function<void(size_t)> &fn) {
 }
 
 void BatchEngine::record_prefill(int rows, double ms) {
+  if (static const bool tr = util::env_flag("XEN_STEP_TRACE"); tr) std::fprintf(stderr, "tr pf %d %.3f\n", rows, ms);
   // A call over 3x its prediction is a first use (a shape's first launch, a page fault), not the cost: one such sample
   // stays out of the fit (as spec_step's step times). The next one is taken whatever it is, so a cost that did change
   // is learnt from its second call.
@@ -574,9 +575,17 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     segs.push_back({r.slot, t, rr[static_cast<size_t>(k)], tree ? r.tree.data() : nullptr});
     host |= r.host;
   }
+  if (host) {  // the candidates the sampling below reads, selected as soon as the verify ends (the same T as below)
+    std::vector<const Req *> hr;
+    for (int k = 0; k < N; ++k) hr.push_back(active_[dec[static_cast<size_t>(k)]].get());
+    if (const int T = cands_for(hr); T > 0) m_.cands_ahead(T);
+  }
+  const auto t_v0 = clock::now();
   m_.verify(segs);
+  const auto t_v1 = clock::now();
   std::vector<int32_t> dev(static_cast<size_t>(rows));
   m_.picks(rows, dev.data());
+  const auto t_v2 = clock::now();
   // when every host request reads only its top_k, each row's candidates (both cards' top T tiles) instead of the
   // whole rows; cn = candidates per row, 0 = full rows in logits_
   int cn = 0;
@@ -916,6 +925,37 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     } else if (n == 0 || ms < 3 * e) {
       e = n == 0 ? ms : e + (ms - e) * (n < 8 ? 1.0 / (n + 1) : 0.125);
       ++n;
+    }
+  }
+  {
+    static const bool tr = util::env_flag("XEN_STEP_TRACE");
+    if (tr) {
+      static const auto tr0 = clock::now();
+      auto d = [](auto x, auto y) { return std::chrono::duration<double, std::milli>(y - x).count(); };
+      std::fprintf(stderr, "tr %.2f st %d %d %.3f %.3f %.3f\n", d(tr0, t_step), N, rows, d(t_step, t_v1), d(t_v1, t_acc0), d(t_acc0, clock::now()));
+    }
+  }
+  {
+    static const bool hs = util::env_flag("XEN_STEP_HOST");
+    if (hs) {  // the step's host timeline, averaged per 256 single-sequence steps (ms)
+      static double a[kSeqMax + 1][8] = {};
+      static int n[kSeqMax + 1] = {};
+      static auto t_prev = clock::now();
+      const auto t_end = clock::now();
+      auto d = [](auto x, auto y) { return std::chrono::duration<double, std::milli>(y - x).count(); };
+      if (N <= kSeqMax) {
+        double *A = a[N];
+        A[0] += d(t_step, t_v0), A[1] += d(t_v0, t_v1), A[2] += d(t_v1, t_v2), A[3] += d(t_v2, t_acc0), A[4] += d(t_acc0, t_acc1),
+            A[5] += d(t_acc1, t_end), A[6] += d(t_prev, t_step), A[7] += rows;
+        if (++n[N] == 256) {
+          const int k = n[N];
+          std::fprintf(stderr, "step-host (%d seq, rows %.1f): layout %.3f, verify submit %.3f, picks %.3f, host sample %.3f, accept %.3f, after %.3f, between steps %.3f ms\n",
+                       N, A[7] / k, A[0] / k, A[1] / k, A[2] / k, A[3] / k, A[4] / k, A[5] / k, A[6] / k);
+          std::fill(A, A + 8, 0.0);
+          n[N] = 0;
+        }
+      }
+      t_prev = t_end;
     }
   }
   ++spec_steps_;
@@ -1587,8 +1627,9 @@ int BatchEngine::pf_call_rows(const Req &r) const {
   const int64_t ch = std::max(1, m_.prefill_chunk()), al = std::max(1, m_.snap_align());
   int64_t t = TN;  // the next boundary every run has
   // a cut the model snapshots inside a call ends no call
-  if (const int64_t a = pc_cut(r); a > p && !pc_inside(r)) t = std::min(t, a);
-  if (const int64_t h = r.share_cut; h > p && !pc_inside(r)) t = std::min(t, h);  // a waiting request continues from there (pc_leader)
+  auto ends = [&](int64_t cut) { return cut > p && !(pc_inside(r) && m_.snap_inside_at(p, cut, TN)); };
+  if (const int64_t a = pc_cut(r); ends(a)) t = std::min(t, a);
+  if (const int64_t h = r.share_cut; ends(h)) t = std::min(t, h);  // a waiting request continues from there (pc_leader)
   if (const int64_t c_last = (TN - 1) / ch * ch; TN - c_last < al && c_last > p) t = std::min(t, c_last);
   int64_t n = std::min(ch, t - p);
   if (const int64_t rest = t - p - n; rest > 0 && rest < al) n = (t - p - al) / al * al;
@@ -2536,8 +2577,10 @@ void BatchEngine::loop() {
           const int64_t p = static_cast<int64_t>(q.prefilled);
           // a call ends where a waiting request continues from (pc_leader), and at the request's cut, unless the model
           // snapshots inside a call (below)
-          if (const int64_t h = q.share_cut; h > p && h < p + n && !pc_inside(q)) n = static_cast<int>(h - p);
-          if (const int64_t a = pc_cut(q); a > p && a < p + n && !pc_inside(q)) n = static_cast<int>(a - p);
+          const int64_t tn = static_cast<int64_t>(q.prompt.size());
+          auto ends = [&](int64_t cut) { return cut > p && cut < p + n && !(pc_inside(q) && m_.snap_inside_at(p, cut, tn)); };
+          if (const int64_t h = q.share_cut; ends(h)) n = static_cast<int>(h - p);
+          if (const int64_t a = pc_cut(q); ends(a)) n = static_cast<int>(a - p);
         }
         return n;
         };
@@ -2546,7 +2589,9 @@ void BatchEngine::loop() {
         auto arm_pos = [&](const Req &q, int nq) -> int64_t {
           if (!pc_inside(q)) return -1;
           const int64_t lo = static_cast<int64_t>(q.prefilled), hi = lo + nq, a = pc_cut(q), h = q.share_cut;
-          return h > lo && h < hi ? h : a > lo && a < hi ? a : -1;
+          const int64_t tn = static_cast<int64_t>(q.prompt.size());
+          auto in = [&](int64_t cut) { return cut > lo && cut < hi && m_.snap_inside_at(lo, cut, tn); };
+          return in(h) ? h : in(a) ? a : -1;
         };
         // a cut inside this call: the model captures its snapshot there
         // One position per call: where a waiting request continues from (pc_leader) before the request's own cut. The

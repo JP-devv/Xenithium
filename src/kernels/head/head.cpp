@@ -74,7 +74,7 @@ sycl::event merge(sycl::queue &q, const uint64_t *keys, int rows, int chunks, Pi
           if (!ok) {
             const uint64_t t0 = esimd::rdtsc();
             while (!ok) {
-              esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
+              esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::group>();  // (poll: group scope)
               got = esimd::block_load<uint32_t, 2>(w.inbox + slot, uc);
               ok = got[0] != kMailEmpty && got[1] != kMailEmpty;
               if (!ok && esimd::rdtsc() - t0 > w.wait_cycles) break;
@@ -88,8 +88,43 @@ sycl::event merge(sycl::queue &q, const uint64_t *keys, int rows, int chunks, Pi
             w.error[0] = 1u;  // every writer stores the same value
           }
         };
-        hop(w.peer_inbox, 0);
-        if (w.peer2_inbox) hop(w.peer2_inbox, kPickWireWords);
+        auto send = [&](uint32_t *box, size_t region) SYCL_ESIMD_FUNCTION {
+          const size_t slot = region + (static_cast<size_t>(parity) * kPickMaxRows + r) * 2;
+          esimd::simd<uint32_t, 2> mine;
+          mine[0] = static_cast<uint32_t>(best >> 32);
+          mine[1] = static_cast<uint32_t>(best);
+          esimd::block_store<uint32_t, 2>(box + slot, mine, uc);
+        };
+        auto take = [&](size_t region) SYCL_ESIMD_FUNCTION {
+          const size_t slot = region + (static_cast<size_t>(parity) * kPickMaxRows + r) * 2;
+          esimd::simd<uint32_t, 2> got = esimd::block_load<uint32_t, 2>(w.inbox + slot, uc);
+          bool ok = got[0] != kMailEmpty && got[1] != kMailEmpty;
+          if (!ok) {
+            const uint64_t t0 = esimd::rdtsc();
+            while (!ok) {
+              esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::group>();  // (poll: group scope)
+              got = esimd::block_load<uint32_t, 2>(w.inbox + slot, uc);
+              ok = got[0] != kMailEmpty && got[1] != kMailEmpty;
+              if (!ok && esimd::rdtsc() - t0 > w.wait_cycles) break;
+            }
+          }
+          if (ok) {
+            const uint64_t other = (static_cast<uint64_t>(static_cast<uint32_t>(got[0])) << 32) | static_cast<uint32_t>(got[1]);
+            best = other > best ? other : best;
+            esimd::block_store<uint32_t, 2>(w.inbox + slot, esimd::simd<uint32_t, 2>(kMailEmpty), uc);
+          } else {
+            w.error[0] = 1u;
+          }
+        };
+        if (w.sat == 2) {  // card 4: its key to card 0, the max back
+          send(w.sat_inbox, 2 * kPickWireWords);
+          take(3 * kPickWireWords);
+        } else {
+          if (w.sat == 1) take(2 * kPickWireWords);
+          hop(w.peer_inbox, 0);
+          if (w.peer2_inbox) hop(w.peer2_inbox, kPickWireWords);
+          if (w.sat == 1) send(w.sat_inbox, 3 * kPickWireWords);
+        }
       }
       tokens[r] = static_cast<int32_t>(0xFFFFFFFEu - static_cast<uint32_t>(best));
     }
@@ -324,14 +359,16 @@ sycl::event head_select_tiles(sycl::queue &q, const float *logits, int ld, int r
 }
 
 sycl::event head_cand_tiles(sycl::queue &q, const float *logits, int ld, int rows, int n, int T, void *scratch, int32_t *tiles, float *vals,
-                            sycl::event *select_event) {
+                            sycl::event *select_event, int32_t *tiles_copy) {
   const sycl::event se = select_tiles<true>(q, logits, ld, rows, n, T, scratch, tiles, nullptr);
   if (select_event) *select_event = se;
   const int PT = head_select_parts(n) * T;  // tiles per row
   const size_t total = static_cast<size_t>(rows) * PT * kHsTile;
   return q.parallel_for<HeadCandGather>(sycl::range<1>(total), [=](sycl::id<1> id) {
     const size_t i = id[0], rt = i / kHsTile, j = i % kHsTile, r = rt / static_cast<size_t>(PT);
-    vals[i] = logits[r * ld + static_cast<size_t>(tiles[rt]) * kHsTile + j];
+    const int32_t t = tiles[rt];
+    vals[i] = logits[r * ld + static_cast<size_t>(t) * kHsTile + j];
+    if (tiles_copy && j == 0) tiles_copy[rt] = t;
   });
 }
 

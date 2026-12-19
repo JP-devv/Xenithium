@@ -582,15 +582,17 @@ class Qwen38 final : public model::Arch {
 // the shared expert replicated so a step can split it by that step's routing.
 model::Budget Qwen38::budget(const model::Checkpoint &ck, const model::DeployParams &p) const {
   // fewer kv heads than cards = each kv head on cards / kv_heads cards (TP4: 2 kv heads, 4 cards)
-  if (p.cards < 1 || (c_.kv_heads % p.cards && p.cards % c_.kv_heads) || c_.q_heads % p.cards || c_.lin_v_heads % p.cards ||
-      c_.experts % p.cards || c_.vocab % p.cards)
+  // TP5: attention (QSA, GDN, KV) over four of them, the rest (experts by columns, head, shared expert) over five
+  const int A = p.cards > 4 ? 4 : p.cards;
+  if (p.cards < 1 || p.cards > 5 || (c_.kv_heads % A && A % c_.kv_heads) || c_.q_heads % A || c_.lin_v_heads % A ||
+      (p.cards != 5 && c_.experts % p.cards) || (p.cards == 5 && c_.moe_inter % p.cards) || c_.vocab % p.cards)
     throw std::runtime_error("qwen38 budget: the head/expert/vocab counts do not split over " + std::to_string(p.cards) + " cards");
   if (p.dense_bytes != 1 && p.dense_bytes != 2) throw std::runtime_error("dense_bytes must be 1 or 2");
   if (p.kv_bytes != 1 && p.kv_bytes != 2) throw std::runtime_error("kv_bytes must be 1 or 2");
   if (p.kv_v4 && p.kv_bytes != 1) throw std::runtime_error("kv_v4 (4-bit V) needs kv_bytes 1 (int8 K)");
 
-  const double C = p.cards, db = p.dense_bytes;
-  const double KVC = std::min(C, static_cast<double>(c_.kv_heads));  // the kv heads' split (TP4: 2, each head on two cards)
+  const double C = p.cards, CA = A, db = p.dense_bytes;
+  const double KVC = std::min(CA, static_cast<double>(c_.kv_heads));  // the kv heads' split (TP4: 2, each head on two cards)
   // A dense [rows][cols] weight split over `split` cards at the dense precision;
   // 8-bit adds one fp32 scale per output row.
   auto dense = [&](double rows, double cols, double split) { return rows * cols * db / split + (db == 1 ? rows / split * 4 : 0); };
@@ -615,14 +617,14 @@ model::Budget Qwen38::budget(const model::Checkpoint &ck, const model::DeployPar
   }
   {
     const double QD = static_cast<double>(c_.q_heads) * c_.head_dim, KD = static_cast<double>(c_.kv_heads) * c_.head_dim;
-    const double per = dense(2 * QD, H, C) + dense(KD, H, KVC) * 2 + dense(H, QD, C) +
+    const double per = dense(2 * QD, H, CA) + dense(KD, H, KVC) * 2 + dense(H, QD, CA) +
                        bf16((c_.idx_heads + c_.idx_kv_heads) * static_cast<double>(c_.idx_head_dim), H, 1);
     row("attention (QSA) x" + std::to_string(full), per * full, per * full, "heads split; indexer projection replicated, bf16");
   }
   {
     const double V = static_cast<double>(c_.lin_v_heads) * c_.lin_v_dim;
-    const double per = dense(c_.lin_qkv(), H, C) + dense(V, H, C) + bf16(2.0 * c_.lin_v_heads, H, C) + dense(H, V, C) +
-                       bf16(c_.lin_qkv(), c_.conv_kernel, C);
+    const double per = dense(c_.lin_qkv(), H, CA) + dense(V, H, CA) + bf16(2.0 * c_.lin_v_heads, H, CA) + dense(H, V, CA) +
+                       bf16(c_.lin_qkv(), c_.conv_kernel, CA);
     row("linear attention (GDN) x" + std::to_string(lin), per * lin, per * lin, "heads split; a/b projections bf16");
   }
   {
@@ -659,7 +661,7 @@ model::Budget Qwen38::budget(const model::Checkpoint &ck, const model::DeployPar
   const double kv_all = (p.kv_v4 ? 1.5 : 2.0) * c_.kv_heads * c_.head_dim * p.kv_bytes +
                         (p.kv_bytes == 1 ? (4.0 + (p.kv_v4 ? 2.0 * kernels::kQsaV4Scales : 4.0)) * c_.kv_heads : 0);
   const double idx_all = static_cast<double>(c_.idx_head_dim) * 2 / c_.idx_compress;
-  const double kv_tok_layer = by_tokens ? kv_all / C : kv_all / KVC;
+  const double kv_tok_layer = by_tokens ? kv_all / CA : kv_all / KVC;
   const double idx_tok_layer = idx_all;
   b.kv_bytes_per_token = kv_layers * (kv_tok_layer + idx_tok_layer);
   {
@@ -680,7 +682,7 @@ model::Budget Qwen38::budget(const model::Checkpoint &ck, const model::DeployPar
     // its own heads' columns after the pair's merge: one partial-softmax exchange per attention layer per step; the
     // selection needs none (the indexer is replicated).
     const double QD = static_cast<double>(c_.q_heads) * c_.head_dim;
-    const double extra = dense(QD, H, C) * kv_layers;
+    const double extra = dense(QD, H, CA) * kv_layers;
     row("q_proj: the partner's q heads (KV split by tokens)", extra, extra, "each card attends with every q head of its kv head");
     b.notes.push_back("KV split by tokens: one cross-card exchange per attention layer per step (the pair's softmax merge)");
   }

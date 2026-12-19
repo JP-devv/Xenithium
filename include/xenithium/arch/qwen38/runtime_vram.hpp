@@ -69,6 +69,11 @@ inline constexpr size_t kMoeCpuStateBytes = 4096;
 // This card count runs prompt calls by owner rows (Model::pf_owner_cards): four cards, or two with
 // ModelOptions::prefill_owner_rows_tp2.
 [[nodiscard]] bool prefill_owner_rows(const ModelOptions &opt, int cards);
+// The prefix cache snapshots from inside a prefill call (Model::snap_inside: a capture buffer per card). XEN_SNAP_INSIDE=0: off.
+[[nodiscard]] bool snap_inside_on(const ModelOptions &opt, int cards);
+// XEN_C4_ROUTE (on unless 0), five cards: the fifth card routes first (Model: it stages its MLP mixers and router in L2
+// while the four others attend, and sends the router's logits). Its copies of those weights load through L2.
+[[nodiscard]] bool c4_route_env(int cards);
 // The GDN in_proj_qkv matrices load as int8 under these options (no bf16_tensors, gdn_w4 or w4_tensors override
 // reaches them: dense_plan_of).
 [[nodiscard]] bool gdn_qkvz_int8(const Config &cfg, const ModelOptions &opt);
@@ -116,6 +121,9 @@ struct DecodeBytes {
   size_t moe_xq{}, moe_xs{}, moe_hq{}, moe_hs{};  // the W4A8 decode's activations (0: W4A16)
   size_t hits{};  // card 0's decode reads per (layer, expert): reads_counted (the ranking or a serving feature)
   size_t gdn_core{}, gdn_partial{}, gdn_y{};
+  // TP5: the fifth card's zeros (its partial of the attention sums it is silent in); an attention card's inbox for the
+  // router's logits from the fifth (XEN_C4_ROUTE)
+  size_t zero{}, lg_inbox{};
   size_t gdn_tree_S{}, qsa_tkc{};  // DFlash trees: the tree verifies' GDN states, per QSA layer the rows' keys
   size_t qsa_y{}, qsa_yi{}, qsa_q{}, qsa_iq{}, qsa_nblk{}, qsa_cand_key{}, qsa_cand_id{}, qsa_cand_n{}, qsa_sel{}, qsa_sel_n{};
   size_t qsa_part{}, qsa_attn{}, qsa_partial{};
@@ -147,6 +155,12 @@ struct DecodeBytes {
 
 // The prompt chunk's buffers (prefill_rows rows) and the split sums' lanes (Model's constructor).
 struct PrefillBytes {
+  // The rows the prompt's mailbox rows wires (attention, MoE) hold: a chunk's sums go by the split (copies) from
+  // kPfSplitMinRows rows, so the wires carry only a short chunk's sums and the drafter's prompt pass (its last slice);
+  // every row with calibration, DFlash (its context pass lends the wire) or XEN_PF_ROWS_WIRE_FULL (tools/probe's
+  // drafter picks trace). Five cards' wires take 2.5x four's regions: 0.8 GiB a card at 4096 rows.
+  static constexpr int kWireRowsShort = 128;
+  int wire_rows = 0;
   static constexpr int kStateBuffers = 2;   // res and lora, double-buffered
   static constexpr int kActBuffers = 4;     // xa, ya, xm, ym
   static constexpr int kMoeRowLists = 3;    // the MoE's ids, topw and slot
@@ -156,6 +170,7 @@ struct PrefillBytes {
   int rows{};
   size_t res{}, lora{}, act{}, ids{}, calib_tmp{}, words{}, lane_words{};
   size_t hc_xn{}, hc_s{}, hc_gate{}, hc_part{};
+  int hc_rows = 0;  // the rows they hold (a mixer pass or a card's own rows of a lane; the chunk's for calibration / DFlash)
   size_t a8_q{}, a8_s{};  // ModelOptions::prefill_dense_a8 (0: off)
   // the many-row MoE (expert TP; 0: EP)
   size_t moe_logits{}, moe_ids{}, moe_sg{}, moe_row{}, moe_seg{}, moe_seg_n{}, moe_blk{}, moe_blk_n{};
@@ -167,6 +182,7 @@ struct PrefillBytes {
   size_t gdn_yq{}, gdn_ab{}, gdn_cv{}, gdn_qk{}, gdn_gate{}, gdn_lgate{};
   size_t scan_wk{}, scan_mt{}, scan_uv{}, scan_gc{};
   size_t gdn_o{}, gdn_partial{};
+  size_t zero{};  // TP5, every card: the zeros the attention split sums read for the silent fifth card (rows x hidden fp32)
   size_t pair_inbox{};
   // the split sums (more than one card; 0: one card): per lane its recv, flag lines and bf16 stage (lane 0 = pf.split),
   // the sums' sequence table, the prompt-call graphs' flag sets; four cards: per lane the QSA selection's flag lines
@@ -181,6 +197,7 @@ struct PrefillBytes {
   int qsa_pair_rows{};  // the KV split by tokens (0: off)
   size_t qsa_pend{}, qsa_pair_inbox{};
   size_t ple_emb{}, ple_kv{}, ple_gated{}, ple_x{};
+  int ple_rows_kv = 0;  // the rows ple_kv / ple_gated hold (PleRowsScratch::rows_kv)
   [[nodiscard]] size_t state_bytes() const;
   [[nodiscard]] size_t scratch_bytes() const;
 };

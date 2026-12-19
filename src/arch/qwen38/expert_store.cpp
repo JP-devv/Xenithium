@@ -95,7 +95,7 @@ ExpertStore::ExpertStore(Fabric &fabric, const Config &cfg, bool tp) : fab_(fabr
   cards_ = static_cast<int>(fab_.size());
   layers_ = cfg.layers;
   experts_ = cfg.experts;
-  if (experts_ % cards_) throw std::runtime_error("expert store: experts do not split over the cards");
+  if (!tp_ && experts_ % cards_) throw std::runtime_error("expert store: experts do not split over the cards");
   per_card_ = tp_ ? experts_ : experts_ / cards_;
   stride_ = lay_.stride;
   if (tp_) tp_lay_ = kernels::moe_tp_layout(cfg.hidden, cfg.moe_inter, cards_, &stride_);

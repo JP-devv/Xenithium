@@ -46,6 +46,7 @@ constexpr Choice kLmHeadTilesChoices[] = {{"8"}, {"16"}, {"32"}};
 constexpr Choice kQsaPrefillChoices[] = {{"simd", "bf16 (widened KV)"}, {"xmx", "integer XMX on the KV codes"}};
 constexpr Choice kQsaPrefillRowsChoices[] = {{"64"}, {"128"}, {"256"}};
 
+constexpr Choice kPfWire16Choices[] = {{"half", "half (11 significant bits; five cards)"}, {"bf16", "bf16 (8 significant bits)"}};
 constexpr Setting kEntries[] = {
     {.key = "XEN_PREFILL_MOE", .flag = "--prefill-moe", .label = "Prefill experts", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kPrefillMoeChoices}, .bind = bind<&serve::Options::prefill_moe>(), .value_hint = "auto|w4a8|w4a16|w4a16-fast",
@@ -484,6 +485,35 @@ constexpr Setting kEntries[] = {
          "Gives (more): + prompt reading speed.\n"
          "Takes (more): - VRAM for the attention's partial results of that many rows (allocated before the KV pool).\n"
          "Output: identical at any value."},
+    {.key = "XEN_DEC_WIRE16", .label = "Decode sums in 16 bits (five cards)", .group = Group::numerics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .output = Output::numerics,
+     .brief = "qwen38 on five cards: what the cards send each other for every layer's sum while generating.\n"
+         "\n"
+         "`1`  16-bit halves (11 significant bits per operand); the default, also when empty\n"
+         "`0`  fp32, as on four cards\n"
+         "\n"
+         "Gives (1): + generation speed with several streams: half the bytes between the cards.\n"
+         "Takes (1): - a small numerics change against the fp32 sums.\n"
+         "Needs: five cards (XEN_Q38_TP 5); other card counts send fp32 whatever this says."},
+    {.key = "XEN_PF_WIRE16", .label = "Prompt wire's 16-bit encoding", .group = Group::numerics, .kind = Kind::choice, .bounds = {.choices = kPfWire16Choices, .empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .output = Output::numerics,
+     .brief = "qwen38: how the 16-bit prompt wire (XEN_PREFILL_WIRE bf16) encodes each operand. Empty: `half` on five cards, `bf16` below.\n"
+         "\n"
+         "`half`  IEEE half, 11 significant bits\n"
+         "`bf16`  bfloat16, 8 significant bits (the only encoding below five cards)\n"
+         "\n"
+         "Gives (half): + answers closer to the fp32 wire's at the same bytes and speed.\n"
+         "Note: `half` below five cards is refused at load."},
+    {.key = "XEN_PF_MOE_BF16", .label = "Prompt expert sums in 16 bits", .group = Group::numerics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .output = Output::numerics, .hidden = true,
+     .brief = "qwen38: whether the prompt calls' expert partial sums travel in 16 bits like the attention's.\n"
+         "\n"
+         "`empty`  16 bits with the 16-bit prompt wire on five cards, fp32 otherwise\n"
+         "`1`  16 bits on any card count\n"
+         "`0`  fp32\n"
+         "\n"
+         "Gives (16 bits): + prompt reading speed.\n"
+         "Takes (16 bits): - a small numerics change."},
 };
 
 }  // namespace

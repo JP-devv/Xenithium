@@ -7,6 +7,7 @@
 #include <level_zero/ze_api.h>
 #include <sycl/sycl.hpp>
 
+#include <atomic>
 #include <cstddef>
 #include <memory>
 #include <span>
@@ -44,7 +45,12 @@ class Fabric {
   sycl::queue &compute(size_t r) { return compute_.at(r); }
   l0::Queue &copy(size_t r) { return copy_.at(r); }
 
-  void *alloc(size_t r, size_t bytes) { return ctx_.alloc(bytes, l0::MemKind::Device, devs_.at(r)); }
+  void *alloc(size_t r, size_t bytes) {
+    if (r < kAllocTally) alloc_bytes_[r].fetch_add(bytes, std::memory_order_relaxed);  // (diagnostic: XEN_VRAM_TRACE's per-card totals)
+    return ctx_.alloc(bytes, l0::MemKind::Device, devs_.at(r));
+  }
+  static constexpr size_t kAllocTally = 8;
+  size_t allocated(size_t r) const { return r < kAllocTally ? alloc_bytes_[r].load(std::memory_order_relaxed) : 0; }
   void *alloc_host(size_t bytes, l0::MemKind kind = l0::MemKind::Host) { return ctx_.alloc(bytes, kind, nullptr); }
   // Device memory on rank r that kernels on the other ranks may also store to / load
   // from: made resident on every rank, then exported (an IPC handle, kept until release). Without the residency a
@@ -73,6 +79,7 @@ class Fabric {
   uint32_t p2p_flags(size_t from, size_t to) const;
 
  private:
+  std::atomic<size_t> alloc_bytes_[kAllocTally] = {};
   std::vector<size_t> ranks_;
   bool profiling_ = true;
   std::vector<ze_device_handle_t> devs_;

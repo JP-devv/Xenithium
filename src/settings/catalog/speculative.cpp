@@ -377,6 +377,29 @@ constexpr Setting kEntries[] = {
         "off by default.<br><br>Gives: + decode speed with several streams: fewer launches and a shorter host gap between steps. A low "
         "single-digit gain in steps per second (2 x Arc B60, 1-4 streams); a step of more than 16 sequences or 16 rows a sequence runs as "
         "without.<br>Output: the same as without (the batched accept writes the same bytes; `xenithium-test-tqsa-accept` compares them)."},
+    {.key = "XEN_TWO_DEEP", .label = "Full draft depth at two streams", .group = Group::speculative, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline},
+     .brief = "qwen38 with the MTP drafter: how deep two streams draft. By default each of two streams drafts one token ahead (a 4-row step); with "
+         "`1` each drafts to the full depth (XEN_MTP_DEPTH: an 8-row step), as a single stream does. Off when empty.\n"
+         "\n"
+         "Gives: + generation speed at two streams.\n"
+         "Takes: - steps of twice the rows at two streams. Not part of the benchmarked settings.\n"
+         "Output: every token is still the model's own pick; a step of another row shape rounds differently, as with any change of stream "
+         "count."},
+    {.key = "XEN_CHAIN_AHEAD", .label = "Draft chain records sent ahead", .group = Group::speculative, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .brief = "qwen38 with the MTP drafter: the later draft passes' segment records go to the cards before the first pass instead of between passes"
+         " (a host copy queued behind work waits until that queue drains, so the cards idled between passes). Empty or `1`: on; `0`: off.\n"
+         "\n"
+         "Gives: + generation speed (a shorter accept).\n"
+         "Output: identical."},
+    {.key = "XEN_MTP_FH_ROWS", .label = "Drafter front GEMM rows per launch", .group = Group::speculative, .kind = Kind::integer, .bounds = {.lo = 1, .hi = 16, .empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .brief = "qwen38 with the MTP drafter: how many step rows one launch of the drafter's first GEMM covers (1-16; default 16). The rows of a "
+         "launch share one read of the weights.\n"
+         "\n"
+         "Gives (more): + generation speed with many streams.\n"
+         "Output: identical (rows are independent)."},
 };
 
 }  // namespace

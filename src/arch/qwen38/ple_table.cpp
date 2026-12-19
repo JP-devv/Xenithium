@@ -1,3 +1,6 @@
+#include <thread>
+#include <vector>
+#include <algorithm>
 #include "xenithium/arch/qwen38/ple_table.hpp"
 
 #include <fcntl.h>
@@ -154,7 +157,17 @@ std::string ple_formats_read(int head_dim) {
 void PleTable::dequant(const uint8_t *codes, int n, uint16_t *emb) const {
   const size_t rows = static_cast<size_t>(n) * L_.heads, hd = static_cast<size_t>(head_dim_);
   if (fmt_ == Format::fp8) {
-    for (size_t i = 0; i < rows * hd; ++i) emb[i] = lut_[codes[i]];
+    // a chunk's rows on several threads (tens of millions of lookups on the path between two prompt calls)
+    const size_t total = rows * hd;
+    const size_t nt = total < (size_t{1} << 20) ? 1 : std::min<size_t>(8, std::max<size_t>(1, std::thread::hardware_concurrency() / 2));
+    auto part = [&](size_t t) {
+      const size_t a = total * t / nt, b = total * (t + 1) / nt;
+      for (size_t i = a; i < b; ++i) emb[i] = lut_[codes[i]];
+    };
+    std::vector<std::thread> th;
+    for (size_t t = 1; t < nt; ++t) th.emplace_back(part, t);
+    part(0);
+    for (std::thread &x : th) x.join();
   } else if (fmt_ == Format::bf16) {
     std::memcpy(emb, codes, rows * hd * 2);
   } else if (fmt_ == Format::int4_rows) {

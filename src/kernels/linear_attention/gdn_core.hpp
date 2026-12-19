@@ -10,6 +10,7 @@
 #include "xenithium/kernels/linear_attention/gdn_core16_form.hpp"
 #include "xenithium/kernels/linear_attention/gdn_tree8_save.hpp"
 #include "xenithium/kernels/rows.hpp"
+#include "../comm/l2pf.hpp"
 
 namespace xenithium::kernels::gdn_detail {
 
@@ -151,11 +152,18 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
   const int seg_code = st.seg_rows;  // seg_het = unequal segments (records give each one's rows)
   const bf16 *conv = w.conv, *alog = w.a_log, *dtb = w.dt_bias, *nw = w.norm, *wa = w.a, *wb = w.b;
   float *treeS = st.tree_S;
+  // L2Pf: extra work-groups past the heads (segment 0's prefetch; the other segments' return)
+  const L2Pf pf = st.pf;
+  const int pfg = pf.on() ? static_cast<int>((pf.items + kItems - 1) / kItems) : 0;
   return q.parallel_for<GdnCoreK<VR, SWISH, NR, NP, ABI, KM, TREE, CHUNK, SAVE>>(
-      sycl::nd_range<2>({static_cast<size_t>(nseg), static_cast<size_t>(vh) * kItems}, {1, kItems}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+      sycl::nd_range<2>({static_cast<size_t>(nseg), static_cast<size_t>(vh + pfg) * kItems}, {1, kItems}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlm>();
         // a (segment, value head) grid: the ids come from the launch, not from a division by the run-time head count in every item
         const int sg = static_cast<int>(it.get_group(0)), hv = static_cast<int>(it.get_group(1)), i = static_cast<int>(it.get_local_id(1)), kh = hv / rep;
+        if (hv >= vh) {
+          if (sg == 0) l2pf_lines(pf, static_cast<uint32_t>((hv - vh) * kItems + i), static_cast<uint32_t>(pfg * kItems));
+          return;
+        }
         auto slm_off = [](int f) SYCL_ESIMD_FUNCTION { return static_cast<uint32_t>(f * sizeof(float)); };
         // the segment: rows [r0, r0 + srows) of the step; its slot's state and logs
         int r0 = sg * sr, srows = rows - r0 < sr ? rows - r0 : sr;
@@ -296,9 +304,14 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
           };
           if (last < 0 && owner && (!CHUNK || chunk == 0)) commit();
           const bool tconv = TREE && (CHUNK || (tw & kTreeFlag));  // a chain record runs the chain loop over every row
-          for (int t = 0; t < (tconv ? A : T); ++t) {
+          auto staged = [&](int t) SYCL_ESIMD_FUNCTION {
             const int sr = t < A ? t : kM + t - A;
-            const esimd::simd<float, VR> u = round_bf16<VR>(esimd::slm_block_load<float, VR>(slm_off((sr * 3 + G) * kD + i * VR)));
+            return esimd::slm_block_load<float, VR>(slm_off(((sr < 2 * kM ? sr : 2 * kM - 1) * 3 + G) * kD + i * VR));
+          };
+          esimd::simd<float, VR> u_n = staged(0);  // row t's input loaded during row t - 1
+          for (int t = 0; t < (tconv ? A : T); ++t) {
+            const esimd::simd<float, VR> u = round_bf16<VR>(u_n);
+            u_n = staged(t + 1);
             esimd::simd<float, VR * kGdnTaps> wtt = wt[G];
             const esimd::simd<float, VR> c = conv4<VR>(wtt, w0, w1, w2, u);
             const esimd::simd<float, VR> o = round_bf16<VR>(c * sigmoid_v<VR>(c));
@@ -397,6 +410,9 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
         const uint32_t xsave = CHUNK && chunk == 0 ? chunk_parent_rows(tw, sfull, kM) : 0u;
         esimd::simd<float, TREE ? VR * kD : 16> Shold;  // the holder's state around a side leaf
         const bool save_reg = kSaveSlm && ((aux >> 48) & 1u);  // a tree's only saved state: in SLM (kSaveBase)
+        // row t's k / v / q come from SLM one row ahead of their use (loaded before row t - 1's chain)
+        esimd::simd<float, kD> kr_n = esimd::slm_block_load<float, kD>(slm_off(kConvBase + 1 * kD)), qr_n = esimd::slm_block_load<float, kD>(slm_off(kConvBase));
+        esimd::simd<float, VR> vv_n = esimd::slm_block_load<float, VR>(slm_off(kConvBase + 2 * kD + i * VR));
         for (int t = 0; t < T; ++t) {
           bool side = false;  // a side leaf (its update in temporaries: the holder's state stays)
           if constexpr (TREE) {
@@ -415,8 +431,13 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
               side = (aux >> grow(j)) & 1u;
             }
           }
-          const esimd::simd<float, kD> kr = esimd::slm_block_load<float, kD>(slm_off(kConvBase + (t * 3 + 1) * kD));
-          const esimd::simd<float, VR> vv = esimd::slm_block_load<float, VR>(slm_off(kConvBase + (t * 3 + 2) * kD + i * VR));
+          const esimd::simd<float, kD> kr = kr_n, qr_c = qr_n;
+          const esimd::simd<float, VR> vv = vv_n;
+          if (t + 1 < T) {
+            kr_n = esimd::slm_block_load<float, kD>(slm_off(kConvBase + ((t + 1) * 3 + 1) * kD));
+            qr_n = esimd::slm_block_load<float, kD>(slm_off(kConvBase + ((t + 1) * 3 + 0) * kD));
+            vv_n = esimd::slm_block_load<float, VR>(slm_off(kConvBase + ((t + 1) * 3 + 2) * kD + i * VR));
+          }
           esimd::simd<float, kD> kn = kr;  // normalised in 1b
           if (!pre) kn = kr * rsqrt_ieee(esimd::reduce<float>(kr * kr, std::plus<>()) + 1e-6f);
           const float dc = decay[t], bt = beta[t];
@@ -433,7 +454,7 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
             Sb.template select<kD, 1>(j * kD) = kn * d + row;
           }
           if (t >= A) {
-            const esimd::simd<float, kD> qr = esimd::slm_block_load<float, kD>(slm_off(kConvBase + (t * 3 + 0) * kD));
+            const esimd::simd<float, kD> qr = qr_c;
             esimd::simd<float, kD> qn = qr;  // normalised and scaled in 1b
             if (!pre) qn = qr * (rsqrt_ieee(esimd::reduce<float>(qr * qr, std::plus<>()) + 1e-6f) * scale);
             esimd::simd<float, VR> ov;
@@ -507,6 +528,7 @@ sycl::event core_abi(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x,
   constexpr int kPerIter = (kD / kVR) * 16;  // a / b elements per iteration of the work-group
   if (s.hidden == 10 * kPerIter) return core<kVR, SWISH, NR, NP, 10, KM, TREE, CHUNK, SAVE>(q, s, rows, x, w, st, parity, ystep, core_out, chunk);
   if (s.hidden == 8 * kPerIter) return core<kVR, SWISH, NR, NP, 8, KM, TREE, CHUNK, SAVE>(q, s, rows, x, w, st, parity, ystep, core_out, chunk);
+  if (s.hidden == 5 * kPerIter) return core<kVR, SWISH, NR, NP, 5, KM, TREE, CHUNK, SAVE>(q, s, rows, x, w, st, parity, ystep, core_out, chunk);
   return core<kVR, SWISH, NR, NP, 0, KM, TREE, CHUNK, SAVE>(q, s, rows, x, w, st, parity, ystep, core_out, chunk);
 }
 template <bool SWISH, int KM>

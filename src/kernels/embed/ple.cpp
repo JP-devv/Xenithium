@@ -62,7 +62,7 @@ sycl::event ple_wait_rows(sycl::queue &q, const PleWait &w, int rows, int emb, c
       if (!ok) {
         const uint64_t t0 = esimd::rdtsc();
         while (!ok) {
-          esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
+          esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::group>();  // (poll: group scope)
           d = esimd::block_load<uint32_t, 16>(word, uc64);
           ok = d[0] == wv;
           if (!ok && esimd::rdtsc() - t0 > cycles) break;
@@ -201,17 +201,18 @@ PleEvents ple_decode(sycl::queue &q, const PleShape &s, int rows, const ple_bf16
 }
 
 PleEvents ple_rows_gate(sycl::queue &q, const PleShape &s, int lo, int hi, const ple_bf16 *emb_host, const PleWeights &w, const PleRowsScratch &sc,
-                        const ple_bf16 *res) {
+                        const ple_bf16 *res, int g0) {
   const int S = s.streams, H = s.hidden, C = s.width(), KV = s.kv_n();
   const int gate_n = gate_items(H), m = hi - lo;
   if (lo < 0 || m < 1 || !gate_n) throw std::invalid_argument("ple_rows_gate: rows / hidden");
+  if (sc.rows_kv > 0 && (m > sc.rows_kv || lo < g0 || hi - g0 > sc.rows_kv)) throw std::invalid_argument("ple_rows_gate: rows past the kv / gated scratch");
   if (!w.kv.valid() || w.kv.n < KV || w.kv.k != s.emb) throw std::invalid_argument("ple_rows_gate: kv weights do not match the shape");
   PleEvents ev;
   const size_t emb_at = static_cast<size_t>(lo) * s.emb;
   ev.up = q.memcpy(sc.emb + emb_at, emb_host + emb_at, static_cast<size_t>(m) * s.emb * sizeof(ple_bf16));
   const int kv_ld = w.kv.n;
   // a W8A8 row's result does not depend on the call around it (pf_dense.hpp), nor a W8A16 one's: the rows' bits as one call
-  ev.kv = pf_dense(q, m, w.kv, sc.emb + emb_at, s.emb, PfOut{sc.kv + static_cast<size_t>(lo) * kv_ld, nullptr, w.kv.n}, sc.a8.on());
+  ev.kv = pf_dense(q, m, w.kv, sc.emb + emb_at, s.emb, PfOut{sc.kv, nullptr, w.kv.n}, sc.a8.on());  // the call's rows from its first
   const float eps = s.eps, inv_sqrt_h = 1.f / sycl::sqrt(static_cast<float>(H));
   const ple_bf16 *nk = w.nk, *nq = w.nq, *ncw = w.ncw;
   const float *kv = sc.kv;
@@ -221,8 +222,8 @@ PleEvents ple_rows_gate(sycl::queue &q, const PleShape &s, int lo, int hi, const
       sycl::nd_range<1>(static_cast<size_t>(m) * S * gate_n, gate_n), [=](sycl::nd_item<1> it) {
         const int g = static_cast<int>(it.get_group(0)), row = lo + g / S, st_ = g % S, lid = static_cast<int>(it.get_local_id(0));
         const int per = H / gate_n;
-        const float *krow = kv + static_cast<size_t>(row) * kv_ld + static_cast<size_t>(st_) * H;
-        const float *vrow = kv + static_cast<size_t>(row) * kv_ld + C;
+        const float *krow = kv + static_cast<size_t>(row - lo) * kv_ld + static_cast<size_t>(st_) * H;
+        const float *vrow = kv + static_cast<size_t>(row - lo) * kv_ld + C;
         const ple_bf16 *qrow = res + static_cast<size_t>(row) * C + static_cast<size_t>(st_) * H;
         float kk[kGateMaxPer], qq[kGateMaxPer];
         float sk = 0.f, sq = 0.f;
@@ -262,7 +263,7 @@ PleEvents ple_rows_gate(sycl::queue &q, const PleShape &s, int lo, int hi, const
         sg = sycl::reduce_over_group(it.get_group(), sg, sycl::plus<float>());
         const float rg = sycl::rsqrt(sg / static_cast<float>(H) + eps);
         ple_bf16 *xrow = xs + static_cast<size_t>(row) * C + static_cast<size_t>(st_) * H;
-        ple_bf16 *grow = gated + static_cast<size_t>(row) * C + static_cast<size_t>(st_) * H;
+        ple_bf16 *grow = gated + static_cast<size_t>(row - g0) * C + static_cast<size_t>(st_) * H;
 #pragma unroll
         for (int j = 0; j < kGateMaxPer; ++j)
           if (j < per) {
@@ -275,9 +276,10 @@ PleEvents ple_rows_gate(sycl::queue &q, const PleShape &s, int lo, int hi, const
 }
 
 PleEvents ple_rows_conv(sycl::queue &q, const PleShape &s, int lo, int hi, int m, int64_t pos0, const PleWeights &w, const PleState &st,
-                        const PleRowsScratch &sc, ple_bf16 *res, bool ring_tail, const int32_t *rec) {
+                        const PleRowsScratch &sc, ple_bf16 *res, bool ring_tail, const int32_t *rec, int g0) {
   const int C = s.width();
   if (lo < 0 || hi <= lo || hi > m) throw std::invalid_argument("ple_rows_conv: rows");
+  if (sc.rows_kv > 0 && (lo < g0 || hi - g0 > sc.rows_kv)) throw std::invalid_argument("ple_rows_conv: rows past the gated scratch");
   PleEvents ev;
   const ple_bf16 *cw = w.conv, *xs = sc.x, *gated = sc.gated;
   ple_bf16 *ring0 = st.ring;
@@ -303,7 +305,7 @@ PleEvents ple_rows_conv(sycl::queue &q, const PleShape &s, int lo, int hi, int m
         const float cv = bfround(acc);
         const float y = bfround(cv / (1.f + sycl::exp(-cv)));
         const size_t o = static_cast<size_t>(row) * C + c;
-        res[o] = ple_bf16(static_cast<float>(res[o]) + bfround(static_cast<float>(gated[o]) + y));
+        res[o] = ple_bf16(static_cast<float>(res[o]) + bfround(static_cast<float>(gated[static_cast<size_t>(row - g0) * C + c]) + y));
       });
   if (!ring_tail) return ev;
   // The chunk's last kPleRing positions into the ring (the next steps' conv history).
@@ -320,8 +322,16 @@ PleEvents ple_rows_conv(sycl::queue &q, const PleShape &s, int lo, int hi, int m
 PleEvents ple_rows(sycl::queue &q, const PleShape &s, int m, int64_t pos0, const ple_bf16 *emb_host, const PleWeights &w, const PleState &st,
                    const PleRowsScratch &sc, ple_bf16 *res, const int32_t *rec) {
   if (m < 1) throw std::invalid_argument("ple_rows: rows");
-  PleEvents ev = ple_rows_gate(q, s, 0, m, emb_host, w, sc, res);
-  ev.conv = ple_rows_conv(q, s, 0, m, m, pos0, w, st, sc, res, true, rec).conv;
+  // blocks of the scratch's rows, in order: a block's conv reads the conv inputs of the rows before it (earlier blocks)
+  const int blk = sc.rows_kv > 0 ? sc.rows_kv : m;
+  PleEvents ev;
+  for (int b = 0; b < m; b += blk) {
+    const int e = b + blk < m ? b + blk : m;
+    const PleEvents g = ple_rows_gate(q, s, b, e, emb_host, w, sc, res, b);
+    if (b == 0) ev.up = g.up, ev.kv = g.kv;
+    ev.gate = g.gate;
+    ev.conv = ple_rows_conv(q, s, b, e, m, pos0, w, st, sc, res, e == m, rec, b).conv;
+  }
   return ev;
 }
 

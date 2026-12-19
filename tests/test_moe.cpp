@@ -1925,6 +1925,136 @@ void test_rows(xenithium::Fabric &f, const Model &m0, const char *tag, int M) {
   }
 }
 
+// A call's mailbox sum with MoeRowsWire::w16 against the split sum of the same rows on the 16-bit wire (PairSplit::bf16,
+// with half at w16 2; fp32 at 0): bit for bit on every card. qwen38's prompt calls take the mailbox under
+// kPfSplitMinRows rows and the split from there, so this is what keeps a row's bits whatever the size of its call.
+void test_rows_w16(xenithium::Fabric &f, const Model &m0, const char *tag, int C, int M) {
+  Model m = m0;
+  m.s.tp = true;
+  m.s.down_bf16 = true;
+  const int H = m.s.hidden;
+  const size_t Cz = static_cast<size_t>(C);
+  std::vector<Card> d;
+  std::vector<k::MoeShape> s(Cz, m.s);
+  std::vector<k::MoeRowsScratch> rs(Cz);
+  std::vector<k::MoeRowsWire> rw(Cz);
+  std::vector<k::PairSplit> sp(Cz);
+  std::vector<bf16 *> x(Cz), omail(Cz), osplit(Cz);
+  std::vector<std::vector<void *>> mem(Cz);
+  std::mt19937 rng(7171u + static_cast<unsigned>(M + C));
+  std::normal_distribution<float> nd(0.f, 1.f);
+  std::vector<float> xv(static_cast<size_t>(M) * H);
+  for (auto &v : xv) v = k::bf16_value(k::bf16_bits(nd(rng)));
+  const auto xb = bits_of(xv);
+  k::WireQuad rq;
+  rq.cards = C;
+  for (int c = 0; c < C; ++c) {
+    d.push_back(make_card(f, c, m, C));
+    s[c].cards = C, s[c].card = c;
+    auto &q = f.compute(c);
+    auto dev = [&](size_t bytes) {
+      void *p = f.alloc(c, std::max<size_t>(bytes, 64));
+      mem[c].push_back(p);
+      return p;
+    };
+    auto box = [&](size_t bytes) {
+      void *p = f.alloc_mailbox(c, bytes);
+      mem[c].push_back(p);
+      return p;
+    };
+    rq.inbox[c] = static_cast<uint32_t *>(box(k::moe_rows_wire_words(s[c], M) * 4));
+    k::moe_rows_wire_init(q, s[c], M, rq.inbox[c]).wait();
+    rw[c].error = static_cast<uint32_t *>(dev(4096));
+    q.memset(rw[c].error, 0, 64).wait();
+    rw[c].rows_max = M;
+    rs[c] = rows_scratch(f, c, s[c], M, m.router_n, mem[c]);
+    rs[c].part = static_cast<float *>(dev(static_cast<size_t>(M) * H * 4));
+    x[c] = static_cast<bf16 *>(dev(xb.size() * 2));
+    q.memcpy(x[c], xb.data(), xb.size() * 2).wait();
+    omail[c] = static_cast<bf16 *>(dev(xb.size() * 2));
+    osplit[c] = static_cast<bf16 *>(dev(xb.size() * 2));
+    k::PairSplit &p = sp[c];
+    p.cards = C, p.card = c, p.rows_max = M, p.n_max = H;
+    p.recv = static_cast<float *>(dev(k::pair_split_recv_elems(M, H, C) * 4));
+    p.flags = static_cast<uint32_t *>(box(k::kPairSplitFlagBytes));
+    q.memset(p.flags, 0, k::kPairSplitFlagBytes).wait();
+    p.error = rw[c].error;
+    p.stage = static_cast<bf16 *>(dev(k::pair_split_stage_elems(M, H, C) * 2));
+    auto *tab = static_cast<uint32_t *>(dev(k::kPairSplitSeqTabBytes));
+    k::pair_split_seq_tab_init(q, tab).wait();
+    p.seq_tab = tab;
+  }
+  for (int c = 0; c < C; ++c) {
+    rw[c].quad = rq, rw[c].quad.card = c;
+    for (int o = 0; o < C; ++o) sp[c].recv_of[o] = sp[o].recv, sp[c].flags_of[o] = sp[o].flags;
+  }
+  uint32_t seq = 0;
+  int parity = 0;
+  std::vector<uint16_t> fp32_bits;
+  for (const int w16 : {0, 1, 2}) {
+    for (int c = 0; c < C; ++c) {
+      k::MoeRowsWire w = rw[c];
+      w.w16 = w16;
+      k::moe_rows(f.compute(c), s[c], M, x[c], d[c].w, rs[c], &w, parity, omail[c]);
+    }
+    for (int c = 0; c < C; ++c) f.compute(c).wait_and_throw();
+    parity ^= 1;
+    const auto a = read16(f.compute(0), omail[0], xb.size());
+    bool same = true;
+    for (int c = 1; c < C; ++c) same &= read16(f.compute(c), omail[c], a.size()) == a;
+    if (w16 == 0) fp32_bits = a;
+    std::vector<sycl::queue *> qs(Cz);
+    std::vector<const float *> part(Cz);
+    std::vector<bf16 *> outp(Cz);
+    std::vector<k::PairSplit> ss(sp);
+    std::vector<k::PairSplitAdd> ad(Cz);
+    for (int c = 0; c < C; ++c) {
+      k::MoeRowsWire w = rw[c];
+      w.split = true;
+      k::moe_rows(f.compute(c), s[c], M, x[c], d[c].w, rs[c], &w, 0, osplit[c]);
+      qs[c] = &f.compute(c), part[c] = rs[c].part, outp[c] = osplit[c];
+      ss[c].bf16 = w16 > 0, ss[c].half = w16 == 2;
+      ad[c] = k::PairSplitAdd{rs[c].sy, rs[c].sg};
+    }
+    seq = k::pair_split_next_seq(seq);
+    k::pair_split_rows(qs.data(), M, H, part.data(), outp.data(), ss.data(), seq, ad.data());
+    for (int c = 0; c < C; ++c) f.compute(c).wait_and_throw();
+    bool split_same = true;
+    for (int c = 0; c < C; ++c) split_same &= read16(f.compute(c), osplit[c], a.size()) == a;
+    // the same rows in short mailbox calls (the prompt path's sizes under its split threshold): each row's bits are
+    // the longer call's, so the split sum's
+    bool short_same = true;
+    for (const int sub : {1, 6, 13, 23}) {
+      if (sub >= M) continue;
+      for (int c = 0; c < C; ++c) {
+        k::MoeRowsWire w = rw[c];
+        w.w16 = w16;
+        k::moe_rows(f.compute(c), s[c], sub, x[c], d[c].w, rs[c], &w, parity, omail[c]);
+      }
+      for (int c = 0; c < C; ++c) f.compute(c).wait_and_throw();
+      parity ^= 1;
+      const size_t n = static_cast<size_t>(sub) * H;
+      for (int c = 0; c < C; ++c) short_same &= read16(f.compute(c), omail[c], n) == std::vector<uint16_t>(a.begin(), a.begin() + static_cast<std::ptrdiff_t>(n));
+    }
+    uint32_t err = 0;
+    for (int c = 0; c < C; ++c) {
+      uint32_t e = 0;
+      f.compute(c).memcpy(&e, rw[c].error, 4).wait();
+      err |= e;
+    }
+    // (the 16-bit operands must move the sum's bits, or the case would pass without the rounding)
+    const bool moved = w16 == 0 || a != fp32_bits;
+    char what[320];
+    std::snprintf(what, sizeof what, "%s, %d cards, rows %d: the mailbox sum with w16 %d == the split sum on the %s wire, bit for bit on every card%s; calls of 1, 6, 13 and 23 of the rows give the same rows; no timeout",
+                  tag, C, M, w16, w16 == 0 ? "fp32" : w16 == 1 ? "bf16" : "half", w16 == 0 ? "" : "; other bits than the fp32 sum");
+    expect(same && split_same && short_same && moved && err == 0, what);
+  }
+  for (int c = 0; c < C; ++c) {
+    for (void *p : mem[c]) f.release(p);
+    free_card(f, d[c]);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2015,8 +2145,17 @@ int main() {
       tp4_wide.s.rows_cap = k::kMoeRows;
       test_cards(f4, tp4_wide, "model dims, TP4, 128-row scratch");
       for (int M : {1, 37, 300}) test_rows_quad(f4, tp4, "model dims, TP4", M);
+      test_rows_w16(f4, tp4, "model dims, TP4", k::kWireCardsMax, 37);
     } else {
       std::printf("[SKIP] four-card MoE: %zu card(s) visible\n", loader.size());
+    }
+    if (loader.size() >= static_cast<size_t>(k::kCardsMax)) {  // TP5 (128 columns per card, the five-card wires)
+      xenithium::Fabric f5(loader, {0, 1, 2, 3, 4});
+      Model tp5 = make_model(2560, 640, 640, 512, 10, 12, 11u);
+      tp5.s.tp = true;
+      for (int M : {24, 37}) test_rows_w16(f5, tp5, "model dims, TP5", k::kCardsMax, M);
+    } else {
+      std::printf("[SKIP] five-card MoE: %zu card(s) visible\n", loader.size());
     }
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());

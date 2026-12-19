@@ -47,6 +47,7 @@ MoeSet MoeSet::from(const load::DenseStore &dense, const Config &cfg, int cards,
       kernels::MoeWeights w;
       const auto &r = dense.at(c, L + "gate.weight");
       w.router = kernels::streamed(r.dense());  // read once a step: 1-8-row loads past L2 (kernels::DenseL2)
+      if (c4_route_env(cards) && c == cards - 1) w.router = r.dense();  // (XEN_C4_ROUTE: staged in L2, hc.cpp)
       w.shared_gu = dense.at(c, L + "shared_expert.gate_proj.weight").dense();
       w.shared_down = dense.at(c, L + "shared_expert.down_proj.weight").dense();
       w.blob = blob;

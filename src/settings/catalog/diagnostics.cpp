@@ -241,6 +241,63 @@ constexpr Setting kEntries[] = {
          "`gdn-tree8-save=tree-s`  that state in device memory like the others, two work-groups an Xe core\n"
          "\n"
          "Output: identical (every form gives the same bits)."},
+    {.key = "XEN_STEP_TRACE", .label = "Decode step trace", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .hidden = true,
+     .brief = "Diagnostic: one log line per decode step (`tr <ms since the first> st <sequences> <rows> <verify ms> <sample ms> <accept ms>`) and "
+         "per prompt call (`tr pf <rows> <ms>`).\n"
+         "\n"
+         "Takes: - a little speed, a large log."},
+    {.key = "XEN_STEP_HOST", .label = "Decode step host timeline", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .hidden = true,
+     .brief = "Diagnostic: the host's share of a decode step, averaged over 256 steps per sequence count: `step-host` (layout, verify submit, "
+         "picks, host sample, accept, the gap between steps) and, on qwen38, `verify-host` (ids, graph submit, rows read, submit -> done)."},
+    {.key = "XEN_STEP_DRAIN", .label = "Queued work before a step", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .brief = "qwen38 diagnostic: waits for every card's queue before each verify and logs the average wait per sequence count (`verify-drain`): "
+         "the work still queued when a step starts.\n"
+         "\n"
+         "Takes: - generation speed. Never use it to measure speed."},
+    {.key = "XEN_DRAFT_TIME", .label = "Drafter pass timing", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .brief = "qwen38 diagnostic: the MTP drafter's host submit and wait times per call, averaged and logged (`draft_pass1`, `draft_chain`, "
+         "`draft_chains`)."},
+    {.key = "XEN_VRAM_TRACE", .label = "VRAM allocation trace", .group = Group::diagnostics, .kind = Kind::integer, .bounds = {.lo = 0, .hi = 2, .empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .brief = "qwen38 diagnostic. `1`: the free VRAM per card after each load stage. `2`: also every allocation of 8 MiB or more on card 0 with its"
+         " source line, and every mailbox of 1 MiB or more."},
+    {.key = "XEN_GRAPH_LOG", .label = "Recorded graph log", .group = Group::diagnostics, .kind = Kind::integer, .bounds = {.lo = 0, .hi = 2, .empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .brief = "qwen38 diagnostic. `1`: a `graph-log:` line every 16 recorded step graphs and every 32 drafter graphs (how many, the time they took,"
+         " how many are alive or were evicted). `2`: also each recorded graph's key."},
+    {.key = "XEN_PF_WALL", .label = "Prompt chunk wall time", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .brief = "qwen38 diagnostic: each prompt chunk's host submit and wall time; the cards are drained after each chunk.\n"
+         "\n"
+         "Takes: - prompt reading speed. Never use it to measure speed."},
+    {.key = "XEN_PF_PHASES", .label = "Prompt call phase stamps", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .brief = "qwen38 diagnostic: GPU clock stamps around a prompt call's phases on every card (`pf-phases`: device time per card from the start to"
+         " the end of its launches, and the idle gaps between).\n"
+         "\n"
+         "Takes: - a little prompt reading speed."},
+    {.key = "XEN_PF_HOLD_MS", .label = "Prompt chunk hold (experiment)", .group = Group::diagnostics, .kind = Kind::integer, .bounds = {.lo = 0, .empty_ok = true},
+     .unit = "ms", .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .brief = "qwen38 experiment, with XEN_PF_WALL: keeps every card busy for this long after a chunk's first launches, to tell host submission "
+         "from card time."},
+    {.key = "XEN_PF_WIRE_STATS", .label = "16-bit prompt wire peaks", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .brief = "qwen38 diagnostic: the largest magnitude each card converted for the 16-bit prompt wire, logged every 4,096 conversions (an operand "
+         "near the half format's range would show here)."},
+    {.key = "XEN_MTP_PF_SUM", .label = "Drafter prompt pass checksums", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .brief = "qwen38 diagnostic: checksums per card of what the drafter's prompt pass reads after its first launches; equal sums on two paths mean"
+         " the same bits (XEN_PF_STATE_LIGHT against the copies)."},
+    {.key = "XEN_DEC_PF_TEST", .label = "Mixer weights into L2 first", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .brief = "qwen38 diagnostic: prefetches each mixer's weights into L2 in a launch of its own before the mixer (serial), to see what a warm L2 "
+         "is worth to a kernel.\n"
+         "\n"
+         "Takes: - generation speed."},
 };
 
 }  // namespace

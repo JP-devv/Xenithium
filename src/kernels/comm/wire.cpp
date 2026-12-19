@@ -1,10 +1,15 @@
 // Xenithium · two-card sum of fp32 partials (see wire.hpp).
+#include "l2pf.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+
+#include "xenithium/util/env.hpp"
 
 #include <sycl/ext/intel/esimd.hpp>
 
@@ -52,15 +57,21 @@ inline esimd::simd<float, COLS> exchange(esimd::simd<float, COLS> acc, uint32_t 
 // with the other pair. B16: hop 1 sends bf16(own) (the bf16 wire's operand), hop 2 the pair's fp32 sum.
 template <bool B16, int COLS>
 inline esimd::simd<float, COLS> exchange_quad(esimd::simd<float, COLS> acc, mail::QuadPeers p, size_t at, size_t hop_words, uint64_t wait_cycles,
-                                              uint32_t *error) SYCL_ESIMD_FUNCTION {
+                                              uint32_t *error, bool half = false) SYCL_ESIMD_FUNCTION {
   if constexpr (B16) {
     const esimd::simd<bf16, COLS> mb = acc;
+    if (p.penta) {  // five cards: the bf16 operands summed in fp32 in the penta's order (the split sum's bits), fp32 words
+      // half (PairRowsWire::half): the operands take the half encoding's rounding, as the owner sums' (PairSplit::half)
+      if (half) return mail::quad_sum<COLS>(split::half_wire_value<COLS>(acc), p, at, hop_words, kPairMailEmpty, wait_cycles, error);
+      return mail::quad_sum<COLS>(esimd::simd<float, COLS>(mb), p, at, hop_words, kPairMailEmpty, wait_cycles, error);
+    }
     mail::mail_send_words<COLS / 2>(p.partner + at, mail::pack_bf16<COLS>(mb), kPairMailEmpty, mail::kNanPairWord);
     const esimd::simd<uint32_t, COLS / 2> got = mail::mail_take_words<COLS / 2>(p.own + at, kPairMailEmpty, wait_cycles, error, mail::kNanPairWord);
     const esimd::simd<float, COLS> pair = esimd::simd<float, COLS>(mb) + esimd::simd<float, COLS>(mail::unpack_bf16<COLS>(got));
     return mail::quad_hop2<COLS>(pair, p, at, hop_words, kPairMailEmpty, wait_cycles, error);
   } else {
-    return mail::quad_sum<COLS>(acc, p, at, hop_words, kPairMailEmpty, wait_cycles, error);
+    // (decode, PairWire::half16: `half` = the operand at its half's value, fp32 words)
+    return mail::quad_sum<COLS>(half ? mail::half_value<COLS>(acc) : acc, p, at, hop_words, kPairMailEmpty, wait_cycles, error);
   }
 }
 
@@ -74,14 +85,19 @@ sycl::event reduce(sycl::queue &q, int rows, int n, const float *part, PairWire 
   const int chunks = n / COLS;
   const mail::QuadPeers qp = QUAD ? mail::quad_peers(wire.quad) : mail::QuadPeers{};
   const size_t hop_words = 2ull * kM * static_cast<size_t>(n);  // (quad) hop 2's slot region after hop 1's
+  const int pfr = WIRE ? l2pf_rows(wire.pf, chunks) : 0;
   return q.parallel_for<PairReduceK<WIRE, B16, COLS, QUAD>>(
-      sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(chunks)}, {1, 1}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+      sycl::nd_range<2>({static_cast<size_t>(rows + pfr), static_cast<size_t>(chunks)}, {1, 1}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
         // a (row, chunk) grid: the ids come from the launch, not from a division by the run-time chunk count in every item
         const int r = static_cast<int>(it.get_global_id(0)), c0 = static_cast<int>(it.get_global_id(1)) * COLS;
+        if (WIRE && r >= rows) {  // the prefetch rows (L2Pf)
+          l2pf_lines(wire.pf, static_cast<uint32_t>((r - rows) * chunks + c0 / COLS), static_cast<uint32_t>(pfr * chunks));
+          return;
+        }
         esimd::simd<float, COLS> acc = esimd::block_load<float, COLS>(part + static_cast<size_t>(r) * n + c0);
         if constexpr (QUAD) {
           const size_t at = (static_cast<size_t>(parity) * kM + r) * n + c0;
-          acc = exchange_quad<B16, COLS>(acc, qp, at, hop_words, wire.wait_cycles, wire.error);
+          acc = exchange_quad<B16, COLS>(acc, qp, at, hop_words, wire.wait_cycles, wire.error, !B16 && wire.half16);
         } else if constexpr (WIRE) {
           const size_t at = (static_cast<size_t>(parity) * kM + r) * n + c0;  // bf16: the fp32 layout's slot, its first half used
           acc = exchange<B16, COLS>(acc, wire.peer_inbox + at, wire.inbox + at, wire.wait_cycles, wire.error);
@@ -166,7 +182,7 @@ sycl::event reduce_rows(sycl::queue &q, int m, int n, const float *part, PairRow
         esimd::simd<float, COLS> acc = esimd::block_load<float, COLS>(part + static_cast<size_t>(r) * n + c0);
         if constexpr (QUAD) {
           const size_t at = (static_cast<size_t>(parity) * wire.rows_max + r) * wire.n_max + c0;
-          acc = exchange_quad<B16, COLS>(acc, qp, at, hop_words, wire.wait_cycles, wire.error);
+          acc = exchange_quad<B16, COLS>(acc, qp, at, hop_words, wire.wait_cycles, wire.error, wire.half);
         } else if constexpr (WIRE) {
           const size_t at = (static_cast<size_t>(parity) * wire.rows_max + r) * wire.n_max + c0;  // bf16: the fp32 slot, its first half used
           acc = exchange<B16, COLS>(acc, wire.peer_inbox + at, wire.inbox + at, wire.wait_cycles, wire.error);
@@ -181,13 +197,14 @@ class PairFlagK;
 class PairWaitK;
 template <bool ADD, bool B16, int W>
 class PairSumK;
-template <bool ADD, bool B16, int W>
-class QuadSumK;  // the four-card owner sum
+template <bool ADD, int B16, int W>
+class QuadSumK;  // the four-card owner sum (B16: 0 fp32, 1 bf16, 2 the half encoding)
 class QuadWaitK;  // the wait for the other cards' flag lines
 constexpr int kSumCols = 256;  // the split sum's columns per item
 using split::kPeerLd;
 class PairSendBf16K;
 class QuadSendBf16K;
+class QuadSendHalfK;
 
 // One word of the peer's flag line = seq, after this queue's earlier copies (in order).
 sycl::event flag_store(sycl::queue &q, uint32_t *peer_line, uint32_t seq) {
@@ -204,7 +221,7 @@ sycl::event flag_wait(sycl::queue &q, const uint32_t *line, uint32_t seq, uint64
     esimd::simd<uint32_t, 4> v = esimd::block_load<uint32_t, 4>(line, mail::kUc);
     const uint64_t t0 = esimd::rdtsc();
     while (v[0] != seq) {
-      esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
+      esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::group>();  // (poll: group scope)
       v = esimd::block_load<uint32_t, 4>(line, mail::kUc);
       if (v[0] != seq && esimd::rdtsc() - t0 > wait_cycles) {
         error[0] = 1u;
@@ -223,9 +240,9 @@ sycl::event flag_wait(sycl::queue &q, const uint32_t *line, uint32_t seq, uint64
 // Four cards: spin until every other card's flag line (base + 4 s, s != card) holds seq, one line after the
 // other (bounded: error + give up); span: [entry, exit] of the whole wait.
 sycl::event flag_wait_others(sycl::queue &q, const uint32_t *base, int card, int cards, uint32_t seq, uint64_t wait_cycles, uint32_t *error,
-                             uint64_t *span = nullptr) {
+                             uint64_t *span = nullptr, int silent = -1) {
   return q.parallel_for<QuadWaitK>(sycl::range<1>(1), [=](sycl::id<1>) SYCL_ESIMD_KERNEL {
-    const uint64_t t0 = split::wait_flag_lines(base, card, cards, seq, wait_cycles, error);
+    const uint64_t t0 = split::wait_flag_lines(base, card, cards, seq, wait_cycles, error, silent);
     if (span) split::write_span(span, t0);
   });
 }
@@ -237,6 +254,19 @@ sycl::event stamp(sycl::queue &q, uint64_t *at) {
   return q.parallel_for<StampK>(sycl::range<1>(1), [=](sycl::id<1>) SYCL_ESIMD_KERNEL {
     esimd::simd<uint64_t, 1> v(esimd::rdtsc());
     v.copy_to(at);
+  });
+}
+
+class L2PrefetchK;
+// Lines [p, p + bytes) into L2 (lsc prefetch, L1 uncached / L2 cached): 256 bytes a work-item.
+sycl::event l2_prefetch(sycl::queue &q, const void *p, size_t bytes) {
+  const size_t items = (bytes + 255) / 256, wg = 16, n = (items + wg - 1) / wg * wg;
+  const uint8_t *b = static_cast<const uint8_t *>(p);
+  return q.parallel_for<L2PrefetchK>(sycl::nd_range<1>(n, wg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    const size_t i = it.get_global_id(0);
+    if (i >= items) return;
+    esimd::prefetch<uint32_t, 64>(reinterpret_cast<const uint32_t *>(b + i * 256),
+                                  esimd::properties{esimd::alignment<256>, esimd::cache_hint_L1<esimd::cache_hint::uncached>, esimd::cache_hint_L2<esimd::cache_hint::cached>});
   });
 }
 
@@ -282,14 +312,15 @@ void pair_split_owner_rows(int card, int m, int *lo, int *hi, int cards) {
 namespace {
 void check_split(int m, int n, const PairSplit &sp) {
   if (m < 1 || n % kCols) throw std::invalid_argument("pair_split_rows: shape");
-  if (sp.cards == kWireCardsMax) {
-    bool named = sp.card >= 0 && sp.card < kWireCardsMax;
-    for (int c = 0; c < kWireCardsMax; ++c) named = named && sp.recv_of[c] && sp.flags_of[c];
+  if (sp.cards == kWireCardsMax || sp.cards == kCardsMax) {
+    bool named = sp.card >= 0 && sp.card < sp.cards;
+    for (int c = 0; c < sp.cards; ++c) named = named && sp.recv_of[c] && sp.flags_of[c];
     if (!named || !sp.recv || !sp.flags || !sp.error || n > sp.n_max || m > sp.rows_max || (sp.bf16 && (!sp.stage || n % kSumCols)))
-      throw std::invalid_argument("pair_split_rows: four-card split buffers (every card's recv and flags, this card's index)");
+      throw std::invalid_argument("pair_split_rows: four- / five-card split buffers (every card's recv and flags, this card's index)");
+    if (sp.silent >= sp.cards || (sp.silent >= 0 && !sp.zero)) throw std::invalid_argument("pair_split_rows: a silent source needs its zeros");
     return;
   }
-  if (sp.cards != 2) throw std::invalid_argument("pair_split_rows: two or four cards");
+  if (sp.cards != 2) throw std::invalid_argument("pair_split_rows: two, four or five cards");
   if (!sp.recv || !sp.flags || !sp.peer_flags || !sp.peer_recv || !sp.error || n > sp.n_max || m > sp.rows_max || (sp.bf16 && (!sp.stage || n % kSumCols)))
     throw std::invalid_argument("pair_split_rows: split buffers");
 }
@@ -310,6 +341,51 @@ sycl::event to_bf16(sycl::queue &q, const float *part, bf16 *st, int lo, int hi,
     }
   });
 }
+// XEN_PF_WIRE_STATS (diagnostic): a host word per card that to_half's items raise to the largest |partial| they convert,
+// without a lock (a lost update leaves another large value); printed every 4,096 conversions.
+float *half_peak(sycl::queue &q, int card) {
+  static const bool on = util::env_flag("XEN_PF_WIRE_STATS");
+  if (!on || card < 0 || card >= kCardsMax) return nullptr;
+  static float *w[kCardsMax] = {};
+  static std::atomic<uint64_t> calls{0};
+  if (!w[card]) {
+    float *p = sycl::malloc_host<float>(16, q);
+    p[0] = 0.f;
+    w[card] = p;
+  }
+  if ((calls.fetch_add(1) & 4095) == 4095) {
+    std::string line;
+    for (int c = 0; c < kCardsMax; ++c) line += (c ? " / " : "") + (w[c] ? std::to_string(w[c][0]) : std::string("-"));
+    std::fprintf(stderr, "wire-stats: largest |partial| on the half wire so far, by card: %s (finite up to %.0f)\n", line.c_str(),
+                 static_cast<double>(split::kHalfWireMax / split::kHalfWireScale));
+  }
+  return w[card];
+}
+// to_bf16 for the half encoding (PairSplit::half): rows [lo, hi) of part as halves of the scaled, clamped value
+// (split::to_half_wire) into the same rows of st (halves in the stage's 16-bit elements).
+sycl::event to_half(sycl::queue &q, const float *part, bf16 *st, int lo, int hi, int n, float *peak) {
+  const size_t items = static_cast<size_t>(hi - lo) * n / (4 * kCols);
+  const float *src = part + static_cast<size_t>(lo) * n;
+  sycl::half *dst = reinterpret_cast<sycl::half *>(st) + static_cast<size_t>(lo) * n;
+  return q.parallel_for<QuadSendHalfK>(sycl::nd_range<1>(items, items % 16 == 0 ? 16 : 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    const size_t base = it.get_global_id(0) * (4 * kCols);
+    esimd::simd<float, kCols> v[4];
+#pragma unroll
+    for (int p = 0; p < 4; ++p) v[p] = esimd::block_load<float, kCols>(src + base + p * kCols);
+    if (peak) {
+      esimd::simd<float, kCols> a = esimd::abs(v[0]);
+#pragma unroll
+      for (int p = 1; p < 4; ++p) a = esimd::max(a, esimd::abs(v[p]));
+      const float mx = esimd::hmax<float>(a);
+      if (mx > peak[0]) peak[0] = mx;
+    }
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      const esimd::simd<sycl::half, kCols> hv = split::to_half_wire<kCols>(v[p]);
+      hv.copy_to(dst + base + p * kCols);
+    }
+  });
+}
 // a source card's slot in a four-card recv
 size_t quad_slot(const PairSplit &sp, int src) { return static_cast<size_t>(src) * ((sp.rows_max + sp.cards - 1) / sp.cards) * sp.n_max; }
 // The flag after a copy: on the side queue a 16-byte copy of the table's line (the copy engine, in
@@ -325,12 +401,17 @@ sycl::event flag_after(sycl::queue &q, uint32_t *peer_line, uint32_t seq, bool s
 sycl::event pair_split_send(sycl::queue &q, sycl::queue *side, int card, int m, int n, const float *part, const PairSplit &sp, uint32_t seq) {
   check_split(m, n, sp);
   if (seq == 0 || seq >= kPairSplitSeqs || (side && !sp.seq_tab)) throw std::invalid_argument("pair_split_send: seq / its table");
-  if (sp.cards == kWireCardsMax) {  // every other card's rows into its recv slot `card`, then its flag line
+  if (sp.cards >= kWireCardsMax) {  // every other card's rows into its recv slot `card`, then its flag line
     if (card != sp.card) throw std::invalid_argument("pair_split_send: the card is not the split's");
+    if (card == sp.silent) throw std::invalid_argument("pair_split_send: a silent source sends nothing");
     int lo = 0, hi = 0;
     pair_split_owner_rows(card, m, &lo, &hi, sp.cards);
     sycl::queue &cq = side ? *side : q;
-    if (sp.bf16) {  // the other cards' rows as bf16 into the stage (same rows)
+    if (sp.bf16 && sp.half) {  // the other cards' rows as halves into the stage (same rows)
+      float *peak = half_peak(q, card);
+      if (lo > 0) to_half(q, part, sp.stage, 0, lo, n, peak);
+      if (hi < m) to_half(q, part, sp.stage, hi, m, n, peak);
+    } else if (sp.bf16) {  // the other cards' rows as bf16 into the stage (same rows)
       if (lo > 0) to_bf16(q, part, sp.stage, 0, lo, n);
       if (hi < m) to_bf16(q, part, sp.stage, hi, m, n);
     }
@@ -400,13 +481,18 @@ QuadOwnerSum owner_sum_of(int m, int n, const float *part, bf16 *out, const Pair
   const size_t at = static_cast<size_t>(r0) * n;
   os.own = part + at;
   for (int s = 0; s < sp.cards; ++s)  // (bf16 wire: bf16 slots at the same element offsets, as the sender writes them)
-    os.slot[s] = sp.bf16 ? reinterpret_cast<const float *>(reinterpret_cast<const bf16 *>(sp.recv) + quad_slot(sp, s)) : sp.recv + quad_slot(sp, s);
+    os.slot[s] = s == sp.silent ? sp.zero
+                 : sp.bf16    ? reinterpret_cast<const float *>(reinterpret_cast<const bf16 *>(sp.recv) + quad_slot(sp, s))
+                              : sp.recv + quad_slot(sp, s);
+  os.silent = sp.silent;
   os.recv_flags = sp.flags + kPairSplitRecvWord;
   if (add) os.add_p = add->p + at, os.add_scale = add->scale + r0;
   os.out = out + at;
   os.card = sp.card, os.rows = r1 - r0, os.n = n;
+  os.cards = sp.cards;
   os.seq = seq;
   os.bf16 = sp.bf16;
+  os.half = sp.bf16 && sp.half;
   os.wait_cycles = sp.wait_cycles;
   os.error = sp.error;
   os.wait_span = sp.wait_span;
@@ -416,10 +502,10 @@ QuadOwnerSum owner_sum_of(int m, int n, const float *part, bf16 *out, const Pair
 // pair_split_finish for four cards (PairSplit::cards 4).
 PairSplitEvents quad_split_finish(sycl::queue *const q[], sycl::queue *const side[], int m, int n, const float *const part[], bf16 *const out[],
                                   const PairSplit sp[], uint32_t seq, const PairSplitAdd *add, SplitRows rows) {
-  constexpr int C = kWireCardsMax;
+  const int C = sp[0].cards;
   for (int c = 0; c < C; ++c) {
     check_split(m, n, sp[c]);
-    if (sp[c].cards != C || sp[c].card != c) throw std::invalid_argument("pair_split_finish: four cards in order");
+    if (sp[c].cards != C || sp[c].card != c) throw std::invalid_argument("pair_split_finish: four / five cards in order");
     if (seq == 0 || seq >= kPairSplitSeqs || (side && side[c] && !sp[c].seq_tab)) throw std::invalid_argument("pair_split_finish: seq / its table");
   }
   PairSplitEvents ev;
@@ -427,19 +513,22 @@ PairSplitEvents quad_split_finish(sycl::queue *const q[], sycl::queue *const sid
     int r0 = 0, r1 = 0;
     pair_split_owner_rows(c, m, &r0, &r1, C);
     const int rn = r1 - r0;
-    ev.recv[c] = flag_wait_others(*q[c], sp[c].flags + kPairSplitRecvWord, c, C, seq, sp[c].wait_cycles, sp[c].error, sp[c].wait_span);
+    ev.recv[c] = flag_wait_others(*q[c], sp[c].flags + kPairSplitRecvWord, c, C, seq, sp[c].wait_cycles, sp[c].error, sp[c].wait_span, sp[c].silent);
     sycl::queue &cq = side && side[c] ? *side[c] : *q[c];
     if (rn > 0) {
       const QuadOwnerSum os = owner_sum_of(m, n, part[c], out[c], sp[c], seq, add ? &add[c] : nullptr);
       const float *a = os.own;
-      const float *b0 = os.slot[0], *b1 = os.slot[1], *b2 = os.slot[2], *b3 = os.slot[3];
+      const float *b0 = os.slot[0], *b1 = os.slot[1], *b2 = os.slot[2], *b3 = os.slot[3], *b4 = os.slot[4];
+      const bool five = C == kCardsMax;
       bf16 *o = os.out;
       const float *ap = os.add_p, *as = os.add_scale;
       const int own = c;
       const uint32_t opaque0 = static_cast<uint32_t>(m < 0);  // 0 (m >= 1): a kernel argument, unknown to the compiler
-      // (p0 + p1) + (p2 + p3) per element, the four-card mailbox's order (bf16 wire: each p bf16, the sums fp32)
+      // (p0 + p1) + (p2 + p3) per element, the four-card mailbox's order (bf16 wire: each p bf16, the sums fp32; the half
+      // encoding: each p its half wire value)
       auto body = [&](auto ADD, auto B16, auto WIDE) {
-        constexpr bool kAdd = decltype(ADD)::value, kB16 = decltype(B16)::value;
+        constexpr bool kAdd = decltype(ADD)::value;
+        constexpr int kB16 = decltype(B16)::value;  // 0 fp32, 1 bf16, 2 half
         constexpr int kW = decltype(WIDE)::value ? kSumCols : kCols, kP = kW / kCols;
         const int wch = n / kW;
         const size_t items = static_cast<size_t>(rn) * wch;
@@ -448,11 +537,11 @@ PairSplitEvents quad_split_finish(sycl::queue *const q[], sycl::queue *const sid
           const size_t id = it.get_global_id(0);
           const int r = static_cast<int>(id / wch);
           const size_t base = static_cast<size_t>(r) * n + (id % wch) * kW;
-          const float *const b[kWireCardsMax] = {b0, b1, b2, b3};
+          const float *const b[kCardsMax] = {b0, b1, b2, b3, b4};
 #pragma unroll
           for (int p = 0; p < kP; ++p) {
             const size_t off = base + p * kCols;
-            const esimd::simd<bf16, kCols> v = split::owner_value<kAdd, kB16>(own, a, b, ap, kAdd ? as[r] : 0.f, off, opaque0);
+            const esimd::simd<bf16, kCols> v = split::owner_value<kAdd, kB16>(own, a, b, ap, kAdd ? as[r] : 0.f, off, opaque0, five);
             v.copy_to(o + off);
           }
         });
@@ -461,11 +550,13 @@ PairSplitEvents quad_split_finish(sycl::queue *const q[], sycl::queue *const sid
         if (n % kSumCols == 0) body(ADD, B16, std::true_type{});
         else body(ADD, B16, std::false_type{});
       };
-      if (add) {
-        sp[c].bf16 ? run(std::true_type{}, std::true_type{}) : run(std::true_type{}, std::false_type{});
-      } else {
-        sp[c].bf16 ? run(std::false_type{}, std::true_type{}) : run(std::false_type{}, std::false_type{});
-      }
+      auto run_wire = [&](auto ADD) {
+        if (os.half) run(ADD, std::integral_constant<int, 2>{});
+        else if (os.bf16) run(ADD, std::integral_constant<int, 1>{});
+        else run(ADD, std::integral_constant<int, 0>{});
+      };
+      if (add) run_wire(std::true_type{});
+      else run_wire(std::false_type{});
       if (rows == SplitRows::owner) continue;  // the sum stays with its owner
       if (&cq != q[c]) cq.ext_oneapi_submit_barrier({ev.sum[c]});
       for (int k = 1; k < C; ++k) {  // (rotated as the sends)
@@ -487,18 +578,18 @@ PairSplitEvents quad_split_finish(sycl::queue *const q[], sycl::queue *const sid
 
 QuadOwnerSum pair_split_owner_sum(int m, int n, const float *part, bf16 *out, const PairSplit &sp, uint32_t seq, const PairSplitAdd *add) {
   check_split(m, n, sp);
-  if (sp.cards != kWireCardsMax) throw std::invalid_argument("pair_split_owner_sum: four cards");
+  if (sp.cards != kWireCardsMax && sp.cards != kCardsMax) throw std::invalid_argument("pair_split_owner_sum: four or five cards");
   if (seq == 0 || seq >= kPairSplitSeqs) throw std::invalid_argument("pair_split_owner_sum: seq");
   if (!part || !out || !sp.recv || !sp.flags || !sp.error || (add && (!add->p || !add->scale)))
     throw std::invalid_argument("pair_split_owner_sum: the partial, out, recv, flags, error word and the add term's buffers");
-  if (reinterpret_cast<uintptr_t>(sp.flags + kPairSplitRecvWord) % 64)  // a consumer polls the four lines in one load
-    throw std::invalid_argument("pair_split_owner_sum: the recv flag lines must start a 64-byte line");
+  if (reinterpret_cast<uintptr_t>(sp.flags + kPairSplitRecvWord) % (sp.cards == kCardsMax ? 128 : 64))  // a consumer polls the lines in one load
+    throw std::invalid_argument("pair_split_owner_sum: the recv flag lines must start a 64-byte line (five cards: 128)");
   return owner_sum_of(m, n, part, out, sp, seq, add);
 }
 
 PairSplitEvents pair_split_finish(sycl::queue *const q[2], sycl::queue *const side[2], int m, int n, const float *const part[2], bf16 *const out[2], const PairSplit sp[2],
                                   uint32_t seq, const PairSplitAdd *add, SplitRows rows) {
-  if (sp[0].cards == kWireCardsMax) return quad_split_finish(q, side, m, n, part, out, sp, seq, add, rows);
+  if (sp[0].cards >= kWireCardsMax) return quad_split_finish(q, side, m, n, part, out, sp, seq, add, rows);
   for (int c = 0; c < 2; ++c) {
     check_split(m, n, sp[c]);
     if (seq == 0 || seq >= kPairSplitSeqs || (side && side[c] && !sp[c].seq_tab)) throw std::invalid_argument("pair_split_finish: seq / its table");
@@ -581,8 +672,8 @@ PairSplitEvents pair_split_finish(sycl::queue *const q[2], sycl::queue *const si
 
 sycl::event pair_split_share(sycl::queue &q, sycl::queue *side, int card, int m, std::span<const SplitShare> sets, const PairSplit &sp, uint32_t seq,
                              const sycl::event *after, int tail) {
-  const bool quad = sp.cards == kWireCardsMax;
-  if (sp.cards != 2 && !quad) throw std::invalid_argument("pair_split_share: two or four cards");
+  const bool quad = sp.cards >= kWireCardsMax;
+  if (sp.cards != 2 && sp.cards != kWireCardsMax && sp.cards != kCardsMax) throw std::invalid_argument("pair_split_share: two, four or five cards");
   if (card < 0 || card >= sp.cards || (quad && card != sp.card)) throw std::invalid_argument("pair_split_share: the card is not the split's");
   if (m < 1 || m > sp.rows_max || sets.empty()) throw std::invalid_argument("pair_split_share: rows / buffer sets");
   if (seq == 0 || seq >= kPairSplitSeqs || (side && !sp.seq_tab)) throw std::invalid_argument("pair_split_share: seq / its table");
@@ -604,7 +695,8 @@ sycl::event pair_split_share(sycl::queue &q, sycl::queue *side, int card, int m,
     const int d = pair_split_send_order(card, k, sp.cards);
     for (const SplitShare &set : sets) {
       if (hi <= lo) break;
-      const size_t at = static_cast<size_t>(lo) * set.row_bytes, bytes = static_cast<size_t>(hi - lo) * set.row_bytes;
+      const int slo = set.tail > 0 ? std::max(lo, hi - set.tail) : lo;  // (the set's own tail)
+      const size_t at = static_cast<size_t>(slo) * set.row_bytes, bytes = static_cast<size_t>(hi - slo) * set.row_bytes;
       const std::byte *src = static_cast<const std::byte *>(set.bufs[card]) + at;
       std::byte *dst = static_cast<std::byte *>(set.bufs[d]) + at;
       last = dep_open ? cq.memcpy(dst, src, bytes, dep) : cq.memcpy(dst, src, bytes);
@@ -620,16 +712,17 @@ sycl::event pair_split_share(sycl::queue &q, sycl::queue *side, int card, int m,
 
 sycl::event pair_split_wait(sycl::queue &q, const PairSplit &sp, uint32_t seq) {
   if (seq == 0 || seq >= kPairSplitSeqs || !sp.flags || !sp.error) throw std::invalid_argument("pair_split_wait: seq / flags");
-  if (sp.cards == kWireCardsMax)  // every other card's rows
+  if (sp.cards >= kWireCardsMax)  // every other card's rows
     return flag_wait_others(q, sp.flags + kPairSplitOutWord, sp.card, sp.cards, seq, sp.wait_cycles, sp.error, sp.wait_span ? sp.wait_span + 2 : nullptr);
   return flag_wait(q, sp.flags + kPairSplitOutWord, seq, sp.wait_cycles, sp.error, sp.wait_span ? sp.wait_span + 2 : nullptr);
 }
 
 PairSplitEvents pair_split_rows(sycl::queue *const q[2], int m, int n, const float *const part[2], bf16 *const out[2], const PairSplit sp[2], uint32_t seq,
                                 const PairSplitAdd *add, sycl::queue *const side[2]) {
-  const int C = sp[0].cards == kWireCardsMax ? kWireCardsMax : 2;
-  sycl::event copy[kWireCardsMax];
-  for (int c = 0; c < C; ++c) copy[c] = pair_split_send(*q[c], side ? side[c] : nullptr, c, m, n, part[c], sp[c], seq);
+  const int C = sp[0].cards >= kWireCardsMax ? sp[0].cards : 2;
+  sycl::event copy[kCardsMax];
+  for (int c = 0; c < C; ++c)
+    if (c != sp[c].silent) copy[c] = pair_split_send(*q[c], side ? side[c] : nullptr, c, m, n, part[c], sp[c], seq);
   PairSplitEvents ev = pair_split_finish(q, side, m, n, part, out, sp, seq, add);
   for (int c = 0; c < C; ++c) ev.copy[c] = copy[c];
   return ev;
@@ -659,9 +752,38 @@ sycl::event reduce_rows_wire(sycl::queue &q, int m, int n, const float *part, co
   if (cols == 128) return reduce_rows<true, false, 128, QUAD>(q, m, n, part, w, p, out);
   return reduce_rows<true, false, kCols, QUAD>(q, m, n, part, w, p, out);
 }
+// The 1-5-row five-card sum of 16-bit operands in one hop (mail::penta_one_sum): reduce<true, false, COLS, true>'s launch
+// (its grid, its prefetch rows, its slots) with that sum. Its own kernel: the tree's kernels stay as they are.
+template <int COLS>
+class PairReduceOneK;
+template <int COLS>
+sycl::event reduce_one(sycl::queue &q, int rows, int n, const float *part, PairWire wire, int parity, bf16 *out) {
+  const int chunks = n / COLS;
+  const mail::OnePeers op = mail::one_peers(wire.quad);
+  const size_t hop_words = 2ull * kM * static_cast<size_t>(n);
+  const int pfr = l2pf_rows(wire.pf, chunks);
+  const uint32_t zero = static_cast<uint32_t>(wire.wait_cycles >> 63);  // 0: a kernel argument, unknown to the compiler
+  return q.parallel_for<PairReduceOneK<COLS>>(
+      sycl::nd_range<2>({static_cast<size_t>(rows + pfr), static_cast<size_t>(chunks)}, {1, 1}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        const int r = static_cast<int>(it.get_global_id(0)), c0 = static_cast<int>(it.get_global_id(1)) * COLS;
+        if (r >= rows) {  // the prefetch rows (L2Pf)
+          l2pf_lines(wire.pf, static_cast<uint32_t>((r - rows) * chunks + c0 / COLS), static_cast<uint32_t>(pfr * chunks));
+          return;
+        }
+        esimd::simd<float, COLS> acc = esimd::block_load<float, COLS>(part + static_cast<size_t>(r) * n + c0);
+        const size_t at = (static_cast<size_t>(parity) * kM + r) * n + c0;
+        acc = mail::penta_one_sum<COLS>(acc, op, at, hop_words, kPairMailEmpty, wire.wait_cycles, wire.error, zero);
+        const esimd::simd<bf16, COLS> o = acc;
+        o.copy_to(out + static_cast<size_t>(r) * n + c0);
+      });
+}
 template <bool QUAD>
 sycl::event reduce_wire(sycl::queue &q, int rows, int n, const float *part, const PairWire &w, int p, bf16 *out) {
   const int cols = pair_cols(rows, n, w.bf16);
+  if constexpr (QUAD) {
+    if (!w.bf16 && w.half16 && cols <= 128 && mail::penta_one_on(w.quad, rows))
+      return cols == 128 ? reduce_one<128>(q, rows, n, part, w, p, out) : reduce_one<kCols>(q, rows, n, part, w, p, out);
+  }
   if (w.bf16) {
     if (cols == 512) return reduce<true, true, 512, QUAD>(q, rows, n, part, w, p, out);
     if (cols == 256) return reduce<true, true, 256, QUAD>(q, rows, n, part, w, p, out);
@@ -675,7 +797,7 @@ sycl::event reduce_wire(sycl::queue &q, int rows, int n, const float *part, cons
 // A four-card wire names this card and all four inboxes.
 void check_quad(const WireQuad &qd, const char *who) {
   if (!qd.complete())
-    throw std::invalid_argument(std::string(who) + ": a four-card wire needs its card in 0..3 (got " + std::to_string(qd.card) + ") and every card's inbox");
+    throw std::invalid_argument(std::string(who) + ": a four- or five-card wire needs its card in 0..cards - 1 (got " + std::to_string(qd.card) + ") and every card's inbox");
 }
 }  // namespace
 
@@ -724,10 +846,17 @@ sycl::event owner_reduce(sycl::queue &q, int rows, int n, const float *part, con
   const uint64_t wait_cycles = wire.wait_cycles;
   uint32_t *error = wire.error;
   const uint32_t zero = static_cast<uint32_t>(rows < 0);  // 0 (rows >= 4): a kernel argument, unknown to the compiler
-  return q.parallel_for<OwnerSumK<COLS>>(sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(chunks)}, {1, 1}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+  const L2Pf pf = wire.pf;
+  const int pfr = l2pf_rows(pf, chunks);
+  const bool half16 = wire.half16;
+  return q.parallel_for<OwnerSumK<COLS>>(sycl::nd_range<2>({static_cast<size_t>(rows + pfr), static_cast<size_t>(chunks)}, {1, 1}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
     const int r = static_cast<int>(it.get_global_id(0)), c0 = static_cast<int>(it.get_global_id(1)) * COLS;  // a (row, chunk) grid
+    if (r >= rows) {  // the prefetch rows (L2Pf)
+      l2pf_lines(pf, static_cast<uint32_t>((r - rows) * chunks + c0 / COLS), static_cast<uint32_t>(pfr * chunks));
+      return;
+    }
     esimd::simd<float, COLS> acc = esimd::block_load<float, COLS>(part + static_cast<size_t>(r) * n + c0);
-    if (!mail::owner_sum<COLS>(acc, boxes, r, rows, n, c0, parity, kPairMailEmpty, wait_cycles, error, zero)) return;
+    if (!mail::owner_sum<COLS>(acc, boxes, r, rows, n, c0, parity, kPairMailEmpty, wait_cycles, error, zero, half16)) return;
     const esimd::simd<bf16, COLS> o = acc;
     o.copy_to(out + static_cast<size_t>(r) * n + c0);
   });
@@ -748,13 +877,14 @@ sycl::event share_rows(sycl::queue &q, int rows, int n, bf16 *buf, const OwnerSh
     const int r = static_cast<int>(it.get_global_id(0)), w0 = static_cast<int>(it.get_global_id(1)) * WORDS;  // a (row, chunk) grid
     bf16 *at = buf + static_cast<size_t>(r) * n + 2 * w0;
     const size_t slot = (static_cast<size_t>(parity) * kM + r) * row_words + w0;
-    if (row_owner(r, rows) == boxes.card) {
+    const int C = boxes.cards;
+    if (row_owner(r, rows, C) == boxes.card) {
       esimd::simd<bf16, kVals> mine;
       mine.copy_from(at);
       const esimd::simd<uint32_t, WORDS> words = mail::pack_bf16<kVals>(mine);
 #pragma unroll
-      for (int k = 1; k < kWireCardsMax; ++k)
-        mail::mail_send_words<WORDS>(boxes.of[(boxes.card + k) % kWireCardsMax] + slot, words, kPairMailEmpty, mail::kNanPairWord);
+      for (int k = 1; k < kCardsMax; ++k)
+        if (k < C) mail::mail_send_words<WORDS>(boxes.of[(boxes.card + k) % C] + slot, words, kPairMailEmpty, mail::kNanPairWord);
       return;
     }
     const esimd::simd<uint32_t, WORDS> got = mail::mail_take_words<WORDS>(boxes.of[boxes.card] + slot, kPairMailEmpty, wait_cycles, error, mail::kNanPairWord);
@@ -775,8 +905,9 @@ constexpr auto kLineUc = esimd::properties{esimd::cache_hint_L1<esimd::cache_hin
 // behind the queue's copies: the count lands after the rows it announces (posted writes of one sender keep their order).
 sycl::event owner_copy_flag(sycl::queue &q, int card, const OwnerFlags &fl) {
   uint32_t *sent = fl.count;
-  uint32_t *l0 = fl.lines[static_cast<size_t>((card + 1) % kWireCardsMax)] + 16 * card, *l1 = fl.lines[static_cast<size_t>((card + 2) % kWireCardsMax)] + 16 * card,
-           *l2 = fl.lines[static_cast<size_t>((card + 3) % kWireCardsMax)] + 16 * card;
+  const int C = fl.cards;
+  uint32_t *l0 = fl.lines[static_cast<size_t>((card + 1) % C)] + 16 * card, *l1 = fl.lines[static_cast<size_t>((card + 2) % C)] + 16 * card,
+           *l2 = fl.lines[static_cast<size_t>((card + 3) % C)] + 16 * card, *l3 = C > kWireCardsMax ? fl.lines[static_cast<size_t>((card + 4) % C)] + 16 * card : nullptr;
   return q.parallel_for<OwnerCopyFlagK>(sycl::range<1>(1), [=](sycl::id<1>) SYCL_ESIMD_KERNEL {
     esimd::simd<uint32_t, 16> v = esimd::block_load<uint32_t, 16>(sent);
     v += 1u;
@@ -785,6 +916,7 @@ sycl::event owner_copy_flag(sycl::queue &q, int card, const OwnerFlags &fl) {
     esimd::block_store<uint32_t, 16>(l0, v, kLineUc);
     esimd::block_store<uint32_t, 16>(l1, v, kLineUc);
     esimd::block_store<uint32_t, 16>(l2, v, kLineUc);
+    if (l3) esimd::block_store<uint32_t, 16>(l3, v, kLineUc);
   });
 }
 // The copy path's wait, inside the launch that reads the arrived rows (the share's take, the sum): each work-group
@@ -795,43 +927,50 @@ sycl::event owner_copy_flag(sycl::queue &q, int card, const OwnerFlags &fl) {
 // work-groups off the memory. (A one-item wait launch ahead of the reader cost ~2 us a call in the step: its launch,
 // its fenced polls past L2, and the reader's launch only after it.) A timed-out wait sets *error.
 inline void wait_copy_sources(const uint32_t *lines, unsigned from, uint32_t want, uint64_t wait_cycles, uint32_t *error) SYCL_ESIMD_FUNCTION {
-  constexpr int kWords = static_cast<int>(kOwnerCopyLineBytes / sizeof(uint32_t)), kLineWords = kWords / kWireCardsMax;
-  auto arrived = [&](esimd::simd<uint32_t, kWords> v) SYCL_ESIMD_FUNCTION {
-    bool all = true;
+  // sources 0..3 in one 256-byte load; a fifth card's line (source 4) in a second one, only when `from` names it
+  constexpr int kLineWords = 16, kWords = kLineWords * kWireCardsMax;
+  const bool fifth = (from >> kWireCardsMax) & 1u;
+  auto arrived = [&](esimd::simd<uint32_t, kWords> v, esimd::simd<uint32_t, kLineWords> v4) SYCL_ESIMD_FUNCTION {
+    bool all = !fifth || v4[0] == want;
 #pragma unroll
     for (int s = 0; s < kWireCardsMax; ++s) all = all && (((from >> s) & 1u) == 0 || v[kLineWords * s] == want);
     return all;
   };
   const uint64_t t0 = esimd::rdtsc();
   esimd::simd<uint32_t, kWords> v = esimd::block_load<uint32_t, kWords>(lines, split::kPeerLd);
-  while (!arrived(v)) {
+  esimd::simd<uint32_t, kLineWords> v4 = 0;
+  if (fifth) v4 = esimd::block_load<uint32_t, kLineWords>(lines + kWords, split::kPeerLd);
+  while (!arrived(v, v4)) {
     const uint64_t t1 = esimd::rdtsc();
     while (esimd::rdtsc() - t1 < split::kQuadPollBackoff) {
     }
     v = esimd::block_load<uint32_t, kWords>(lines, split::kPeerLd);
-    if (!arrived(v) && esimd::rdtsc() - t0 > wait_cycles) {
+    if (fifth) v4 = esimd::block_load<uint32_t, kLineWords>(lines + kWords, split::kPeerLd);
+    if (!arrived(v, v4) && esimd::rdtsc() - t0 > wait_cycles) {
       error[0] = 1u;
       break;
     }
   }
 }
 void check_flags(const OwnerFlags &fl, const char *who) {
-  for (const uint32_t *l : fl.lines)
-    if (!l) throw std::invalid_argument(std::string(who) + ": the copy path needs every card's flag lines");
+  if (fl.cards != kWireCardsMax && fl.cards != kCardsMax) throw std::invalid_argument(std::string(who) + ": the copy path runs four or five cards");
+  for (int c = 0; c < fl.cards; ++c)
+    if (!fl.lines[static_cast<size_t>(c)]) throw std::invalid_argument(std::string(who) + ": the copy path needs every card's flag lines");
 }
 // The share's take: each item waits for its row's owner (wait_copy_sources), then reads the row's KiB past L1 and
 // stores it back (one item per row and KiB of the other owners' rows), so the rows are this card's own writes for every
 // later reader, and warm for the next launch.
 sycl::event owner_copy_take(sycl::queue &q, int card, int rows, size_t row_bytes, void *buf, const OwnerFlags &fl, uint32_t *error, uint64_t wait_cycles) {
   constexpr size_t kPiece = 1024;
-  const RowRange own = owner_rows(card, rows);
+  const int C = fl.cards;
+  const RowRange own = owner_rows(card, rows, C);
   auto *base = static_cast<uint8_t *>(buf);
   const uint32_t *lines = fl.lines[static_cast<size_t>(card)], *sent = fl.count;
   const uint32_t zero = static_cast<uint32_t>(rows < 0);  // 0: a kernel argument, unknown to the compiler
   return q.parallel_for<OwnerCopyTakeK>(sycl::nd_range<2>({static_cast<size_t>(rows), row_bytes / kPiece}, {1, 1}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
     const int r = static_cast<int>(it.get_global_id(0));
     if (r >= own.lo && r < own.hi) return;
-    wait_copy_sources(lines, 1u << row_owner(r, rows), esimd::block_load<uint32_t, 16>(sent)[0], wait_cycles, error);
+    wait_copy_sources(lines, 1u << row_owner(r, rows, C), esimd::block_load<uint32_t, 16>(sent)[0], wait_cycles, error);
     uint32_t *at = reinterpret_cast<uint32_t *>(base + static_cast<size_t>(r) * row_bytes + static_cast<size_t>(it.get_global_id(1)) * kPiece);
     esimd::simd<uint32_t, 64> v[4];
 #pragma unroll
@@ -844,40 +983,45 @@ sycl::event share_copy(sycl::queue &q, int rows, int n, bf16 *buf, const OwnerSh
   const OwnerCopy &cp = share.copy;
   const int card = share.mail.card;
   check_flags(cp.flags, "owner_share");
-  for (const bf16 *b : cp.buf)
-    if (!b) throw std::invalid_argument("owner_share: the copy path needs every card's buffer");
+  const int C = cp.flags.cards;
+  if (C != share.mail.cards) throw std::invalid_argument("owner_share: the copy path's cards differ from the mailbox's");
+  for (int c = 0; c < C; ++c)
+    if (!cp.buf[static_cast<size_t>(c)]) throw std::invalid_argument("owner_share: the copy path needs every card's buffer");
   const size_t row_bytes = static_cast<size_t>(n) * sizeof(bf16);
   if (cp.buf[static_cast<size_t>(card)] != buf) throw std::invalid_argument("owner_share: the copy path's buffers name another buffer for this card");
-  const RowRange own = owner_rows(card, rows);
+  const RowRange own = owner_rows(card, rows, C);
   const size_t at = static_cast<size_t>(own.lo) * static_cast<size_t>(n), bytes = static_cast<size_t>(own.rows()) * row_bytes;
-  for (int k = 1; k < kWireCardsMax; ++k) q.memcpy(cp.buf[static_cast<size_t>((card + k) % kWireCardsMax)] + at, buf + at, bytes);
+  for (int k = 1; k < C; ++k) q.memcpy(cp.buf[static_cast<size_t>((card + k) % C)] + at, buf + at, bytes);
   owner_copy_flag(q, card, cp.flags);
   return owner_copy_take(q, card, rows, row_bytes, buf, cp.flags, share.error, share.wait_cycles);
 }
 
 // The owner sum by copies. recv: [parity][source card][the owner's row][n].
-inline size_t sum_copy_at(int parity, int src, int n) { return (static_cast<size_t>(parity) * kWireCardsMax + static_cast<size_t>(src)) * kOwnerRowsMax * static_cast<size_t>(n); }
+inline size_t sum_copy_at(int parity, int src, int n) { return (static_cast<size_t>(parity) * kCardsMax + static_cast<size_t>(src)) * kOwnerRowsMax * static_cast<size_t>(n); }
 template <int COLS>
 sycl::event owner_reduce_copy(sycl::queue &q, int rows, int n, const float *part, const PairWire &wire, int parity, bf16 *out) {
   static_assert(COLS % kCols == 0, "the received partials are read in 64-column messages");
   const OwnerSumCopy &cp = wire.copy;
   const int card = wire.owner.card, chunks = n / COLS;
   check_flags(cp.flags, "pair_reduce");
-  for (const float *r : cp.recv)
-    if (!r) throw std::invalid_argument("pair_reduce: the copy path needs every card's receive buffer");
-  for (int k = 1; k < kWireCardsMax; ++k) {
-    const int d = (card + k) % kWireCardsMax;
-    const RowRange theirs = owner_rows(d, rows);
+  const int C = cp.flags.cards;
+  if (C != wire.owner.cards) throw std::invalid_argument("pair_reduce: the copy path's cards differ from the owner mailbox's");
+  for (int c = 0; c < C; ++c)
+    if (!cp.recv[static_cast<size_t>(c)]) throw std::invalid_argument("pair_reduce: the copy path needs every card's receive buffer");
+  for (int k = 1; k < C; ++k) {
+    const int d = (card + k) % C;
+    const RowRange theirs = owner_rows(d, rows, C);
     q.memcpy(cp.recv[static_cast<size_t>(d)] + sum_copy_at(parity, card, n), part + static_cast<size_t>(theirs.lo) * n, static_cast<size_t>(theirs.rows()) * n * sizeof(float));
   }
   owner_copy_flag(q, card, cp.flags);
-  const RowRange own = owner_rows(card, rows);
+  const RowRange own = owner_rows(card, rows, C);
   const float *rv = cp.recv[static_cast<size_t>(card)] + sum_copy_at(parity, 0, n);
   const float *mine = part + static_cast<size_t>(own.lo) * n;
   bf16 *o = out + static_cast<size_t>(own.lo) * n;
   const size_t src_stride = static_cast<size_t>(kOwnerRowsMax) * n;
   const uint32_t *lines = cp.flags.lines[static_cast<size_t>(card)], *sent = cp.flags.count;
-  const unsigned others = ((1u << kWireCardsMax) - 1u) & ~(1u << card);
+  const unsigned others = ((1u << C) - 1u) & ~(1u << card);
+  const bool five = C == kCardsMax;
   uint32_t *error = wire.error;
   const uint64_t wait_cycles = wire.wait_cycles;
   const uint32_t zero = static_cast<uint32_t>(rows < 0);  // 0: a kernel argument, unknown to the compiler
@@ -886,29 +1030,30 @@ sycl::event owner_reduce_copy(sycl::queue &q, int rows, int n, const float *part
     wait_copy_sources(lines, others, esimd::block_load<uint32_t, 16>(sent)[0], wait_cycles, error);  // every source's rows
 #pragma unroll
     for (int c = 0; c < COLS / kCols; ++c) {
-      esimd::simd<float, kCols> p[kWireCardsMax];
+      esimd::simd<float, kCols> p[kCardsMax];
 #pragma unroll
-      for (int s = 0; s < kWireCardsMax; ++s) {
+      for (int s = 0; s < kCardsMax; ++s) {
         if (s == card) p[s] = esimd::block_load<float, kCols>(mine + at + c * kCols);
-        else p[s] = esimd::block_load<float, kCols>(rv + static_cast<size_t>(s) * src_stride + at + c * kCols, kPeerLd);
+        else if (s < kWireCardsMax || five) p[s] = esimd::block_load<float, kCols>(rv + static_cast<size_t>(s) * src_stride + at + c * kCols, kPeerLd);
       }
-      // (p0 + p1) + (p2 + p3), operands by card index: the mailbox owner sum's order (mail::owner_sum)
-      const esimd::simd<bf16, kCols> v = mail::opaque<kCols>(p[0] + p[1], zero) + mail::opaque<kCols>(p[2] + p[3], zero);
+      // (p0 + p1) + (p2 + p3), operands by card index: the mailbox owner sum's order (mail::owner_sum); five cards: the
+      // penta's ((p0 + p1) + p4) + (p2 + p3) (mail::five_sum)
+      const esimd::simd<bf16, kCols> v = five ? mail::five_sum<kCols>(p, zero) : mail::opaque<kCols>(p[0] + p[1], zero) + mail::opaque<kCols>(p[2] + p[3], zero);
       v.copy_to(o + at + c * kCols);
     }
   });
 }
 }  // namespace
 
-size_t owner_sum_words(int n_max) { return 2ull * kWireCardsMax * kOwnerRowsMax * static_cast<size_t>(n_max); }
+size_t owner_sum_words(int n_max) { return 2ull * kCardsMax * kOwnerRowsMax * static_cast<size_t>(n_max); }
 size_t owner_share_words(int n_max) { return 2ull * kM * static_cast<size_t>(n_max / 2); }
-size_t owner_sum_copy_elems(int n_max) { return 2ull * kWireCardsMax * kOwnerRowsMax * static_cast<size_t>(n_max); }
+size_t owner_sum_copy_elems(int n_max) { return 2ull * kCardsMax * kOwnerRowsMax * static_cast<size_t>(n_max); }
 sycl::event owner_mail_init(sycl::queue &q, uint32_t *inbox, size_t words) { return q.fill(inbox, kPairMailEmpty, words); }
 
 sycl::event owner_share(sycl::queue &q, int rows, int n, bf16 *buf, const OwnerShare &share, int parity) {
-  if (rows < kOwnerMinRows || rows > kM || n < 128 || n % 128) throw std::invalid_argument("owner_share: rows 4..kPairRows (32), n % 128 == 0");
+  if (rows < share.mail.cards || rows > kM || n < 128 || n % 128) throw std::invalid_argument("owner_share: rows cards..kPairRows (32), n % 128 == 0");
   if (!share.mail.complete() || !share.error)
-    throw std::invalid_argument("owner_share: the mailbox needs its card in 0..3 (got " + std::to_string(share.mail.card) + "), every card's inbox and an error word");
+    throw std::invalid_argument("owner_share: the mailbox needs its card in 0..cards - 1 (got " + std::to_string(share.mail.card) + "), every card's inbox and an error word");
   if (share.copy.on() && rows >= kOwnerShareCopyMinRows && n % 512 == 0) return share_copy(q, rows, n, buf, share);  // (its take: rows of whole KiB)
   const int p = parity & 1;
   if (rows >= kOwnerShareWideRows && n % 512 == 0) return share_rows<256>(q, rows, n, buf, share, p);
@@ -922,9 +1067,9 @@ sycl::event pair_reduce(sycl::queue &q, int rows, int n, const float *part, cons
   const int p = parity & 1;
   if (wire->owner.on()) {  // this card's own rows only
     if (!wire->owner.complete() || !wire->error)
-      throw std::invalid_argument("pair_reduce: an owner sum needs its card in 0..3 (got " + std::to_string(wire->owner.card) + "), every card's inbox and an error word");
-    if (rows < kOwnerMinRows || wire->bf16 || wire->i8) throw std::invalid_argument("pair_reduce: an owner sum takes 4+ rows of fp32 partials");
-    if (wire->copy.on() && rows >= kOwnerCopyMinRows && n % kOwnerSumCols == 0) return owner_reduce_copy<kOwnerSumCols>(q, rows, n, part, *wire, p, out);
+      throw std::invalid_argument("pair_reduce: an owner sum needs its card in 0..cards - 1 (got " + std::to_string(wire->owner.card) + "), every card's inbox and an error word");
+    if (rows < wire->owner.cards || wire->bf16 || wire->i8) throw std::invalid_argument("pair_reduce: an owner sum takes a row per card or more, of fp32 partials");
+    if (wire->copy.on() && !wire->half16 && rows >= kOwnerCopyMinRows && n % kOwnerSumCols == 0) return owner_reduce_copy<kOwnerSumCols>(q, rows, n, part, *wire, p, out);
     return n % kOwnerSumCols == 0 ? owner_reduce<kOwnerSumCols>(q, rows, n, part, *wire, p, out) : owner_reduce<kCols>(q, rows, n, part, *wire, p, out);
   }
   if (wire->quad.on()) {

@@ -1250,6 +1250,10 @@ void test_rows_cards(xenithium::Fabric &f, k::QsaKv kv, int p0, int M, bool spli
       rs.pair.error = r.d.wire.error;
       rs.pair.rows_max = M;
       k::qsa_pair_init(*r.d.q, rs.pair.inbox, M, s.hq()).wait();
+      if (std::getenv("XEN_TEST_QSA_XMX_SPLIT") && !std::getenv("XEN_TEST_QSA_XMX_SPLIT_OFF") && k::qsa_pf_xmx_split_fits(s)) {  // the integer-XMX split form (p49)
+        rs.prefill_attn = k::QsaPrefillAttn::xmx;
+        rs.xmx_qcodes = static_cast<uint8_t *>(dev(256));
+      }
     }
     return r;
   };
@@ -2068,6 +2072,14 @@ int main() {
       for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::i8v4}) test_trees(f4, 4, model, kv, {3000, 16400}, "trees, KV split by tokens", true);
     } else {
       std::printf("[SKIP] four-card QSA: %zu card(s) visible\n", loader.size());
+    }
+    if (loader.size() >= 4 && section("splitxmx")) {
+      xenithium::Fabric f4(loader, {0, 1, 2, 3});
+      setenv("XEN_TEST_QSA_XMX_SPLIT", "1", 1);
+      test_rows_cards(f4, k::QsaKv::i8, 2000, 300, true);
+      test_rows_cards(f4, k::QsaKv::i8, 0, 300, true);
+      test_rows_cards(f4, k::QsaKv::i8, 3000, 600, true);  // past 512 blocks: the selection
+      unsetenv("XEN_TEST_QSA_XMX_SPLIT");
     }
     if (section("rows")) {
       const Model im = make_int_model(2560, 23);

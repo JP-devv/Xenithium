@@ -20,4 +20,11 @@ namespace xenithium::kernels {
 sycl::event qsa_attn_pf_xmx(sycl::queue &q, int rows, int hkv, int aq, const QsaCache &c, const int32_t *rec, int rstride, int seg_rows,
                             const qsa_bf16 *qrows, const int32_t *sel, const int32_t *sel_n, uint8_t *qcodes, const float *y, int ldy, qsa_bf16 *out);
 
+// The split by tokens (two cards per kv head, QsaShape::kv_ways() 2), int8 K and int8 V, 12 q heads per kv head
+// (qsa_pf_xmx_split_fits): a work-group per row over this card's half (side) of the row's selection; qrows [rows][12][256]
+// (the pair's 6 + 6 q heads); the row's final states (o, max, sum) to pend (own heads) and the partner's inbox (pair,
+// pair_parity), as attn's kWhole sends them; pair_combine follows. No q codes' buffer (made in the work-group).
+sycl::event qsa_attn_pf_xmx_split(sycl::queue &q, int rows, int side, const QsaCache &c, const int32_t *rec, int rstride, int seg_rows,
+                                  const qsa_bf16 *qrows, const int32_t *sel, const int32_t *sel_n, float *pend, const QsaPairMail &pair, int pair_parity);
+
 }  // namespace xenithium::kernels

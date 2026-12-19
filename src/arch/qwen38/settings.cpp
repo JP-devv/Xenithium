@@ -20,7 +20,7 @@ constexpr double kTwoCardMaxSlots = 16;
 
 bool wide_step_rows_two_cards(const st::View &v) {
   const std::string_view rows = v.get("XEN_STEP_ROWS");
-  return (rows == "64" || rows == "128") && v.get("XEN_Q38_TP") != "4";
+  return (rows == "64" || rows == "128") && v.get("XEN_Q38_TP") != "4" && v.get("XEN_Q38_TP") != "5";
 }
 std::string wide_step_rows_text(const st::View &v) { return std::string(v.get("XEN_STEP_ROWS")) + "-row steps need four cards: XEN_Q38_TP 4"; }
 
@@ -52,8 +52,10 @@ std::vector<st::Rule> option_rules() {
        .why = "only with TP2 (four cards always run by owner rows)", .unsupported = st::Unsupported::refused},
       {.id = "prefill-owner-rows.two-cards", .keys = {"XEN_PREFILL_OWNER_ROWS"}, .when = st::is("XEN_Q38_TP", "2"),
        .why = "only with TP2 (four cards always run by owner rows)"},
-      {.id = "qsa-prefill.xmx-needs-int8-v4", .keys = {"XEN_QSA_PREFILL"}, .when = st::is("XEN_KV", "int8-v4"),
-       .why = "xmx needs the int8-v4 KV (XEN_KV); simd is the only kernel here", .unsupported = st::Unsupported::refused},
+      {.id = "qsa-prefill.xmx-needs-int8-v4", .keys = {"XEN_QSA_PREFILL"}, .when = st::any_of({st::is("XEN_KV", "int8-v4"), st::all_of({st::is("XEN_KV", "int8"), st::is("XEN_KV_SPLIT", "tokens")})}),
+       .why = "xmx needs the int8-v4 KV (XEN_KV), or int8 with the split by tokens; simd is the only kernel here", .unsupported = st::Unsupported::refused},
+      {.id = "five-card-decode.five-cards", .keys = {"XEN_DEC_WIRE16", "XEN_PENTA1_ROWS", "XEN_C4_ROUTE", "XEN_DEC_SILENT4", "XEN_MOE_DOWN_PAIR5"},
+       .when = st::is("XEN_Q38_TP", "5"), .why = "only with five cards (XEN_Q38_TP 5)"},
       {.id = "draft-trees.need-block-drafter", .keys = {"XEN_DRAFTER_TREE", "XEN_DRAFTER_TREE_SEQS"},
        .when = st::all_of({st::is("XEN_DRAFTER", "1"), dflash}), .why = "needs the DFlash drafter"},
       {.id = "draft-trees.chains-beside-mtp", .keys = {"XEN_DRAFTER_TREE", "XEN_DRAFTER_TREE_SEQS"},
@@ -63,8 +65,8 @@ std::vector<st::Rule> option_rules() {
       {.id = "moe-cpu.not-four-cards",
        .keys = {"XEN_MOE_CPU", "XEN_MOE_CPU_THREADS", "XEN_MOE_CPU_CORES", "XEN_MOE_CPU_PCT", "XEN_MOE_CPU_MIN_ROWS", "XEN_MOE_CPU_MIN_COLD",
                 "XEN_MOE_CPU_TIMEOUT_MS"},
-       .when = st::is_not("XEN_Q38_TP", "4"),
-       .why = "not at TP4 (32-column expert quarters)"},
+       .when = st::none_of({st::is("XEN_Q38_TP", "4"), st::is("XEN_Q38_TP", "5")}),
+       .why = "not at TP4 / TP5 (32- / 128-column expert slices)"},
       {.id = "prefill-gemm.needs-long-chunks", .keys = {"XEN_PREFILL_GEMM"},
        .when = st::any_of({st::is("XEN_PREFILL_CHUNK", "0"), st::at_least("XEN_PREFILL_CHUNK", kOneDnnMinChunk)}),
        .why = "qwen38: only with a prefill chunk of 2,048+"},
@@ -74,7 +76,7 @@ std::vector<st::Rule> option_rules() {
       {.id = "step-rows.wide-on-four-cards", .kind = st::RuleKind::refuses, .keys = {"XEN_STEP_ROWS"}, .custom = wide_step_rows_two_cards,
        .message = wide_step_rows_text},
       {.id = "slots.past-16-on-four-cards", .kind = st::RuleKind::refuses, .keys = {"XEN_SLOTS"},
-       .when = st::all_of({st::at_least("XEN_SLOTS", kTwoCardMaxSlots + 1), st::is_not("XEN_Q38_TP", "4")}),
+       .when = st::all_of({st::at_least("XEN_SLOTS", kTwoCardMaxSlots + 1), st::is_not("XEN_Q38_TP", "4"), st::is_not("XEN_Q38_TP", "5")}),
        .why = "more than 16 slots need four cards: XEN_Q38_TP 4"},
       {.id = "prefill-owner-rows.no-fetch", .kind = st::RuleKind::refuses, .keys = {"XEN_PREFILL_OWNER_ROWS", "XEN_PREFILL_FETCH"},
        .when = st::all_of({st::is("XEN_PREFILL_OWNER_ROWS", "1"), st::at_least("XEN_PREFILL_FETCH", 1)}),

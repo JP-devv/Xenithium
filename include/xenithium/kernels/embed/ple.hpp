@@ -105,6 +105,9 @@ struct PleRowsScratch {
   ple_bf16 *gated = nullptr;  // [rows_max][S*H]
   ple_bf16 *x = nullptr;      // [rows_max][S*H] conv inputs
   PfA8 a8;                    // set = the kv GEMM runs W8A8 (pf_dense.hpp)
+  // kv and gated hold rows_kv rows (0: rows_max): kv a gate call's rows from its first, gated rows at (row - g0) of
+  // the call's g0; ple_rows runs in blocks of rows_kv rows
+  int rows_kv = 0;
 };
 // rec: null (st.ring is the sequence's ring), or the call's first slice record on the device (rows.hpp): the kernels
 // then read the position (kSegPos, instead of pos0) and the slot (kSegSlot: its ring, st.slot_elems apart from st.ring)
@@ -117,9 +120,10 @@ PleEvents ple_rows(sycl::queue &q, const PleShape &s, int m, int64_t pos0, const
 // conv inputs before each row (sc.x rows of the chunk, or the ring before pos0): rows another card gated must be in this
 // card's sc.x first. ring_tail: then the chunk's last kPleRing rows of sc.x (all present) into the ring (ev.kv: that
 // launch). m: the chunk's rows.
+// g0: the row origin of sc.gated (row r at r - g0; see PleRowsScratch::rows_kv).
 PleEvents ple_rows_gate(sycl::queue &q, const PleShape &s, int lo, int hi, const ple_bf16 *emb_host, const PleWeights &w, const PleRowsScratch &sc,
-                        const ple_bf16 *res);
+                        const ple_bf16 *res, int g0 = 0);
 PleEvents ple_rows_conv(sycl::queue &q, const PleShape &s, int lo, int hi, int m, int64_t pos0, const PleWeights &w, const PleState &st,
-                        const PleRowsScratch &sc, ple_bf16 *res, bool ring_tail, const int32_t *rec = nullptr);
+                        const PleRowsScratch &sc, ple_bf16 *res, bool ring_tail, const int32_t *rec = nullptr, int g0 = 0);
 
 }  // namespace xenithium::kernels

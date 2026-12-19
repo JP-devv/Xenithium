@@ -53,6 +53,8 @@
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/kv_lend.hpp"
 #include "xenithium/model/placement.hpp"
+#include "xenithium/util/card_pool.hpp"
+#include "xenithium/util/env.hpp"
 #include "xenithium/model/expert_cache.hpp"
 #include "xenithium/model/kv_pages.hpp"
 #include "xenithium/rt/fabric.hpp"
@@ -84,7 +86,12 @@ inline constexpr int kGraphKeepNum = 3, kGraphKeepDen = 4, kGraphKeepMin = 16;
 // kMaxCards: the most cards the model runs on (TP4); per-card arrays hold this many entries. kPfSplitMinRows: a prefill
 // call's two-card sums (GDN, QSA, MoE) split over the cards from this many rows (the generic kPairSplitMinRows is 64),
 // with the same bits; calls of fewer rows stay on the rows wire.
-inline constexpr int kMaxCards = 4;
+inline constexpr int kMaxCards = 5;
+// TP5: GDN and QSA (their weights, KV and states) stay on four cards as at TP4; the fifth card runs every other module
+// (the mixers, the MoE's fifth of every expert, the shared expert's and lm_head's fifths, PLE) and adds a zero partial
+// to each attention sum (+ 0: the four cards' bits).
+inline constexpr int kAttnCardsMax = 4;
+inline constexpr int attn_cards(int cards) { return cards > kAttnCardsMax ? kAttnCardsMax : cards; }
 inline constexpr int kPfSplitMinRows = 24;
 // A prefill call's rows by owner (prefill.cpp, "rows by owner"). From kPfOwnerMinRows rows each row's residual streams
 // live on one card; below, every card holds every row (the copies' fixed cost exceeds the mixer rows saved). The call's
@@ -94,6 +101,10 @@ inline constexpr int kPfSplitMinRows = 24;
 // two of them (a live resume) may get fewer lanes. The MoE runs as one call over every lane under kPfMoeTwoCallRows
 // rows, else as two.
 inline constexpr int kPfOwnerMinRows = 128;  // (= kernels::kPairSplitSendMinRows: the modules send their partials from there)
+// Five cards run a call's rows by owner from fewer rows (Model::pf_owner_min_rows): under kPfOwnerMinRows the fifth
+// card's mixer rows and the one-thread submit of every card's launches cost more than the copies. The least the PLE
+// tail rule allows (prefill.cpp: an owner range holds half the conv ring).
+inline constexpr int kPfOwnerMinRowsFive = 80;
 // The layer-ahead fetch (ModelOptions::prefill_fetch) from this many rows in a call: a shorter call's layer computes for
 // less time than its copies take, and the copies hold up its sums' sends on the one copy engine (2,048-row calls: 1,806
 // -> 1,635 tok/s with the fetch, measured).
@@ -126,6 +137,11 @@ inline constexpr int kPfFourLaneRows = 2048;
 inline constexpr int kPfMoeTwoCallRows = 2560;
 inline constexpr int kPfLaneAlign = 64;
 inline constexpr int kPfLanesMax = 4;  // (a card's split buffers are wired per lane)
+// The lanes a long call runs in (XEN_PF_LANES, experiment: 4 by default, at most kPfLanesMax): from kPfFourLaneRows rows
+inline int pf_lanes_long() {
+  static const int n = std::clamp(util::env_int_or("XEN_PF_LANES", 4), 1, kPfLanesMax);
+  return n;
+}
 // Two cards' prompt calls by owner rows (ModelOptions::prefill_owner_rows_tp2) run at most this many lanes: each lane's
 // sums and shares cross the one link between the two cards, so more lanes add copies without more overlap.
 inline constexpr int kPfOwnerLanesTp2 = 2;
@@ -507,7 +523,8 @@ struct DensePlan {
 [[nodiscard]] DensePlan dense_plan_of(const model::Checkpoint &ck, const model::Arch &arch, const ModelOptions &opt, int cards);
 // The MTP drafter's (mtp_dense_plan with ModelOptions::mtp_bf16_tensors applied); kv_by_tokens: the target's KV split
 // by tokens (a kv head over more than one card).
-[[nodiscard]] DensePlan mtp_dense_plan_of(const model::Checkpoint &ck, const ModelOptions &opt, bool kv_by_tokens);
+// cards: the fabric's (TP5 keeps the drafter's attention on the four attention cards: DenseSpec::cards).
+[[nodiscard]] DensePlan mtp_dense_plan_of(const model::Checkpoint &ck, const ModelOptions &opt, bool kv_by_tokens, int cards);
 
 // The VRAM a load with these options allocates per card besides the dense weights, the KV pool's pages, the routed
 // experts (target and MTP layer) and the DFlash drafter itself (DFlash::vram), with every expert hot: the card that
@@ -676,6 +693,13 @@ class Model {
   void snap_restore(int slot, int id);
   void snap_fork(int dst, int src, int id);
   void snap_free(int id);
+  // A snapshot from inside a prefill call (the engine's prefix cut without a call ending there). snap_arm(slot, pos):
+  // the slot's next prefill call, when it runs by owner rows and spans pos (a multiple of 64, 64+ rows into the call),
+  // also captures the state at pos: the bits a call ending there leaves. snap_take() right after that call stores it (an
+  // id; -1 = the store is full; -2 = nothing captured).
+  bool snap_inside() const;
+  void snap_arm(int slot, int64_t pos);
+  int snap_take();
   int64_t snap_pos(int id) const { return snaps_.at(static_cast<size_t>(id)).pos; }
   void snap_sync();  // every snapshot copy done (probes time them)
   const void *snap_host(int id, int c) const { return snaps_.at(static_cast<size_t>(id)).host[c]; }
@@ -807,6 +831,11 @@ class Model {
   // the whole pass writes), for a step after which nothing drafts: no picks (draft_chain / draft_picks must not follow
   // it).
   void draft_pass1(const int32_t *next, int rows, bool kv_only = false);
+  // Before draft_pass1: draft_chains(rows, depth) (or draft_chain of the one row) will follow it. Pass 1 then sends
+  // the chain passes' segment records to the cards with its own, before anything is queued, and the chains' passes are
+  // submitted behind pass 1 without waiting for it (a record's copy from host memory waits until the card's queue is
+  // empty).
+  void draft_chain_ahead(const std::vector<int> &rows, int depth);
   // Drafts after row `row` of the last pass 1 (counted over all its segments): d1 = its pick there,
   // then passes 2..depth (one row each on that row's slot, on the previous pass's state and draft).
   // Waits; returns depth tokens (fewer near the capacity).
@@ -878,8 +907,10 @@ class Model {
     int steps = 0;
     double ms[kMaxCards][StepProfile::kParts] = {};  // [card][part] per step
     double span[kMaxCards] = {};             // first -> last stamp per step
-    double moe[kMaxCards][4] = {};           // [card] MoE: router | route | experts (gate_up, down) | combine + all-reduce
+    double moe[kMaxCards][5] = {};           // [card] MoE: router | route | experts (gate_up, down) | combine + all-reduce
     double qsa[kMaxCards][static_cast<int>(kernels::QsaStage::kCount)] = {};  // [card][stage] QSA (kernels::qsa_stage_name)
+    double gdn[kMaxCards][4] = {};           // [card] GDN: qkvz | core | out | sum
+    double hc[kMaxCards][3] = {};            // [card] HC mixer: combine + norm | down | up + mix (+ share)
     int launches[kMaxCards][StepProfile::kParts] = {};  // [card][part] in the last replayed graph (its nodes; the stamps excluded)
     double ghz = 0;                          // the GPU timestamp clock (card 0, mean over the steps)
   };
@@ -899,6 +930,8 @@ class Model {
   // Each row's sampling candidates instead of the whole row: both cards' top T 16-column tiles by the bf16-rounded
   // maximum (arch::HeadCands), ids / vals [rows][n], n = 2 x T x 16 returned; vals as logits().
   int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals);
+  // The next verify_batch queues logits_cands(its rows, T)'s selection behind its step (StepModel::cands_ahead).
+  void cands_ahead(int T) { cands_ahead_T_ = T; }
   // Log-softmax statistics of the head's current rows on the cards (kernels/head/logprob.hpp):
   // rec = [card][rows][kLpRec] records, xt[r] = the bf16 logit of targets[r] (+inf where < 0: no
   // target). The head's rows: the last step / verify, or a prefill slice inside on_rows. Waits.
@@ -1026,7 +1059,7 @@ class Model {
   static constexpr bool seg_key_replay(int key) { return (key & 8) != 0; }
   void submit_step(int rows, int seg_key, int bound);
   // A decode step's rows by owner (model.cpp, "a decode step's rows by owner")
-  bool dec_by_owner(int rows) const { return nc_ == kMaxCards && rows >= kDecOwnerMinRows; }
+  bool dec_by_owner(int rows) const { return nc_ >= kAttnCardsMax && rows >= kDecOwnerMinRows; }
   void dec_owner_init();  // the owner sums' and the shared buffers' mailboxes (four cards)
   struct DecMixer;        // one mixer of a step on one card: the block it combines, its weights, its output
   kernels::HcEvents dec_mixer(int c, int rows, const DecMixer &m);  // .up = the card's last launch of it
@@ -1069,11 +1102,14 @@ class Model {
   struct PfShared {  // one chunk buffer on every card: rows of row_bytes each
     void *bufs[kMaxCards] = {};
     size_t row_bytes = 0;
+    int tail = 0;  // > 0: only the last `tail` of each card's own rows (kernels::SplitShare::tail)
   };
   template <class BufOf>
   PfShared pf_shared(BufOf buf_of, size_t row_bytes);  // buf_of(Card &) = that card's buffer
   int pf_lane_count(int m) const;                // the lanes of a call of m rows; 0 = not by owner
+  int pf_owner_min_rows() const;                 // a call's rows go by owner from this many rows (kPfOwnerMinRows; five cards: fewer)
   bool pf_owner_cards() const;                   // this card count runs prompt calls by owner rows
+  kernels::PairSplit pf_att_split(const Card &K, const kernels::PairSplit &sp) const;  // (TP5: the silent fifth card)
   void pf_layers_owner(int count);
   void pf_owner_ple(int layer);                  // the PLE layer's block, each row on its owner
   void pf_ple_rows();                            // the pending call's PLE rows on the host, once (as the PLE layer is next)
@@ -1081,6 +1117,11 @@ class Model {
   // the n-gram table row ids [n][heads] of n tokens after ctx (advanced past them)
   std::vector<int64_t> ple_row_ids(const int32_t *tokens, int n, kernels::PleContext &ctx) const;
   void pf_owner_state();                         // every card gets every row of the chunk's state (the call's end)
+  bool pf_state_light() const;                   // ... or only what the drafter's pass by owner shares (pf_mtp_owner_front)
+  void pf_mtp_owner_front();                     // the drafter's front + attention mixer by owner and its shares (pf_finish)
+  // rows [a, b) of the drafter's front and attention mixer on card c (st: the chunk's state as the layers left it; the
+  // front's output goes over the combined rows, res[cur ^ 1]: the layers' rows stay)
+  kernels::HcEvents mtp_front_rows(int c, int a, int b, const kernels::HcState &st);
   void pf_lane_mixers(int layer, PfMixer which); // per lane: its pending sum, the mixer on each card's own rows, the output shared
   void pf_lane_attention(int lane, int layer);   // GDN or QSA over the lane's rows; its sum stays pending
   void pf_lanes_moe(int lane0, int count, int layer);  // one MoE call over `count` lanes' rows; each lane's sum stays pending
@@ -1102,6 +1143,24 @@ class Model {
   // (empty = the copies follow everything on the card's queue so far)
   void pf_lane_share(int lane, std::span<const PfShared> sets, std::span<const sycl::event> written = {}, int tail = 0);
   void pf_lane_wait(int lane);                   // each card waits for the other owners' rows of the lane's last share
+  // Four / five cards: each card's launches of a prompt call's phase from its own host thread (XEN_PF_THREADS, on by
+  // default): pf_par() when the call runs no diagnostic that reads the cards' order on the host.
+  std::unique_ptr<util::CardPool> pf_pool_;
+  bool pf_par() const;
+  template <class F>
+  void pf_each(F &&fn);  // fn(c) for every card: on the pool, else in order
+  struct PfLaneShareHost {  // a lane's share as the host sets it up (pf_lane_share_prep), then each card's launches
+    std::vector<PfShared> at_lane;
+    std::vector<kernels::SplitShare> shares;
+    int tail = 0;
+  };
+  void pf_lane_share_prep(int lane, std::span<const PfShared> sets, int tail, PfLaneShareHost &out);
+  void pf_lane_share_card(int lane, const PfLaneShareHost &sh, int c, const sycl::event *after);
+  void pf_lane_wait_card(int lane, int c);
+  void pf_lane_attention_card(int lane, int layer, int c, bool sel_owner, uint32_t sel_seq);
+  void pf_lanes_attention(int layer);  // every lane's attention, each card's launches on its thread
+  void pf_moe_card(int lane0, int count, int layer, int c, int parity);
+  void pf_lanes_moe_all(int layer);    // every lane's MoE, each card's launches on its thread
   template <class PartOf, class OutOf>
   void pf_split_sum(PartOf part_of, OutOf out_of, bool add, int kind, const sycl::event *sent = nullptr);  // prefill.cpp
   void pf_split_wait();  // the pending split sum's peer rows (both cards), if any
@@ -1135,8 +1194,10 @@ class Model {
   // One drafter pass of `rows` rows at position pos: hidden[c] the input states (rows of hc x hidden),
   // ids[c] device token ids, picks into the pass's token slot.
   // segs: (slot, position of the segment's first row), seg_rows rows each, rows = segs * seg_rows.
+  // seg_sent: the pass's segment records are on the cards already (draft_chain_ahead): no copy, which would wait for
+  // the cards' queues to drain.
   void mtp_pass(int pass, int rows, const std::vector<const sycl::ext::oneapi::bfloat16 *> &hidden, const std::vector<const int32_t *> &ids,
-                const std::vector<std::pair<int, int64_t>> &segs, int seg_rows, bool kv_only = false);
+                const std::vector<std::pair<int, int64_t>> &segs, int seg_rows, bool kv_only = false, bool seg_sent = false);
   void mtp_submit(int pass, int rows, const std::vector<const sycl::ext::oneapi::bfloat16 *> &hidden, const std::vector<const int32_t *> &ids, int bound, int seg_rows,
                   bool kv_only = false);
   // Records a pass graph from the current host state at `bound` without running it (state unchanged).
@@ -1164,6 +1225,7 @@ class Model {
   // 2 = TP2 + the two-card sums; 4 = TP4, every matrix and expert in quarters, the four-card sums. Per-card arrays
   // below keep kMaxCards entries; only [0, nc_) are used.
   int nc_ = 2;
+  int na_ = 2;  // the cards that run attention (attn_cards(nc_))
   template <class F>
   auto per_card(F f) const {  // {f(0), .., f(nc_ - 1)}
     std::vector<decltype(f(0))> v;
@@ -1190,6 +1252,7 @@ class Model {
   void gdn_cap_stage(int layer, int rows);  // queues layer's copies (the step's submission)
   void gdn_cap_deliver();                   // after the step: fn per linear layer, in order
   std::unique_ptr<HeadCands> cands_;  // the sampling candidates (logits_cands)
+  int cands_ahead_T_ = 0;  // cands_ahead's hint for the next verify_batch (0 = none; one verify only)
   std::unique_ptr<PleTable> ple_tab_;
   HcSet hs_;
   MoeSet ms_;
@@ -1343,6 +1406,24 @@ class Model {
   std::vector<SnapRec> snaps_;
   int snap_cap_ = 0;
   void *snap_stage_[kMaxCards] = {};
+  // The in-call capture: a device buffer per card in snap_bytes' layout (the call's kernels write its pieces), the PLE
+  // ring's rows gathered from their owners (pinned host), each card's last copy into / out of the buffer, the armed
+  // position, and what the last armed call captured.
+  void *cap_buf_[kMaxCards] = {};
+  void *cap_ple_host_ = nullptr;
+  sycl::event cap_ev_[kMaxCards];
+  int cap_arm_slot_ = -1;
+  int pf_hc_rows_ = 0;  // the rows the prompt chunk's HC scratch holds (PrefillBytes::hc_rows)
+  int64_t cap_arm_pos_ = -1;
+  struct Capture {
+    bool ready = false;
+    int slot = 0, gdn_par = 0;
+    int64_t pos = 0, rope_delta = 0;
+    kernels::PleContext ple;
+  };
+  Capture capt_;
+  // a piece of card c's capture: kind 0 = a GDN layer's S, 1 / 2 = its window 0 / 1, 3 = a QSA layer's ring, 4 = the PLE ring, 5 = the drafter's ring
+  void *cap_piece(int c, int kind, int layer) const;
   int32_t *fork_pages_[kMaxCards] = {};
   std::vector<std::pair<void *, size_t>> snap_pieces(int c, int slot) const;  // the slot's state buffers on card c
   void snap_copy(int slot, SnapRec &r, bool save);
@@ -1424,14 +1505,35 @@ class Model {
   kernels::QsaScratch qsa_pair_region(const kernels::QsaScratch &sc, int region) const;
   uint32_t pf_split_seq_ = 0;  // the last sequence number on the split sums' flag lines
   uint64_t *pf_stamps_[kMaxCards] = {};  // XEN_PF_PROFILE=3 stamp words per card, allocated on first use
+  // XEN_PF_PHASES (diagnostic): each card's device time per threaded prompt phase, from a stamp before and after the
+  // card's launches of each phase (pf_each regions); printed per chunk by prefill()
+  uint64_t *pf_ph_[kMaxCards] = {};
+  std::vector<int> pf_ph_kind_;  // per region: 0 attention mixers, 1 GDN, 2 QSA, 3 MLP mixers, 4 MoE
+  int pf_ph_region(int kind);    // a region's index (its two stamp words per card), -1 when off
+  void pf_ph_stamp(int c, int region, int end);
+  void pf_ph_report();
   // XEN_DEC_PROFILE: decode stamp words per card, the marks of the step being recorded (part, word), totals
-  static constexpr int kDecStampWords = 1024;
+  static constexpr int kDecStampWords = 2048;
   // Marks below 0 (dec_marks_; -1 = the step's start) stamp inside a module: the MoE layer's router | route | experts
   // (kMarkMoe - j, j < kMoeStamped) and the QSA layer's stages before o_proj (kMarkQsa - stage, stage < kQsaStamped).
-  static constexpr int kMoeStamped = 3;
+  static constexpr int kMoeStamped = 4;
   static constexpr int kMarkMoe = -2, kMarkMoeLast = kMarkMoe - (kMoeStamped - 1);
   static constexpr int kMarkQsa = kMarkMoeLast - 1, kMarkQsaLast = kMarkQsa - (kernels::kQsaStamped - 1);
+  static constexpr int kGdnStamped = 3, kHcStamped = 2;
+  static constexpr int kMarkGdn = kMarkQsaLast - 1, kMarkGdnLast = kMarkGdn - (kGdnStamped - 1);
+  static constexpr int kMarkHc = kMarkGdnLast - 1, kMarkHcLast = kMarkHc - (kHcStamped - 1);
   bool dsprof_ = false;
+  // XEN_DEC_PF bits (L2 prefetch beside latency-bound launches, kernels' L2Pf): 1 GDN out beside the core, 2 the MLP
+  // mixer's up + the router beside the attention sum, 4 the next attention mixer's up beside the MoE combine, 8 also the
+  // next layer's first projection's head (XEN_DEC_PF_HEAD_MB, default 3)
+  int dec_pf_ = 0;
+  int dec_pf_head_mb_ = 3;
+  uint32_t dec_pf_items_ = 128, dec_pf_delay_ = 0;  // XEN_DEC_PF_ITEMS, XEN_DEC_PF_DELAY (experiment)
+  // XEN_C4_ROUTE (TP5): a 4-row-shape step's router logits travel from the fifth card to the attention cards
+  // (kernels::MoeScratch::lg_put / lg_take); lg_inbox_: each attention card's logits inbox, 2 x 4 x lg_n_ words
+  bool c4_route_ = false;
+  uint32_t *lg_inbox_[4] = {};
+  int lg_n_ = 0;
   uint64_t *dec_stamps_[kMaxCards] = {};
   std::vector<std::pair<int, int>> dec_marks_[kMaxCards];
   std::vector<int64_t> dec_nodes_[kMaxCards];  // the recording graph's node count at each mark (-1: not counted)

@@ -127,6 +127,7 @@ struct GdnState {
   // Row j of a tree computes what a chain of its ancestors computes, bit for bit (the same ops on its parent's state).
   bool tree = false;
   float *tree_S = nullptr;
+  L2Pf pf{};  // decode: prefetched into L2 beside the core (gdn_decode sets it from GdnScratch::pf_core)
 };
 size_t gdn_S_elems(const GdnShape &s);
 size_t gdn_tree_S_elems(const GdnShape &s, int rows = kMaxRows);  // GdnState:tree_S (the saved states of this card's heads, one per row of the widest step)
@@ -138,6 +139,8 @@ struct GdnScratch {
   gdn_bf16 *core = nullptr;  // [8][val_w] (the row shape's rows)
   float *partial = nullptr;  // [8][hidden]
   float *y = nullptr;  // [8][qkvz.n]: the step's projections (several sequences only)
+  uint64_t *stamps = nullptr;  // XEN_DEC_PROFILE, decode only: stamps after qkvz (0), core (1), out (2)
+  L2Pf pf_core{};  // decode: prefetched into L2 beside the core (comm/wire.hpp; the out projection's weights)
 };
 
 struct GdnEvents {

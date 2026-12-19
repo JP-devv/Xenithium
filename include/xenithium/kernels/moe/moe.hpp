@@ -172,6 +172,7 @@ struct MoeCpuLink {
 };
 
 struct MoeScratch {
+  L2Pf pf{};  // decode: prefetched into L2 beside the combine + sum (comm/wire.hpp; the next modules' weights)
   float *logits = nullptr;  // [8][router.n]
   MoeRoute *route = nullptr;  // one record
   uint32_t *hits = nullptr;  // optional: device [experts] += 1 per expert a decode step reads (the ranking)
@@ -190,7 +191,15 @@ struct MoeScratch {
   // XEN_DEC_PROFILE, decode only: cycle stamps (comm/wire.hpp stamp) after the router (word 0), the
   // route (1) and the experts (2), so a profile splits the layer into router | route | experts | combine + all-reduce
   uint64_t *stamps = nullptr;
+  // TP5, a step of the 4-row shape (bf16 x): the router's logits from the fifth card, which has them first (no
+  // attention: it stages its mixer and router weights in L2 meanwhile). lg_put: the four attention cards' logits
+  // inboxes at this layer's parity (the fifth card stores its 4 x router.n logits there after its router GEMM).
+  // lg_take: this card's inbox at that parity (an attention card waits for them instead of running its router).
+  // Each inbox: 2 (parity) x kMoeLogitsRows x router.n words of kMoeMailEmpty. The wire's error word and wait bound.
+  uint32_t *lg_put[4] = {};
+  uint32_t *lg_take = nullptr;
 };
+inline constexpr int kMoeLogitsRows = 4;
 // dst[r][c] = bf16(H_n src[r][c..]) per n-block of each row (normalised Walsh-Hadamard, n 64 or 128);
 // rows of `cols` values at stride ld (src == dst allowed).
 sycl::event moe_hadamard_rows(sycl::queue &q, int rows, int cols, int ld, const moe_bf16 *src, moe_bf16 *dst, int n);
@@ -219,6 +228,7 @@ struct MoeWire {
   // On (with owner): the owner sum of steps of kOwnerCopyMinRows rows and more goes by copies (comm/wire.hpp): the
   // combine writes every row's fp32 sum to MoeScratch::acc and kernels::pair_reduce's copy path sums the owner's rows.
   OwnerSumCopy copy{};
+  bool half16 = false;  // the partials at their IEEE half's value, the owner sums' packed (comm/wire.hpp PairWire::half16)
 };
 size_t moe_wire_words(const MoeShape &s);
 sycl::event moe_wire_init(sycl::queue &q, const MoeShape &s, uint32_t *inbox);

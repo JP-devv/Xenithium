@@ -22,6 +22,8 @@ HcSet HcSet::from(const load::DenseStore &dense, const Config &cfg, int cards) {
     w.norm = reinterpret_cast<const kernels::hc_bf16 *>(dense.at(c, pre + "hc_norm.weight").ptr);
     const auto &d = dense.at(c, pre + "input_mix_weight_down.weight");
     w.down = kernels::streamed(d.dense());  // read once a step: 1-8-row loads past L2 (kernels::DenseL2)
+    // XEN_C4_ROUTE: TP5's fifth card stages its MLP mixers and router in L2 while the others attend, and loads through L2
+    if (c4_route_env(cards) && c == cards - 1) w.down = d.dense();
     w.up = kernels::streamed(dense.at(c, pre + "input_mix_weight_up.weight").dense());
     const int want_rows = inject ? cfg.hc_lowrank + cfg.hc : cfg.hc_lowrank;
     if (d.rows != want_rows || w.down.k != h.shape.width() || w.up.n != h.shape.width() || w.up.k != cfg.hc_lowrank)

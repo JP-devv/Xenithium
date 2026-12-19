@@ -207,14 +207,15 @@ std::vector<DenseSlice> dense_slices(const model::Checkpoint &ck, const std::vec
     // A matrix source is bf16, or f16 (converted to bf16 at load); raw tensors keep their bytes.
     if (!w4 && !w4d && sp.store != DenseSpec::Store::raw && t.dtype != model::DType::bf16 && t.dtype != model::DType::f16)
       throw std::runtime_error("dense store: " + sp.name + " must be bf16 (or f16, converted at load) to be stored as a matrix");
-    const int ncards = sp.split == DenseSpec::Split::host ? 1 : cards;
+    const int scards = sp.cards > 0 && sp.cards < cards ? sp.cards : cards;  // DenseSpec::cards: its first cards only
+    const int ncards = sp.split == DenseSpec::Split::host ? 1 : scards;
     for (int c = 0; c < ncards; ++c) {
       DenseSlice it;
       it.spec = si;
       it.card = c;
       it.t = &t;
       it.esize = model::dtype_size(t.dtype);
-      place_rows(ck, sp, d0, cols_all, c, cards, it);
+      place_rows(ck, sp, d0, cols_all, c, scards, it);
       size_slice(sp, it);
       out.push_back(std::move(it));
     }

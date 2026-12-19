@@ -572,7 +572,9 @@ GdnEvents out_stage(sycl::queue &q, const GdnShape &s, int m, const GdnWeights &
   if (m < 1) throw std::invalid_argument("gdn_rows_out: rows");
   if ((s.cards > 1) != (wire != nullptr)) throw std::invalid_argument("gdn_rows_out: a wire is needed exactly with more than one card");
   if (wire && wire->split && s.cards != 2 && s.cards != kWireCardsMax) throw std::invalid_argument("gdn_rows_out: the split sum is two- or four-card");
-  if (wire && wire->split && wire->send && wire->send->sp && wire->send->sp->cards != s.cards)
+  // (five cards in the split with the shape's four: TP5, the fifth card the split's silent source)
+  if (wire && wire->split && wire->send && wire->send->sp && wire->send->sp->cards != s.cards &&
+      !(s.cards == kWireCardsMax && wire->send->sp->cards == kCardsMax && wire->send->sp->silent == kWireCardsMax))
     throw std::invalid_argument("gdn_rows_out: the split's cards differ from the shape's");
   const bool w4o = w.out4.w != nullptr;
   const int H = s.hidden, VW = s.val_w();
