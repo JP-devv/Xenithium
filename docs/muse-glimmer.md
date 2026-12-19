@@ -58,8 +58,10 @@ scripts/start-server.sh
 2,097,152 tokens on 2 × 32 GB Arc Pro B70. Chat clients such as ZCode resend ~30K context tokens
 each turn: with the prefix cache off and the default 2,048-token chunk, a turn took 75–104 s.
 `XEN_PREFIX_CACHE=1` with `XEN_PREFILL_CHUNK=4096` measured 51 s cold and 12 s on a follow-up turn
-(28,672 cached tokens) with identical answers. The prefix cache is shared across API clients, so
-disable it where clients must not infer each other's prompt prefixes.
+(28,672 cached tokens) with identical answers. `8192` was also tested: cold prefill improved only
+to 50 s, but the cached turn slowed to 28 s (only 24,576 tokens matched) and a 373-token title
+prompt took 26 s instead of 15 s, so 4096 is the better setting. The prefix cache is shared across
+API clients, so disable it where clients must not infer each other's prompt prefixes.
 
 Chat clients that send `enable_thinking` or `thinking.type` at the top level (instead of inside
 `chat_template_kwargs`) are also honoured: the runtime maps them to the chat format's thinking flag
