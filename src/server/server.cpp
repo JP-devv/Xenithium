@@ -3330,6 +3330,8 @@ struct Server::Impl final : core::EventSink {
         std::string sse;
         const bool new_lp = g.chat ? ch.lp_content.size() != c0 : ch.lp_tokens.size() != t0;
         if (g.chat) {
+          // The stream path still needs the accumulators: the finishing fallback and usage read them.
+          if (!g.forced) accumulate(ch, deltas);
           stream_deltas(g, ch, idx, deltas, sse);
           if (new_lp) {
             std::string_view v(ch.lp_content);
@@ -3353,6 +3355,13 @@ struct Server::Impl final : core::EventSink {
                        : error_body({500, ev.error.empty() ? "engine error" : ev.error, "InternalServerError"});
             sse += "\n\n";
           } else if (g.chat) {
+            // Mirror the non-stream fallback: clients that render only content need Muse's
+            // final answer even when thinking was enabled and every delta was reasoning.
+            if (muse_answer_fallback && ch.content.empty() && !ch.reasoning.empty()) {
+              const std::string answer = muse_answer_from_reasoning(ch.reasoning);
+              if (!answer.empty())
+                stream_deltas(g, ch, idx, {{text::Delta::content, answer, 0}}, sse);
+            }
             choice_chunk(g, idx, sse, "{}", ch.finish);
           } else {
             text_chunk(g, idx, sse, "", ch.finish);
