@@ -56,6 +56,13 @@ scripts/start-server.sh
 `XEN_STEP_ROWS=64` is refused for Muse; 8 slots share 32-row steps. The auto KV pool sizes to
 2,097,152 tokens on 2 × 32 GB Arc Pro B70.
 
+Chat clients that send `enable_thinking` or `thinking.type` at the top level (instead of inside
+`chat_template_kwargs`) are also honoured: the runtime maps them to the chat format's thinking flag
+and drops `reasoning_effort` when thinking is disabled, so an answer lands in `content` rather than
+the `reasoning` channel. With the checkpoint's Jinja template (`XEN_CHAT_TEMPLATE=jinja`), clients
+may still emit reasoning-like prose into `content` when thinking is off; that is template behaviour,
+not a transport error.
+
 ## Benchmark
 
 `xenithium-bench --suite quick`, 2 × Intel Arc Pro B70, TP2, 8 slots, 2M-token KV pool,
