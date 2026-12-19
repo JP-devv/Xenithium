@@ -436,6 +436,7 @@ curl -s http://localhost:8000/v1/chat/completions \
 | 🧩 [LoRA Adapter Support](docs/lora.md) | Loading runtime LoRA adapters on dense architectures |
 | 🎯 [Swift-1.5 27B Tuning](docs/qwen38-27b/recommended-settings.md) | Measured high-performance flags per use case |
 | ⚡ [Qwen3.8 Flash-Next Tuning](docs/qwen38-flash-next/recommended-settings.md) | Measured 4-card high-throughput configuration |
+| 5️⃣ [Qwen3.8 Flash-Next on Five Cards](docs/qwen38-flash-next/five-cards.md) | The 4 + 1 setup (`XEN_Q38_TP=5`): measurements, switches, and what to do next |
 | 📊 [Benchmarking Manual](docs/bench-guide.md) | Running synthetic and standard benchmark suites |
 | 🔬 [Benchmark Reference](docs/bench.md) | Metric computation formulas, concurrency sweeps, and scenarios |
 | 🏷️ [Versions & Releases](docs/releasing.md) | Version numbers and how a release is made |

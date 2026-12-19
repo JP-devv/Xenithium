@@ -14,6 +14,7 @@ shows the same switches with their explanations.
 | the checkpoint + the DFlash 2 drafter, four cards | `XEN_MODEL_ENV=qwen38-w4a16-intel scripts/start-server.sh` | the fastest setup below |
 | the checkpoint only, four cards | the same, with `XEN_DRAFTER_MODEL=` in front | no speculative decoding; or set `XEN_MTP` to an MTP drafter checkpoint |
 | one or two cards | `XEN_Q38_TP=2` (or `1`) in front | the `.tp2.env` / `.tp1.env` setups: experts that do not fit in VRAM are read from host memory |
+| five cards, the checkpoint + an MTP drafter | `XEN_Q38_TP=5 XEN_MODEL_ENV=qwen38-flash-next scripts/start-server.sh` | attention on four cards, experts on five, a larger KV pool: [five cards](five-cards.md) |
 
 The preset is two files: `models/presets/qwen38-w4a16-intel.env` (the model: folder, served name, `XEN_Q38_TP=4`) and
 `models/presets/qwen38-w4a16-intel.tp4.env` (the four-card setup). Your own copies in `models/` (saved by the launcher,
