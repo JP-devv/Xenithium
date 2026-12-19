@@ -574,6 +574,9 @@ struct Server::Impl final : core::EventSink {
   core::Engine& engine;
   const text::Tokenizer& tok;
   const text::ChatFormat* chat_fmt;
+  // Muse's Jinja template can leave `content` empty while the final answer is the tail of the
+  // reasoning trace. Clients that only render `content` then look silent; lift the answer out.
+  bool muse_answer_fallback = false;
   int listen_fd = -1;
   int epfd = -1;
   int wake_fd = -1;
@@ -635,6 +638,8 @@ struct Server::Impl final : core::EventSink {
 
   Impl(Config c, core::Engine& e, const text::Tokenizer& t, const text::ChatFormat* f)
       : cfg(std::move(c)), engine(e), tok(t), chat_fmt(f) {
+    const char* fallback = std::getenv("XEN_MUSE_ANSWER_FALLBACK");
+    muse_answer_fallback = cfg.arch == "muse_glimmer" && !(fallback && std::strcmp(fallback, "0") == 0);
     if (!cfg.media) cfg.limits.max_body_bytes = std::min(cfg.limits.max_body_bytes, kTextOnlyBodyBytes);
     fingerprint = "fp_" + random_hex(16);
     think_end = tok.token_id("</think>");
@@ -3010,10 +3015,31 @@ struct Server::Impl final : core::EventSink {
                  ch.completion_tokens, raw.size(), tail.c_str());
   }
 
+  // Muse's Jinja template ends its thinking trace with `assistant to=<recipient><answer>`.
+  // When the parser produced no content, that tail is the actual reply; lift it into content.
+  static std::string muse_answer_from_reasoning(const std::string& r) {
+    static constexpr std::string_view marker = "assistant to=";
+    size_t p = r.rfind(marker);
+    if (p == std::string::npos) return {};
+    p += marker.size();
+    for (const char* who : {"user", "self", "tool", "assistant"}) {
+      const size_t n = std::strlen(who);
+      if (r.compare(p, n, who) == 0) { p += n; break; }
+    }
+    if (p < r.size() && r[p] == ':') ++p;
+    while (p < r.size() && (r[p] == ' ' || r[p] == '\t' || r[p] == '\n' || r[p] == '\r')) ++p;
+    return r.substr(p);
+  }
+
   void message_json(const Choice& ch, std::string& s, bool forced = false) const {
+    std::string content = ch.content;
+    if (content.empty() && muse_answer_fallback && !ch.reasoning.empty()) {
+      std::string answer = muse_answer_from_reasoning(ch.reasoning);
+      if (!answer.empty()) content = std::move(answer);
+    }
     s += "\"message\":{\"role\":\"assistant\",\"content\":";
-    if (ch.content.empty() && !ch.calls.empty() && !forced) s += "null";
-    else json::write_string(ch.content, s);
+    if (content.empty() && !ch.calls.empty() && !forced) s += "null";
+    else json::write_string(content, s);
     s += ",\"reasoning\":";
     if (ch.reasoning.empty()) s += "null";
     else json::write_string(ch.reasoning, s);

@@ -63,6 +63,11 @@ the `reasoning` channel. With the checkpoint's Jinja template (`XEN_CHAT_TEMPLAT
 may still emit reasoning-like prose into `content` when thinking is off; that is template behaviour,
 not a transport error.
 
+When a client leaves thinking on and renders only `content`, Muse's final reply (the tail of its
+`assistant to=user` trace) is lifted into `content` when the parser produced none. This keeps such
+clients from looking silent; the full trace is still returned in `reasoning`. Set
+`XEN_MUSE_ANSWER_FALLBACK=0` to disable this for Muse.
+
 ## Benchmark
 
 `xenithium-bench --suite quick`, 2 × Intel Arc Pro B70, TP2, 8 slots, 2M-token KV pool,
