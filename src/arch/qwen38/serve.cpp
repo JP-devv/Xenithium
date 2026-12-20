@@ -89,7 +89,7 @@ kernels::QsaShape qsa_shape_of(const serve::Options &o, const Config &c, kernels
 }
 
 // --qsa-prefill / --qsa-prefill-rows into the model's options; xmx is refused before the load where its kernel is not
-// built (another KV format, head group or the split by tokens).
+// built (a KV format, head group or split it has no form for: kernels::qsa_pf_xmx_fits).
 void qsa_prefill_options(const serve::Options &o, const Config &c, ModelOptions &mo) {
   if (o.qsa_prefill_rows < kernels::kQsaRowsBatch || o.qsa_prefill_rows % kernels::kQsaRowsBatch)
     throw serve::OptionError(backend_rule(BackendRule::qsa_prefill_rows),
@@ -101,8 +101,9 @@ void qsa_prefill_options(const serve::Options &o, const Config &c, ModelOptions 
   if (!kernels::qsa_pf_xmx_fits(s))
     throw serve::OptionError(backend_rule(BackendRule::qsa_prefill_xmx),
                              "--qsa-prefill xmx: the integer-XMX prompt attention is built for --kv int8-v4 at " + std::to_string(kernels::kQsaPfXmxGroup) +
-                             " q heads per kv head on a card without --kv-split tokens; here --kv " + o.kv + ", " + std::to_string(s.lgrp()) +
-                             " q heads per kv head at --tp " + std::to_string(o.tp) + ": take simd");
+                             " q heads per kv head on a card without --kv-split tokens, and for --kv int8 with --kv-split tokens on four or five cards (12 q heads "
+                             "per kv head); here --kv " + o.kv + (mo.kv_split == kernels::QsaKvSplit::tokens ? " --kv-split tokens" : "") + ", " + std::to_string(s.lgrp()) +
+                             " q heads per kv head on a card at --tp " + std::to_string(o.tp) + ": take simd");
   mo.qsa_prefill = kernels::QsaPrefillAttn::xmx;
 }
 
@@ -395,7 +396,7 @@ class Backend final : public serve::Backend {
     }
     adapter_ = std::make_unique<StepModelAdapter>(*model_);
     adapter_->set_depth(o_.mtp_depth);
-    adapter_->set_two_deep(util::env_int_or("XEN_TWO_DEEP", 0) != 0);  // experiment: two streams at the full draft depth
+    adapter_->set_two_deep(util::env_int_or("XEN_TWO_DEEP", 0) != 0);  // opt-in: two streams at the full draft depth
     adapter_->set_step_rows(step_rows_of(o_));  // --step-rows / XEN_STEP_ROWS, 0 = this setup's default
     std::fprintf(stderr, "server: steps of up to %d rows\n", adapter_->max_rows());
     if (o_.conf_rows != 0 && m.has_dflash()) model_->dflash()->keep_draft_probs(true);  // --conf-rows: what the steps rank by

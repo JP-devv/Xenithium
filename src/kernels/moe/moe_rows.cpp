@@ -208,7 +208,6 @@ sycl::event group(sycl::queue &q, const MoeShape &s, int m, const MoeRowsScratch
   const int32_t *ids = sc.ids;
   int32_t *slot = sc.slot, *row = sc.row, *seg = sc.seg, *seg_n = sc.seg_n;
   int32_t *blk = sc.blk, *blk_n = sc.blk_n;  // the blocks too, when set
-  const uint8_t *skip = sc.skip;
   return q.submit([&](sycl::handler &h) {
     sycl::local_accessor<int32_t, 1> cnt(sycl::range<1>(kMoeMaxExperts), h);
     sycl::local_accessor<int32_t, 1> off(sycl::range<1>(kMoeMaxExperts), h);
@@ -221,8 +220,7 @@ sycl::event group(sycl::queue &q, const MoeShape &s, int m, const MoeRowsScratch
         cur[i] = 0;
       }
       sycl::group_barrier(it.get_group());
-      for (int a = i; a < A; a += kGroupItems)
-        if (!skip || !skip[ids[a]]) LA(cnt[ids[a]]).fetch_add(1);
+      for (int a = i; a < A; a += kGroupItems) LA(cnt[ids[a]]).fetch_add(1);
       sycl::group_barrier(it.get_group());
       const int c = i < E ? cnt[i] : 0;
       const int ns = (c + kSeg - 1) / kSeg;
@@ -250,10 +248,6 @@ sycl::event group(sycl::queue &q, const MoeShape &s, int m, const MoeRowsScratch
       sycl::group_barrier(it.get_group());
       for (int a = i; a < A; a += kGroupItems) {
         const int e = ids[a];
-        if (skip && skip[e]) {
-          slot[a] = -1;
-          continue;
-        }
         const int p = off[e] + LA(cur[e]).fetch_add(1);
         row[p] = a / K;
         slot[a] = p;
@@ -587,7 +581,6 @@ sycl::event combine(sycl::queue &q, const MoeShape &s, int base, int rows, int r
         const int c0 = cb0 + ci * kCombineCols;
         esimd::simd<float, kCombineCols> acc(0.f);
         for (int j = 0; j < K; ++j) {
-          if (pi[j] < 0) continue;  // an expert this card leaves out (MoeRowsScratch::skip)
           const esimd::simd<float, kCombineCols> v = esimd::block_load<bf16, kCombineCols>(y + static_cast<size_t>(pi[j]) * H + c0);
           acc = v * wi[j] + acc;
         }
@@ -628,7 +621,7 @@ sycl::event combine(sycl::queue &q, const MoeShape &s, int base, int rows, int r
           if (!ok) {
             const uint64_t t0 = esimd::rdtsc();
             while (!ok) {
-              esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::group>();  // (poll: group scope)
+              poll_fence();
               got = esimd::block_load<uint32_t, kCombineCols>(wire.inbox + at, uc);
               ok = !(got == kMoeMailEmpty).any();
               if (!ok && esimd::rdtsc() - t0 > wire.wait_cycles) break;

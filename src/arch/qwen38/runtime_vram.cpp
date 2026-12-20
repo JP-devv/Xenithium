@@ -10,7 +10,6 @@
 #include "xenithium/arch/qwen38/hc.hpp"
 #include "xenithium/arch/qwen38/head.hpp"
 #include "xenithium/arch/qwen38/model.hpp"
-#include "xenithium/util/env.hpp"
 #include "xenithium/arch/qwen38/moe.hpp"
 #include "xenithium/arch/qwen38/ple.hpp"
 #include "xenithium/arch/qwen38/qsa.hpp"
@@ -22,6 +21,7 @@
 #include "xenithium/kernels/linear_attention/gdn_scan.hpp"
 #include "xenithium/kernels/moe/moe_rows.hpp"
 #include "xenithium/kernels/pack.hpp"
+#include "xenithium/util/env.hpp"
 
 namespace xenithium::arch::qwen38 {
 
@@ -346,13 +346,13 @@ PrefillBytes prefill_bytes(const Config &cfg, const ModelOptions &opt, const Mod
   if (d.cards > attn_cards(d.cards)) z.zero = z.gdn_partial;
   if (d.cards > 1) {  // one card has no split sum; four: a quarter per card
     z.pair_inbox = k::pair_rows_wire_words(z.wire_rows, cfg.hidden, d.cards) * 4;
-    z.lanes = pf_lanes_long();
+    z.lanes = kPfLanesMax;
     z.split_recv = k::pair_split_recv_elems(R, cfg.hidden, d.cards) * sizeof(float);
     z.split_flags = k::kPairSplitFlagBytes;
     if (opt.prefill_wire_bf16) z.split_stage = k::pair_split_stage_elems(R, cfg.hidden, d.cards) * 2;  // the peer's rows as bf16
     z.split_seq_tab = k::kPairSplitSeqTabBytes;
     if (opt.prefill_graphs) z.graph_flag_sets = kPfFlagSetStride * kPfGraphsMax;
-    if (prefill_owner_rows(opt, d.cards)) z.sel_lanes = pf_lanes_long(), z.sel_flags = k::kPairSplitFlagBytes;  // the selection by owner rows
+    if (prefill_owner_rows(opt, d.cards)) z.sel_lanes = kPfLanesMax, z.sel_flags = k::kPairSplitFlagBytes;  // the selection by owner rows
   }
   const kernels::QsaShape qsh = on_card(d.qsa, card);
   const size_t rr = rows + kQsaRowsScratchPad, B = k::kQsaRowsBatch;

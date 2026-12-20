@@ -42,7 +42,6 @@ class HeadCands {
   int vpc_, rows_;
   std::vector<void *> scratch_;
   std::vector<int32_t *> tiles_;
-  std::vector<float *> vals_;
   int32_t *host_tiles_ = nullptr;  // pinned [cards][rows][kHeadTilesMax]
   float *host_vals_ = nullptr;     // pinned [cards][rows][kHeadTilesMax][16]
   bool queued_ = false;            // queue()'s launches are in flight or done for (q_rows_, q_T_)

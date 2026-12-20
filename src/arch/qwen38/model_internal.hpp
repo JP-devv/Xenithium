@@ -46,9 +46,6 @@ struct GraphRecordError : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
-// Every card's recorded graph finalized, [card]: a thread per card (each card has its own SYCL context and queue; a
-// finalize builds that card's command lists on the host), so a recording's finalizes take the longest one's time
-// instead of their sum. The first failure is rethrown once every thread is done. XEN_GRAPH_FINALIZE_PAR=0: in a row.
 // The 16-bit prompt wire's encoding (kernels::PairSplit::half): at five cards the half encoding (11 significant bits
 // per operand in the bf16 wire's two bytes), on four cards bf16 as before. XEN_PF_WIRE16=bf16 / half says otherwise
 // (half below five cards is refused by the caller: the four-card mailbox has no half form).
@@ -58,6 +55,9 @@ inline bool pf_wire_half(bool five) {
   return five && v != "bf16";
 }
 
+// Every card's recorded graph finalized, [card]: a thread per card (each card has its own SYCL context and queue; a
+// finalize builds that card's command lists on the host), so a recording's finalizes take the longest one's time
+// instead of their sum. The first failure is rethrown once every thread is done. XEN_GRAPH_FINALIZE_PAR=0: in a row.
 template <class Graph>
 auto finalize_cards(std::vector<Graph> &g) {
   using Exec = decltype(g[0].finalize());
@@ -98,7 +98,6 @@ struct Model::Card {
   kernels::MoeScratch msc;                                          // msc.route: [layer] records
   kernels::MoeWire mw;
   const uint8_t **tab = nullptr;                                    // [layer][per_card] expert blobs
-  uint8_t *pf_skip = nullptr;                                       // [layer][experts] XEN_PF_SKIP_HOT (experiment): left out of prompt reads
   uint8_t *cold = nullptr;                                          // [layer][per_card] 1 = cold (staging)
   kernels::GdnScratch gsc;
   std::vector<kernels::GdnState> gst;                               // [layer] (linear layers)
@@ -254,6 +253,26 @@ struct Model::Mtp {
   // segment (p1_row).
   std::vector<std::pair<int, int64_t>> p1_segs;
   int p1_seg_rows = 0;
+  int back_row = -1;  // pass 1 ran its back half (mixers, MoE, head, pick) for this row only (-1: every row)
+  // Several segments: the verify rows whose pass-1 picks are read (Model::draft_pick_rows, one per drafting segment,
+  // in order), and the rows pass 1 ran its back half for, compacted in that order (empty: every row, or back_row).
+  std::vector<int> pick_rows, back_rows;
+  static constexpr int kFront = 100, kBack = 101;
+  int mode = 0;  // mtp_submit's part of pass 1: 0 = all of it, kFront = through the attention, kBack = the rest on back rows
+  // A graph key's last word, the part of a pass its graph holds: 0 = the whole pass, 1 = its KV only, 2 + r = pass 1
+  // with its back half for row r alone (back_row), kFront / kBack = a part of pass 1 (mode). set_part: the state a
+  // recording of that part needs.
+  int key_part(int pass, bool kv_only) const { return kv_only ? 1 : pass != 0 ? 0 : mode ? mode : back_row >= 0 ? 2 + back_row : 0; }
+  void set_part(int part) {
+    mode = part >= kFront ? part : 0;
+    back_row = part >= 2 && part < kFront ? part - 2 : -1;
+  }
+  int pick_at(int row) const {  // where pass 1 left the row's pick and state
+    if (back_rows.empty()) return row;
+    for (size_t j = 0; j < back_rows.size(); ++j)
+      if (back_rows[j] == row) return static_cast<int>(j);
+    throw std::logic_error("qwen38 mtp: pass 1 ran no pick for this row");
+  }
   // The slot and position of pass 1's row `row`.
   std::pair<int, int64_t> p1_row(int row) const {
     int s = 0, j = row;
@@ -273,7 +292,7 @@ struct Model::Mtp {
   // card 1's follow in lockstep), the wire parities, the QSA grid bound bucket and the drafter's HC
   // state indices at the start. The end parities / indices are stored and set on replay.
   using Exec = sycl::ext::oneapi::experimental::command_graph<sycl::ext::oneapi::experimental::graph_state::executable>;
-  using GraphKey = std::tuple<int, int, int, const void *, const void *, int, int, int64_t, int, int, int, int>;  // + seg_rows, kv_only
+  using GraphKey = std::tuple<int, int, int, const void *, const void *, int, int, int64_t, int, int, int, int>;  // + seg_rows, key_part
   struct Hc {
     int cur = 0, lcur = 0, lora_ld = 0;
   };

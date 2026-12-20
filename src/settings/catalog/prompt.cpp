@@ -17,6 +17,7 @@ constexpr std::string_view kPrefillFetchWords[] = {"auto"};
 constexpr Choice kPrefixCacheGibChoices[] = {{"2"}, {"4"}, {"8"}, {"16"}};
 constexpr Choice kPrefixMarkMinChoices[] = {{"0", "every chat prompt"}, {"1024"}, {"2048"}, {"8192"}};
 constexpr Choice kPrefillShareChoices[] = {{"0.33"}, {"0.5"}};
+constexpr Choice kPfOwnerMinNames[] = {{"", "auto (80 on five cards, 128 on four)"}, {"0", "auto (80 on five cards, 128 on four)"}};
 
 constexpr Setting kEntries[] = {
     {.key = "XEN_PREFILL_CHUNK", .flag = "--prefill-chunk", .label = "Prefill chunk", .group = Group::prompt, .kind = Kind::integer,
@@ -211,13 +212,14 @@ constexpr Setting kEntries[] = {
          "Output: the same."},
     {.key = "XEN_SNAP_INSIDE", .label = "Prefix snapshot inside the prompt call", .group = Group::prompt, .kind = Kind::toggle, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .needs = {Capability::layer_pipeline},
+     .default_text = "1",
      .brief = "qwen38: the prefix cache's snapshot at a prompt's cut point is taken inside the prompt call that spans it, instead of ending a call "
          "at the cut and reading the prompt's last rows in a call of their own. Empty or `1`: on; `0`: off.\n"
          "\n"
          "Gives: + time to first token: one prompt call less when the cut falls 64-127 rows before the prompt's end.\n"
          "Needs: the prefix cache, prompt calls by owner rows (four or five cards), no block drafter.\n"
          "Output: identical (a cache hit answers as the miss did)."},
-    {.key = "XEN_PF_OWNER_MIN", .label = "Prompt calls by owner rows from", .group = Group::prompt, .kind = Kind::integer, .bounds = {.lo = 0, .empty_ok = true},
+    {.key = "XEN_PF_OWNER_MIN", .label = "Prompt calls by owner rows from", .group = Group::prompt, .kind = Kind::integer, .bounds = {.lo = 0, .empty_ok = true}, .names = kPfOwnerMinNames,
      .unit = "rows", .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
      .brief = "qwen38: from how many rows a prompt call runs by owner rows (each card mixes only its own rows). Empty: 80 on five cards, 128 on "
          "four. A value below 80 counts as 80.\n"
@@ -226,6 +228,7 @@ constexpr Setting kEntries[] = {
          "Output: the same answers on both paths."},
     {.key = "XEN_PF_THREADS", .label = "Prompt calls submitted by a thread per card", .group = Group::prompt, .kind = Kind::toggle, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .default_text = "1",
      .brief = "qwen38 on four and five cards: a prompt call's launches are submitted by one host thread per card. Empty or `1`: on; `0`: one thread"
          " submits every card's.\n"
          "\n"
@@ -233,6 +236,7 @@ constexpr Setting kEntries[] = {
          "Output: identical."},
     {.key = "XEN_PF_STATE_LIGHT", .label = "Drafter prompt pass by owner", .group = Group::prompt, .kind = Kind::toggle, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .default_text = "1",
      .brief = "qwen38 with the MTP drafter: after a prompt call's last layer each card runs the drafter's prompt pass on its own rows and shares "
          "only that mixer's output and the last slice's state, instead of copying every row's streams to every card. Empty or `1`: on; `0`: "
          "the copies.\n"
@@ -241,6 +245,7 @@ constexpr Setting kEntries[] = {
          "Output: identical."},
     {.key = "XEN_PF_EMBED_OWN", .label = "Prompt embeddings of a card's own rows", .group = Group::prompt, .kind = Kind::toggle, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .default_text = "1",
      .brief = "qwen38, prompt calls by owner rows: a card gathers only its own rows' embeddings from the table in host memory. Empty or `1`: on; "
          "`0`: every row on every card.\n"
          "\n"
@@ -248,16 +253,12 @@ constexpr Setting kEntries[] = {
          "Output: identical."},
     {.key = "XEN_PF_EARLY_DRAFT", .label = "Drafter prompt pass queued early", .group = Group::prompt, .kind = Kind::toggle, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .default_text = "1",
      .brief = "qwen38 with the MTP drafter: when every row's next token is known, the drafter's prompt pass is queued while the cards still run the"
          " chunk's layers instead of after them (its submission was the chunk's tail). Empty or `1`: on; `0`: off.\n"
          "\n"
          "Gives: + prompt reading speed.\n"
          "Output: identical (the same launches in the same order)."},
-    {.key = "XEN_PF_LANES", .label = "Lanes of a long prompt call", .group = Group::prompt, .kind = Kind::integer, .bounds = {.lo = 1, .hi = 4, .empty_ok = true},
-     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
-     .brief = "qwen38 experiment: the lanes a long prompt call runs in (1-4; default 4). Fewer lanes read prompts slower on five cards.\n"
-         "\n"
-         "Output: identical."},
     {.key = "XEN_PF_HC_FULL", .label = "Prompt mixer scratch for a whole chunk", .group = Group::prompt, .kind = Kind::toggle, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .moves_memory = true, .hidden = true,
      .brief = "qwen38: sizes the prompt calls' mixer scratch for a whole chunk instead of one launch's rows (calibration and a block drafter always"

@@ -11,6 +11,8 @@
 
 #include <sycl/ext/intel/esimd.hpp>
 
+#include "../comm/poll_fence.hpp"
+
 namespace xenithium::kernels {
 namespace {
 
@@ -74,7 +76,7 @@ sycl::event merge(sycl::queue &q, const uint64_t *keys, int rows, int chunks, Pi
           if (!ok) {
             const uint64_t t0 = esimd::rdtsc();
             while (!ok) {
-              esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::group>();  // (poll: group scope)
+              poll_fence();
               got = esimd::block_load<uint32_t, 2>(w.inbox + slot, uc);
               ok = got[0] != kMailEmpty && got[1] != kMailEmpty;
               if (!ok && esimd::rdtsc() - t0 > w.wait_cycles) break;
@@ -102,7 +104,7 @@ sycl::event merge(sycl::queue &q, const uint64_t *keys, int rows, int chunks, Pi
           if (!ok) {
             const uint64_t t0 = esimd::rdtsc();
             while (!ok) {
-              esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::group>();  // (poll: group scope)
+              poll_fence();
               got = esimd::block_load<uint32_t, 2>(w.inbox + slot, uc);
               ok = got[0] != kMailEmpty && got[1] != kMailEmpty;
               if (!ok && esimd::rdtsc() - t0 > w.wait_cycles) break;

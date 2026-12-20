@@ -1,16 +1,16 @@
-#include <thread>
-#include <vector>
-#include <algorithm>
 #include "xenithium/arch/qwen38/ple_table.hpp"
 
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
+#include <vector>
 
 namespace xenithium::arch::qwen38 {
 

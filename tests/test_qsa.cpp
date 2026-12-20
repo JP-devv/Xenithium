@@ -1199,7 +1199,8 @@ void test_rows(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int p0, int M,
 // split: the KV split by tokens (the two-level merge: attn held to a bound; each card's half pages == one card's rows at
 // the positions it owns); its prefill instance walks a row's whole half and sends the states itself (p0 0: a row
 // without a token on one side).
-void test_rows_cards(xenithium::Fabric &f, k::QsaKv kv, int p0, int M, bool split = false) {
+// xmx: the split form's integer-XMX attention (QsaPrefillAttn::xmx), where the shape fits it.
+void test_rows_cards(xenithium::Fabric &f, k::QsaKv kv, int p0, int M, bool split = false, bool xmx = false) {
   const Model m = make_int_model(2560, 29);
   const int C = static_cast<int>(f.size()), H = m.s.hidden, B = k::kQsaRowsBatch, R4 = M + 4;
   std::mt19937 rng(7300u + p0 + M);
@@ -1250,7 +1251,7 @@ void test_rows_cards(xenithium::Fabric &f, k::QsaKv kv, int p0, int M, bool spli
       rs.pair.error = r.d.wire.error;
       rs.pair.rows_max = M;
       k::qsa_pair_init(*r.d.q, rs.pair.inbox, M, s.hq()).wait();
-      if (std::getenv("XEN_TEST_QSA_XMX_SPLIT") && !std::getenv("XEN_TEST_QSA_XMX_SPLIT_OFF") && k::qsa_pf_xmx_split_fits(s)) {  // the integer-XMX split form (p49)
+      if (xmx && k::qsa_pf_xmx_split_fits(s)) {  // the integer-XMX split form
         rs.prefill_attn = k::QsaPrefillAttn::xmx;
         rs.xmx_qcodes = static_cast<uint8_t *>(dev(256));
       }
@@ -2075,11 +2076,9 @@ int main() {
     }
     if (loader.size() >= 4 && section("splitxmx")) {
       xenithium::Fabric f4(loader, {0, 1, 2, 3});
-      setenv("XEN_TEST_QSA_XMX_SPLIT", "1", 1);
-      test_rows_cards(f4, k::QsaKv::i8, 2000, 300, true);
-      test_rows_cards(f4, k::QsaKv::i8, 0, 300, true);
-      test_rows_cards(f4, k::QsaKv::i8, 3000, 600, true);  // past 512 blocks: the selection
-      unsetenv("XEN_TEST_QSA_XMX_SPLIT");
+      test_rows_cards(f4, k::QsaKv::i8, 2000, 300, true, true);
+      test_rows_cards(f4, k::QsaKv::i8, 0, 300, true, true);
+      test_rows_cards(f4, k::QsaKv::i8, 3000, 600, true, true);  // past 512 blocks: the selection
     }
     if (section("rows")) {
       const Model im = make_int_model(2560, 23);

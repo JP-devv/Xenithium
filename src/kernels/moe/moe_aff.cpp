@@ -439,7 +439,7 @@ sycl::event combine(sycl::queue &q, const MoeAffShape &s, int rows, const MoeAff
       if (!ok) {
         const uint64_t t0 = esimd::rdtsc();
         while (!ok) {
-          esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::group>();  // (poll: group scope)
+          poll_fence();
           got = esimd::block_load<uint32_t, kCombCols>(wire.inbox + at, uc);
           ok = !(got == kPairMailEmpty).any();
           if (!ok && esimd::rdtsc() - t0 > wire.wait_cycles) break;

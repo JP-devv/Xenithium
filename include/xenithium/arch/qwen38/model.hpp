@@ -54,7 +54,6 @@
 #include "xenithium/model/kv_lend.hpp"
 #include "xenithium/model/placement.hpp"
 #include "xenithium/util/card_pool.hpp"
-#include "xenithium/util/env.hpp"
 #include "xenithium/model/expert_cache.hpp"
 #include "xenithium/model/kv_pages.hpp"
 #include "xenithium/rt/fabric.hpp"
@@ -83,7 +82,7 @@ inline constexpr double kGraphRoomMiB = 64;
 // kGraphKeepMin); from there it is held: one out per new graph.
 inline constexpr int kGraphRoomEvict = 2;
 inline constexpr int kGraphKeepNum = 3, kGraphKeepDen = 4, kGraphKeepMin = 16;
-// kMaxCards: the most cards the model runs on (TP4); per-card arrays hold this many entries. kPfSplitMinRows: a prefill
+// kMaxCards: the most cards the model runs on (TP5); per-card arrays hold this many entries. kPfSplitMinRows: a prefill
 // call's two-card sums (GDN, QSA, MoE) split over the cards from this many rows (the generic kPairSplitMinRows is 64),
 // with the same bits; calls of fewer rows stay on the rows wire.
 inline constexpr int kMaxCards = 5;
@@ -137,11 +136,6 @@ inline constexpr int kPfFourLaneRows = 2048;
 inline constexpr int kPfMoeTwoCallRows = 2560;
 inline constexpr int kPfLaneAlign = 64;
 inline constexpr int kPfLanesMax = 4;  // (a card's split buffers are wired per lane)
-// The lanes a long call runs in (XEN_PF_LANES, experiment: 4 by default, at most kPfLanesMax): from kPfFourLaneRows rows
-inline int pf_lanes_long() {
-  static const int n = std::clamp(util::env_int_or("XEN_PF_LANES", 4), 1, kPfLanesMax);
-  return n;
-}
 // Two cards' prompt calls by owner rows (ModelOptions::prefill_owner_rows_tp2) run at most this many lanes: each lane's
 // sums and shares cross the one link between the two cards, so more lanes add copies without more overlap.
 inline constexpr int kPfOwnerLanesTp2 = 2;
@@ -836,6 +830,10 @@ class Model {
   // submitted behind pass 1 without waiting for it (a record's copy from host memory waits until the card's queue is
   // empty).
   void draft_chain_ahead(const std::vector<int> &rows, int depth);
+  // Before draft_pass1, a step of several segments: the verify rows whose pass-1 picks will be read (a chain's first
+  // draft or a depth-1 draft; one row per drafting segment, in segment order). Pass 1 then runs its layer's back
+  // half for these rows only; draft_chain / draft_chains / draft_picks take the same rows as ever.
+  void draft_pick_rows(const std::vector<int> &rows);
   // Drafts after row `row` of the last pass 1 (counted over all its segments): d1 = its pick there,
   // then passes 2..depth (one row each on that row's slot, on the previous pass's state and draft).
   // Waits; returns depth tokens (fewer near the capacity).
@@ -1038,7 +1036,8 @@ class Model {
   const std::vector<kernels::DenseWeights> *mtp_head();  // the int2 draft head per card, or null (the target's lm_head)
   // The drafter's lm_head + pick for its passes (the draft vocabulary head when loaded, else lm_pick).
   void mtp_lm_pick(int rows, const std::vector<const Head::bf16 *> &in, const std::vector<int32_t *> &tok, const std::vector<float *> &logits,
-                   int pass, int seg_rows, int slot_fixed);
+                   int pass, int seg_rows, int slot_fixed, int seg_block = -1);
+  void mtp_back(int rows);  // pass 1's back half on its gathered rows (Mtp::kBack)
   void mtp_noise_upload();  // Mtp::noise_host -> each card's noise table (before a pass that picks)
  public:
   int mtp_draft_vocab() const;  // the draft vocabulary's size (0 = the whole vocabulary)
@@ -1524,11 +1523,11 @@ class Model {
   static constexpr int kMarkHc = kMarkGdnLast - 1, kMarkHcLast = kMarkHc - (kHcStamped - 1);
   bool dsprof_ = false;
   // XEN_DEC_PF bits (L2 prefetch beside latency-bound launches, kernels' L2Pf): 1 GDN out beside the core, 2 the MLP
-  // mixer's up + the router beside the attention sum, 4 the next attention mixer's up beside the MoE combine, 8 also the
+  // mixer's up beside the attention sum, 4 the next attention mixer's up beside the MoE combine, 8 also the
   // next layer's first projection's head (XEN_DEC_PF_HEAD_MB, default 3)
   int dec_pf_ = 0;
   int dec_pf_head_mb_ = 3;
-  uint32_t dec_pf_items_ = 128, dec_pf_delay_ = 0;  // XEN_DEC_PF_ITEMS, XEN_DEC_PF_DELAY (experiment)
+  uint32_t dec_pf_items_ = 32;  // XEN_DEC_PF_ITEMS
   // XEN_C4_ROUTE (TP5): a 4-row-shape step's router logits travel from the fifth card to the attention cards
   // (kernels::MoeScratch::lg_put / lg_take); lg_inbox_: each attention card's logits inbox, 2 x 4 x lg_n_ words
   bool c4_route_ = false;

@@ -4,6 +4,7 @@
 
 #include <sycl/ext/intel/esimd.hpp>
 
+#include "../comm/poll_fence.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/rows.hpp"
 
@@ -62,7 +63,7 @@ sycl::event ple_wait_rows(sycl::queue &q, const PleWait &w, int rows, int emb, c
       if (!ok) {
         const uint64_t t0 = esimd::rdtsc();
         while (!ok) {
-          esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::group>();  // (poll: group scope)
+          poll_fence();
           d = esimd::block_load<uint32_t, 16>(word, uc64);
           ok = d[0] == wv;
           if (!ok && esimd::rdtsc() - t0 > cycles) break;

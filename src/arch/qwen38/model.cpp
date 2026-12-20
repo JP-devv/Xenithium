@@ -12,13 +12,13 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <source_location>
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <utility>
 
 #include "xenithium/util/env.hpp"
-#include <utility>
-#include <source_location>
 #include "xenithium/kernels/comm/wire.hpp"
 #include "xenithium/kernels/residual/hc.hpp"
 #include "xenithium/kernels/head/logprob.hpp"
@@ -243,7 +243,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   nc_ = static_cast<int>(fab.size());  // TP1, TP2, TP4 or TP5
   na_ = attn_cards(nc_);
   if (nc_ == 1 && !opt.moe_tp) throw std::invalid_argument("qwen38 model: TP1 needs the expert TP layout (every expert whole on the card)");
-  if (nc_ >= 4 && !opt.moe_tp) throw std::invalid_argument("qwen38 model: TP4 needs the expert TP layout (every expert in quarters; there is no EP4)");
+  if (nc_ >= 4 && !opt.moe_tp) throw std::invalid_argument("qwen38 model: TP4 / TP5 need the expert TP layout (every expert in quarters / fifths; there is no EP4)");
   if (nc_ != 2 && opt.calib) throw std::invalid_argument("qwen38 model: calibration runs at TP2");
   if (opt.kv_split == k::QsaKvSplit::tokens && na_ != kAttnCardsMax)
     throw std::invalid_argument("qwen38 model: the KV split by tokens needs four cards (TP4: the two cards of a kv head split its tokens)");
@@ -251,8 +251,17 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   const auto arch = model::open_arch(mc);
   cfg_ = Config::parse(mc);
   if (const auto why = experts_option_conflict(cfg_, opt, nc_)) throw std::invalid_argument("qwen38 model: " + *why);
-  if (nc_ == 5 && (!opt.dflash_dir.empty() || !opt.steering.empty() || opt.moe_cpu.mode != "off" || opt.calib || opt.kv_split != k::QsaKvSplit::tokens))
-    throw std::invalid_argument("qwen38 model: TP5 runs with the KV split by tokens, without DFlash, steering, the MoE CPU path or calibration");
+  if (nc_ == 5) {  // what the five-card layout does not run (attention on four cards, experts on five)
+    const char *no = !opt.dflash_dir.empty()                    ? "the DFlash drafter (five cards draft with MTP)"
+                     : !opt.steering.empty()                    ? "steering"
+                     : opt.moe_cpu.mode != "off"                ? "the MoE CPU path (--moe-cpu off)"
+                     : opt.calib                                ? "calibration"
+                     : opt.kv_split != k::QsaKvSplit::tokens    ? "the KV split by heads (--kv-split tokens)"
+                                                                : nullptr;
+    if (no) throw std::invalid_argument(std::string("qwen38 model: TP5 does not run with ") + no);
+  }
+  if (nc_ == 5 && model_moe_shape(cfg_, opt, nc_).a8)
+    throw std::invalid_argument("qwen38 model: TP5 decodes with the W4A16 experts (--decode-moe w4a16): the W4A8 decode kernels have no five-card shape");
   cap_ = slot_capacity(opt);
   // with the DFlash drafter a sequence's segment carries up to 8 rows (the 7 drafts' verify): the GDN
   // pending logs hold 8 rows, its 8-row core runs the segments of more than 4 rows or accepts
@@ -1080,7 +1089,6 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   dec_pf_ = util::env_int_or("XEN_DEC_PF", nc_ >= k::kWireCardsMax ? 6 : 0);
   dec_pf_head_mb_ = util::env_int_or("XEN_DEC_PF_HEAD_MB", 3);
   dec_pf_items_ = static_cast<uint32_t>(util::env_int_or("XEN_DEC_PF_ITEMS", 32));  // (128: the sums slower)
-  dec_pf_delay_ = static_cast<uint32_t>(util::env_int_or("XEN_DEC_PF_DELAY", 0));
   // XEN_C4_ROUTE: the fifth card routes first (it stages its MLP mixer and router in L2 while the four others attend)
   // and sends the router's logits; the attention cards take them in place of their router GEMM (4-row-shape steps)
   c4_route_ = nc_ == k::kCardsMax && na_ == nc_ - 1 && na_ == 4 && c4_route_env(nc_) && !ms_.shape_of(0).a8 && !cpu_on_;
@@ -2053,11 +2061,6 @@ void Model::dec_owner_init() {
 k::HcEvents Model::dec_mixer(int c, int rows, const DecMixer &m) {
   auto &q = fab_.compute(c);
   k::HcScratch hsc = head_->scratch(c);
-  static const bool pf_test = util::env_flag("XEN_DEC_PF_TEST");  // diagnostic: the mixer's weights into L2 first (serial)
-  if (pf_test) {
-    k::l2_prefetch(q, m.weights->down.w, m.weights->down.bytes());
-    k::l2_prefetch(q, m.weights->up.w, m.weights->up.bytes());
-  }
   hsc.stamps = dec_inner_stamps(c, kMarkHc, kHcStamped);
   if (!dec_by_owner(rows))
     return k::hc_mixer(q, hs_.shape, rows, head_->state(c), m.block, *m.weights, hsc, m.out, k::HcPath::three, opt_.hc_dec_down_ksplit,
@@ -2208,13 +2211,11 @@ void Model::submit_step(int rows, int seg_key, int bound) {
       if (dflash_ && df_feat_at_[static_cast<size_t>(l)] >= 0)  // a drafter feature (the mixer combined the block)
         dec_feature(c, rows, df_feat_at_[static_cast<size_t>(l)]);
       const k::PairWire *pair_wire = by_owner ? &K.own.pw : wire_of(K.pw);
-      k::PairWire pw_pf;  // XEN_DEC_PF & 2: the layer's MLP mixer's up GEMM and router beside the attention sum
+      k::PairWire pw_pf;  // XEN_DEC_PF & 2: the layer's MLP mixer's up GEMM beside the attention sum
       if ((dec_pf_ & 2) && pair_wire && !pair_wire->copy.on()) {
         pw_pf = *pair_wire;
-        pw_pf.pf.items = dec_pf_items_, pw_pf.pf.delay = dec_pf_delay_;
-        if (dec_pf_ & 32) pw_pf.pf.add(hs_.mlp[c][l].down.w, hs_.mlp[c][l].down.bytes());  // (experiment)
+        pw_pf.pf.items = dec_pf_items_;
         pw_pf.pf.add(hs_.mlp[c][l].up.w, hs_.mlp[c][l].up.bytes());
-        if (dec_pf_ & 16) pw_pf.pf.add(ms_.w[c][l].router.w, ms_.w[c][l].router.bytes());  // (no faster from L2: latency-bound)
         pair_wire = &pw_pf;
       }
       // XEN_C4_ROUTE: the fifth card's attention-sum launch waits for most of the attention: it stages the layer's MLP
@@ -2222,7 +2223,7 @@ void Model::submit_step(int rows, int seg_key, int bound) {
       if (c4_route_ && c >= na_ && rows <= 2 * k::kMoeLogitsRows && pair_wire && !pair_wire->copy.on()) {
         pw_pf = *pair_wire;
         pw_pf.pf = k::L2Pf{};
-        pw_pf.pf.items = dec_pf_items_, pw_pf.pf.delay = 0;
+        pw_pf.pf.items = dec_pf_items_;
         pw_pf.pf.add(hs_.mlp[c][l].down.w, hs_.mlp[c][l].down.bytes());
         pw_pf.pf.add(hs_.mlp[c][l].up.w, hs_.mlp[c][l].up.bytes());
         pw_pf.pf.add(ms_.w[c][l].router.w, ms_.w[c][l].router.bytes());
@@ -2281,8 +2282,7 @@ void Model::submit_step(int rows, int seg_key, int bound) {
       if (cpu_on_) w.cold = K.cold + static_cast<size_t>(l) * per;  // the CPU path picks among the cold
       sc.stamps = dec_inner_stamps(c, kMarkMoe, kMoeStamped);  // the layer's split
       if ((dec_pf_ & 4) && l + 1 < L) {  // the next layer's attention mixer's up GEMM beside the combine and its sum
-        sc.pf.items = dec_pf_items_, sc.pf.delay = dec_pf_delay_;
-        if (dec_pf_ & 32) sc.pf.add(hs_.attn[c][l + 1].down.w, hs_.attn[c][l + 1].down.bytes());  // (experiment)
+        sc.pf.items = dec_pf_items_;
         sc.pf.add(hs_.attn[c][l + 1].up.w, hs_.attn[c][l + 1].up.bytes());
         // & 8: and the head of the next layer's first projection (its first kDecPfHeadBytes)
         if ((dec_pf_ & 8) && c < na_) {

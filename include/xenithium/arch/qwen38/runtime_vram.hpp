@@ -66,7 +66,7 @@ inline constexpr size_t kMoeCpuStateBytes = 4096;
 [[nodiscard]] int64_t rope_table_rows(const Config &cfg, const ModelOptions &opt);
 // The MoE shape a load runs (MoeSet's, with the options' numerics and the step's rows).
 [[nodiscard]] kernels::MoeShape model_moe_shape(const Config &cfg, const ModelOptions &opt, int cards);
-// This card count runs prompt calls by owner rows (Model::pf_owner_cards): four cards, or two with
+// This card count runs prompt calls by owner rows (Model::pf_owner_cards): four or five cards, or two with
 // ModelOptions::prefill_owner_rows_tp2.
 [[nodiscard]] bool prefill_owner_rows(const ModelOptions &opt, int cards);
 // The prefix cache snapshots from inside a prefill call (Model::snap_inside: a capture buffer per card). XEN_SNAP_INSIDE=0: off.

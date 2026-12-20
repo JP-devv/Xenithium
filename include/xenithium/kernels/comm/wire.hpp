@@ -137,7 +137,6 @@ struct L2Pf {
   const void *p[kL2PfRanges] = {};  // 256-byte aligned
   uint32_t lines[kL2PfRanges] = {};  // 256-byte lines from p
   uint32_t items = kL2PfItems;  // the prefetch items the launch adds
-  uint32_t delay = 0;  // GPU timestamp ticks each prefetch item waits before its first prefetch (after the sum's sends)
   bool on() const { return lines[0] > 0; }
   // host: a range's whole 256-byte lines (ignored once every range is taken)
   void add(const void *at, size_t bytes) {
@@ -387,8 +386,6 @@ sycl::event pair_split_share(sycl::queue &q, sycl::queue *side, int card, int m,
 // rdtsc; it runs at the GT frequency, so convert with a calibration over a known span) into *at, in
 // order on q. No event or barrier is needed to read it.
 sycl::event stamp(sycl::queue &q, uint64_t *at);
-// The bytes [p, p + bytes) into L2 (prefetch messages; p 256-byte aligned, the tail rounded up to whole 256 bytes).
-sycl::event l2_prefetch(sycl::queue &q, const void *p, size_t bytes);
 // Diagnostic: the GT-clock counter's rate. One work-item reads the counter, spins until it has advanced by `ticks`, and
 // writes [start, end] into at[0..1]; the launch's own event time over end - start is the ns per tick. Both reads are in
 // one hardware thread (stamps from different kernels may run on different cores, whose counters need not agree).

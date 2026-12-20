@@ -251,6 +251,188 @@ sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &
   });
 }
 
+// ---- prep, int8 / int8-v4 KV: one thread per (row, unit) ------------------------------------------------------------
+// The SIMT prep above is a chain of work-group reductions and barriers per unit (the kv unit: six barriers and software
+// divisions), 12 us a launch at any row count. Here a unit is one thread with its dims in registers: the same value
+// per dim by the same operations, except the sum of squares' order (one thread's reduction, not a work-group's) and the
+// reciprocal root (an IEEE root and division, as the scales' divisions are). Every path that preps a row launches this
+// kernel (decode steps, tree steps, prompt calls: prep_kv), so a row's stored bits do not depend on the path.
+// A launch is as long as its longest thread, so the units are small: a q head, K or V of a kv head, an indexer query
+// head, the raw index key with the block's compressed key (5.6 us a launch at one row; with the kv head or the indexer
+// as one unit 7 us, and hoisting every unit's loads above the row's record lookup was slower as well).
+template <QsaKv KV, bool TREE>
+class QsaPrepRegK;
+namespace regprep {
+// N fp32 values rounded to bf16 (bfr), read in 512-byte messages
+template <int N>
+inline esimd::simd<float, N> load_bfr(const float *p) SYCL_ESIMD_FUNCTION {
+  esimd::simd<float, N> v;
+#pragma unroll
+  for (int i = 0; i < N / 128; ++i) v.template select<128, 1>(i * 128) = esimd::block_load<float, 128>(p + i * 128);
+  return esimd::simd<float, N>(esimd::simd<bf16, N>(v));
+}
+// The SIMT prep's norm_rope over an N-dim head: the rms norm with its bf16 weight, rounded to bf16, then the first
+// kQsaRot dims rotated in pairs (d, d + 32) by the rope row (cos | sin), rounded to bf16.
+template <int N>
+inline esimd::simd<float, N> norm_rope(esimd::simd<float, N> v, const bf16 *nw, const bf16 *rope_row, float eps) SYCL_ESIMD_FUNCTION {
+  const esimd::simd<float, N> sq = v * v;
+  const float m = esimd::reduce<float>(sq, std::plus<>()) / static_cast<float>(N) + eps;
+  const float rr = esimd::div_ieee(esimd::simd<float, 1>(1.f), esimd::sqrt_ieee(esimd::simd<float, 1>(m)))[0];
+  const esimd::simd<float, N> wv = esimd::block_load<bf16, N>(nw);
+  esimd::simd<float, N> n = esimd::simd<float, N>(esimd::simd<bf16, N>(v * rr * (wv + 1.f)));
+  constexpr int kHalf = kQsaRot / 2;
+  const esimd::simd<float, kHalf> cs = esimd::block_load<bf16, kHalf>(rope_row), sn = esimd::block_load<bf16, kHalf>(rope_row + kHalf);
+  const esimd::simd<float, kHalf> a = n.template select<kHalf, 1>(0), b = n.template select<kHalf, 1>(kHalf);
+  n.template select<kHalf, 1>(0) = esimd::simd<float, kHalf>(esimd::simd<bf16, kHalf>(a * cs - b * sn));
+  n.template select<kHalf, 1>(kHalf) = esimd::simd<float, kHalf>(esimd::simd<bf16, kHalf>(b * cs + a * sn));
+  return n;
+}
+}  // namespace regprep
+
+template <QsaKv KV, bool TREE>
+sycl::event prep_reg(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &w, const QsaCache &c, const bf16 *rope, const SegW &sw,
+                     const QsaScratch &sc, int ring_from = 0) {
+  static_assert(KV == QsaKv::i8 || KV == QsaKv::i8v4, "prep_reg: the 8-bit KV dtypes");
+  static_assert(kD == 256 && kID == 128 && kQsaV4Group == kVRotBlock && kQsaRot == 64 && kQsaRopeRow == kQsaRot, "prep_reg: the head shapes it is written for");
+  constexpr bool V4 = KV == QsaKv::i8v4;
+  // Units of a row: its q heads, K then V of each kv head, the indexer's query heads, the raw index key with the block's
+  // compressed key.
+  const int hq = s.hq(), aq = s.attn_hq(), hkv = s.hkv(), u_v = aq + hkv, u_idx = aq + 2 * hkv, units = u_idx + kQsaIdxHeads + 1;
+  const int ldy = w.qkv.n, ldi = w.idx.n, qn = s.q_n();
+  const int kvq = qn + s.peer_q_n();  // k's first column
+  const int ways = s.kv_ways(), side = s.kv_side(), ptok = s.page_tokens(), tree_row0 = c.tree_row0;
+  const float eps = s.eps;
+  const float *y = sc.y, *yi = sc.yi;
+  bf16 *qo = sc.q, *iqo = sc.iq, *ring0 = c.ring, *kc = c.kc, *tkc = c.tkc;
+  int8_t *kp = reinterpret_cast<int8_t *>(c.k);
+  uint8_t *vp = c.v;
+  float *ksp = c.ks;
+  float *vsp = c.vs;
+  int32_t *nblk = sc.nblk;
+  const int32_t *pages0 = c.pages, *rec = sw.rec;
+  const int slot_pages = c.slot_pages, rstride = sw.stride, seg_rows = sw.seg_rows;
+  const bf16 *qnw = w.q_norm, *knw = w.k_norm, *iqw = w.iq_norm, *ikw = w.ik_norm;
+  return q.parallel_for<QsaPrepRegK<KV, TREE>>(
+      sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(units)}, {1, 1}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        const int r = static_cast<int>(it.get_global_id(0)), u = static_cast<int>(it.get_global_id(1));
+        // the row's segment, its (virtual) position, its slot's page table and ring: as the SIMT prep
+        const SegRow sr = seg_row(rec, rstride, seg_rows, r);
+        const int p = sr.pos, pos0 = p - sr.j, rbase = r - sr.j;
+        TreeRow tr{p, sr.j, kAncIdentity, false};
+        if constexpr (TREE) tr = tree_row(rec, rstride, sr);
+        const int vpos = tr.vp;
+        const int32_t *pages = pages0 + static_cast<size_t>(sr.slot) * slot_pages;
+        const int rdelta = rstride >= kSegRec ? rec[sr.seg * rstride + kSegRope] : 0;
+        const bf16 *rrow = rope + static_cast<size_t>(vpos + rdelta) * kQsaRopeRow;
+        const float *yr = y + static_cast<size_t>(r) * ldy, *yir = yi + static_cast<size_t>(r) * ldi;
+        if (u < aq) {
+          const bool own = ways == 1 || u / hq == side;  // its own heads' q | gate rows, or the partner's q rows
+          const int col = own ? (u % hq) * 2 * kD : qn + (u % hq) * kD;
+          const esimd::simd<float, kD> o = regprep::norm_rope<kD>(regprep::load_bfr<kD>(yr + col), qnw, rrow, eps);
+          esimd::block_store<bf16, kD>(qo + (static_cast<size_t>(r) * aq + u) * kD, esimd::simd<bf16, kD>(o));
+        } else if (u < u_idx) {
+          const bool is_v = u >= u_v;
+          const int kh = is_v ? u - u_v : u - aq;
+          size_t slot;
+          if (ways == 1) {
+            slot = (static_cast<size_t>(pages[p >> 6]) * hkv + kh) * kQsaPage + (p & 63);
+          } else if (TREE && tr.tree) {
+            slot = static_cast<size_t>(tree_row0) + static_cast<size_t>(r) * hkv + kh;  // the step area, every card
+          } else if (p % ways == side) {
+            slot = (static_cast<size_t>(pages[p >> 6]) * hkv + kh) * ptok + (p & 63) / ways;
+          } else {
+            return;  // the partner's position
+          }
+          if (!is_v) {
+            // K: int8 codes over the row's amax (i8_enc), the scale amax / 127; both divisions IEEE
+            const esimd::simd<float, kD> kn = regprep::norm_rope<kD>(regprep::load_bfr<kD>(yr + kvq + kh * kD), knw, rrow, eps);
+            const float ka = esimd::hmax<float>(esimd::abs(kn));
+            const bool kz = !(ka > 0.f);
+            const float kinv = kz ? 0.f : esimd::div_ieee(esimd::simd<float, 1>(127.f), esimd::simd<float, 1>(ka))[0];
+            esimd::simd<int8_t, kD> kcode(esimd::max(esimd::min(esimd::rnde<float, kD>(kn * kinv), 127.f), -127.f));
+            if (kz) kcode = esimd::simd<int8_t, kD>(static_cast<int8_t>(0));
+            esimd::block_store<int8_t, kD>(kp + slot * kD, kcode);
+            ksp[slot] = kz ? 0.f : esimd::div_ieee(esimd::simd<float, 1>(ka), esimd::simd<float, 1>(127.f))[0];
+            return;
+          }
+          esimd::simd<float, kD> vr = regprep::load_bfr<kD>(yr + kvq + (hkv + kh) * kD);
+          if constexpr (V4) {
+            // V: every 32-dim block rotated (vrot_lane's butterflies and norm), one bf16 scale per block s = bf16(amax / 7),
+            // codes rne(v (1 / s)) clamped to +-7 (i4_enc), two per byte: dim d (even) low, d + 1 high
+            vrot_fwht<kD, kVRotBlock>(vr);
+            vr = vr * kVRotNorm;
+            esimd::simd<float, kQsaV4Scales> am;
+#pragma unroll
+            for (int g = 0; g < kQsaV4Scales; ++g) {
+              const esimd::simd<float, kQsaV4Group> blk = vr.template select<kQsaV4Group, 1>(g * kQsaV4Group);
+              am.template select<1, 1>(g) = esimd::simd<float, 1>(esimd::hmax<float>(esimd::abs(blk)));
+            }
+            const esimd::simd<float, kQsaV4Scales> s7 = esimd::simd<bf16, kQsaV4Scales>(esimd::div_ieee(am, esimd::simd<float, kQsaV4Scales>(7.f)));
+            esimd::simd<float, kQsaV4Scales> sf(0.f);
+            sf.merge(s7, am > 0.f);
+            const esimd::simd<float, kQsaV4Scales> i7 = esimd::div_ieee(esimd::simd<float, kQsaV4Scales>(1.f), sf);
+            esimd::simd<float, kQsaV4Scales> vinv(0.f);
+            vinv.merge(i7, sf > 0.f);
+            esimd::block_store<bf16, kQsaV4Scales>(reinterpret_cast<bf16 *>(vsp) + slot * kQsaV4Scales, esimd::simd<bf16, kQsaV4Scales>(sf));
+            esimd::simd<float, kD> inv_d;
+#pragma unroll
+            for (int g = 0; g < kQsaV4Scales; ++g) {
+              const float ig = vinv[g];
+              inv_d.template select<kQsaV4Group, 1>(g * kQsaV4Group) = esimd::simd<float, kQsaV4Group>(ig);
+            }
+            esimd::simd<int32_t, kD> cv(esimd::max(esimd::min(esimd::rnde<float, kD>(vr * inv_d), 7.f), -7.f));
+            const esimd::simd<int32_t, kD / 2> lo = cv.template select<kD / 2, 2>(0), hi = cv.template select<kD / 2, 2>(1);
+            esimd::block_store<uint8_t, kD / 2>(vp + slot * (kD / 2), esimd::simd<uint8_t, kD / 2>((lo & 0xF) | ((hi & 0xF) << 4)));
+          } else {
+            // V: int8 codes over the row's amax and the scale amax / 127, as K
+            const float va = esimd::hmax<float>(esimd::abs(vr));
+            const bool vz = !(va > 0.f);
+            const float vinv = vz ? 0.f : esimd::div_ieee(esimd::simd<float, 1>(127.f), esimd::simd<float, 1>(va))[0];
+            esimd::simd<int8_t, kD> vcode(esimd::max(esimd::min(esimd::rnde<float, kD>(vr * vinv), 127.f), -127.f));
+            if (vz) vcode = esimd::simd<int8_t, kD>(static_cast<int8_t>(0));
+            esimd::block_store<int8_t, kD>(reinterpret_cast<int8_t *>(vp) + slot * kD, vcode);
+            vsp[slot] = vz ? 0.f : esimd::div_ieee(esimd::simd<float, 1>(va), esimd::simd<float, 1>(127.f))[0];
+          }
+        } else if (u < u_idx + kQsaIdxHeads) {
+          const int hh = u - u_idx;
+          const esimd::simd<float, kID> o = regprep::norm_rope<kID>(regprep::load_bfr<kID>(yir + hh * kID), iqw, rrow, eps);
+          esimd::block_store<bf16, kID>(iqo + (static_cast<size_t>(r) * kQsaIdxHeads + hh) * kID, esimd::simd<bf16, kID>(o));
+        } else {
+          bf16 *ring = ring0 + static_cast<size_t>(sr.slot) * kQsaRing * kID;
+          if (r >= ring_from) {
+            const esimd::simd<float, kID> raw = regprep::load_bfr<kID>(yir + kQsaIdxHeads * kID);
+            esimd::block_store<bf16, kID>(ring + static_cast<size_t>(p % kQsaRing) * kID, esimd::simd<bf16, kID>(raw));
+          }
+          nblk[r] = (vpos + 1) / kQsaCompress;
+          if ((vpos + 1) % kQsaCompress == 0) {
+            const int b = vpos / kQsaCompress;
+            esimd::simd<float, kID> sum(0.f);
+#pragma unroll
+            for (int j = 0; j < kQsaCompress; ++j) {
+              const int pj = b * kQsaCompress + j;
+              esimd::simd<float, kID> v;
+              if (pj >= pos0) {  // the path's raw key at pj: a tree row's ancestor (TREE), the row pj - pos0 of a chain
+                const int prow = TREE ? anc_row(tr.anc, pj - pos0) : pj - pos0;
+                v = regprep::load_bfr<kID>(yi + static_cast<size_t>(rbase + prow) * ldi + kQsaIdxHeads * kID);
+              } else {
+                v = esimd::block_load<bf16, kID>(ring + static_cast<size_t>(pj % kQsaRing) * kID);
+              }
+              if (j == 0) sum = v;
+              else sum = sum + v;
+            }
+            const esimd::simd<float, kID> mean = esimd::simd<float, kID>(esimd::simd<bf16, kID>(sum / static_cast<float>(kQsaCompress)));
+            const esimd::simd<float, kID> o = regprep::norm_rope<kID>(mean, ikw, rope + static_cast<size_t>(b * kQsaCompress + rdelta) * kQsaRopeRow, eps);
+            // the pool's key where a chain puts it (tr.depth == sr.j); a tree row's own key in tkc
+            if (tr.depth == sr.j)
+              esimd::block_store<bf16, kID>(kc + (static_cast<size_t>(pages[b / kQsaPageBlocks]) * kQsaPageBlocks + (b % kQsaPageBlocks)) * kID,
+                                            esimd::simd<bf16, kID>(o));
+            if constexpr (TREE)
+              if (tr.tree) esimd::block_store<bf16, kID>(tkc + static_cast<size_t>(r) * kID, esimd::simd<bf16, kID>(o));
+          }
+        }
+      });
+}
+
 // ---- score: every complete block of every row on DPAS (A = 8 compressed keys, B = the 16 query
 // columns row x indexer head of a 4-row group). One work-item = 64 blocks; keys = score bits with
 // the sign cleared. Spills 512 B at 128 GRF. Rows beyond 4 run as further 4-row groups; a group never spans two
@@ -1375,9 +1557,12 @@ int pf_tiles() {
 template <bool TREE = false>
 sycl::event prep_kv(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &w, const QsaCache &c, const bf16 *rope, const SegW &sw,
                     const QsaScratch &sc, int ring_from = 0) {
+  // (XEN_QSA_PREP_REG=0: the SIMT prep for the 8-bit KV dtypes too; one value per process, so every path agrees)
+  static const bool reg = util::env_int_or("XEN_QSA_PREP_REG", 1) != 0;
   switch (s.kv) {
-    case QsaKv::i8: return prep<QsaKv::i8, TREE>(q, s, rows, w, c, rope, sw, sc, ring_from);
-    case QsaKv::i8v4: return prep<QsaKv::i8v4, TREE>(q, s, rows, w, c, rope, sw, sc, ring_from);
+    case QsaKv::i8: return reg ? prep_reg<QsaKv::i8, TREE>(q, s, rows, w, c, rope, sw, sc, ring_from) : prep<QsaKv::i8, TREE>(q, s, rows, w, c, rope, sw, sc, ring_from);
+    case QsaKv::i8v4:
+      return reg ? prep_reg<QsaKv::i8v4, TREE>(q, s, rows, w, c, rope, sw, sc, ring_from) : prep<QsaKv::i8v4, TREE>(q, s, rows, w, c, rope, sw, sc, ring_from);
     default: return prep<QsaKv::bf16, TREE>(q, s, rows, w, c, rope, sw, sc, ring_from);
   }
 }

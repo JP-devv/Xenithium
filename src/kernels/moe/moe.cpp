@@ -1,5 +1,4 @@
 // Xenithium · MoE decode block.
-#include "../comm/l2pf.hpp"
 #include "xenithium/kernels/moe/moe.hpp"
 #include "xenithium/kernels/moe/moe_fp8.hpp"
 
@@ -14,6 +13,7 @@
 #include <sycl/ext/intel/esimd.hpp>
 
 #include "xenithium/kernels/comm/wire.hpp"
+#include "comm/l2pf.hpp"
 #include "comm/mailbox_esimd.hpp"
 #include "xenithium/kernels/tile/w4_tile.hpp"
 #include "xenithium/kernels/tile/w4_widen.hpp"
@@ -1436,7 +1436,7 @@ sycl::event cpu_wait(sycl::queue &q, const MoeShape &s, const bf16 *x, const Moe
           if (!ok) {
             const uint64_t t0 = esimd::rdtsc();
             while (!ok) {
-              esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::group>();  // (poll: group scope)
+              poll_fence();
               d = esimd::block_load<uint32_t, 16>(dp, uc64);
               ok = d[0] == req;
               if (!ok && esimd::rdtsc() - t0 > cpu.wait_cycles) break;
@@ -1597,7 +1597,7 @@ sycl::event combine(sycl::queue &q, const MoeShape &s, int rows, const MoeScratc
           if (!ok) {
             const uint64_t t0 = esimd::rdtsc();
             while (!ok) {
-              esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::group>();  // (poll: group scope)
+              poll_fence();
               got = esimd::block_load<uint32_t, COLS>(wire.inbox + at, uc);
               ok = !(got == kMoeMailEmpty).any();
               if (!ok && esimd::rdtsc() - t0 > wire.wait_cycles) break;
@@ -1898,7 +1898,7 @@ sycl::event logits_take(sycl::queue &q, uint32_t *inbox, float *logits, int n, u
     if (!ok) {
       const uint64_t t0 = esimd::rdtsc();
       while (!ok) {
-        esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::group>();  // (poll: group scope)
+        poll_fence();
         got = esimd::block_load<uint32_t, 16>(inbox + at, kUcLine);
         ok = !(got == kMoeMailEmpty).any();
         if (!ok && esimd::rdtsc() - t0 > wait_cycles) break;
@@ -2070,8 +2070,7 @@ MoeEvents moe_decode(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x,
   if (w.shared_gu.kind != DenseKind::i8 || w.shared_gu.n != 2 * s.shared_inter || w.shared_gu.k != s.hidden ||
       w.shared_down.kind != DenseKind::i8 || w.shared_down.n != s.hidden || w.shared_down.k != s.shared_inter)
     throw std::invalid_argument("moe_decode: shared expert must be int8 gate|up [2 si][hidden] and down [hidden][si]");
-  // (no wire with more cards: the combine rounds this card's partial alone - one card's share, for benchmarks)
-  if (s.cards == 1 && wire) throw std::invalid_argument("moe_decode: one card takes no wire");
+  if ((s.cards > 1) != (wire != nullptr)) throw std::invalid_argument("moe_decode: a wire is needed exactly with more than one card");
   if (wire && !wire->owner.on() && (wire->quad.on() != (s.cards >= kWireCardsMax) || (wire->quad.on() && (!wire->quad.complete() || wire->quad.cards != s.cards))))
     throw std::invalid_argument("moe_decode: four / five cards take the four / five-card wire (MoeWire::quad, every card's inbox), two cards the pair wire");
   // the owner mailbox holds kOwnerRowsMax rows per card, kPairRows / 4: the quad wire carries a step

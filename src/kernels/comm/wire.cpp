@@ -1,5 +1,4 @@
 // Xenithium · two-card sum of fp32 partials (see wire.hpp).
-#include "l2pf.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
 
 #include <algorithm>
@@ -13,6 +12,7 @@
 
 #include <sycl/ext/intel/esimd.hpp>
 
+#include "comm/l2pf.hpp"
 #include "comm/mailbox_esimd.hpp"
 #include "comm/split_sum_esimd.hpp"
 
@@ -221,7 +221,7 @@ sycl::event flag_wait(sycl::queue &q, const uint32_t *line, uint32_t seq, uint64
     esimd::simd<uint32_t, 4> v = esimd::block_load<uint32_t, 4>(line, mail::kUc);
     const uint64_t t0 = esimd::rdtsc();
     while (v[0] != seq) {
-      esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::group>();  // (poll: group scope)
+      poll_fence();
       v = esimd::block_load<uint32_t, 4>(line, mail::kUc);
       if (v[0] != seq && esimd::rdtsc() - t0 > wait_cycles) {
         error[0] = 1u;
@@ -254,19 +254,6 @@ sycl::event stamp(sycl::queue &q, uint64_t *at) {
   return q.parallel_for<StampK>(sycl::range<1>(1), [=](sycl::id<1>) SYCL_ESIMD_KERNEL {
     esimd::simd<uint64_t, 1> v(esimd::rdtsc());
     v.copy_to(at);
-  });
-}
-
-class L2PrefetchK;
-// Lines [p, p + bytes) into L2 (lsc prefetch, L1 uncached / L2 cached): 256 bytes a work-item.
-sycl::event l2_prefetch(sycl::queue &q, const void *p, size_t bytes) {
-  const size_t items = (bytes + 255) / 256, wg = 16, n = (items + wg - 1) / wg * wg;
-  const uint8_t *b = static_cast<const uint8_t *>(p);
-  return q.parallel_for<L2PrefetchK>(sycl::nd_range<1>(n, wg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-    const size_t i = it.get_global_id(0);
-    if (i >= items) return;
-    esimd::prefetch<uint32_t, 64>(reinterpret_cast<const uint32_t *>(b + i * 256),
-                                  esimd::properties{esimd::alignment<256>, esimd::cache_hint_L1<esimd::cache_hint::uncached>, esimd::cache_hint_L2<esimd::cache_hint::cached>});
   });
 }
 

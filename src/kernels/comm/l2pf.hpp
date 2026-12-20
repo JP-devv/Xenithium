@@ -7,11 +7,6 @@
 namespace xenithium::kernels {
 inline void l2pf_lines(const L2Pf &pf, uint32_t i, uint32_t items) SYCL_ESIMD_FUNCTION {
   namespace esimd = sycl::ext::intel::esimd;
-  if (pf.delay) {
-    const uint64_t t0 = esimd::rdtsc();
-    while (esimd::rdtsc() - t0 < pf.delay) {
-    }
-  }
 #pragma unroll
   for (int k = 0; k < kL2PfRanges; ++k) {
     const uint8_t *b = static_cast<const uint8_t *>(pf.p[k]);

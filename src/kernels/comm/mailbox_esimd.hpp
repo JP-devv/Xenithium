@@ -15,6 +15,7 @@
 
 #include <sycl/ext/intel/esimd.hpp>
 
+#include "poll_fence.hpp"
 #include "xenithium/kernels/comm/wire.hpp"  // WireQuad
 #include "xenithium/util/env.hpp"
 
@@ -44,7 +45,7 @@ inline esimd::simd<uint32_t, N> mail_take(uint32_t *slot, uint32_t empty, uint64
   if (!ok) {
     const uint64_t t0 = esimd::rdtsc();
     while (!ok) {
-      esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::group>();  // (poll: group scope)
+      poll_fence();
       got = esimd::block_load<uint32_t, N>(slot, kUc);
       ok = !(got == empty).any();
       if (!ok && esimd::rdtsc() - t0 > wait_cycles) break;
@@ -198,27 +199,28 @@ inline OwnerBoxes owner_boxes(const OwnerMail &m) {
 inline size_t owner_sum_at(int parity, int src, int own_row, int n) SYCL_ESIMD_FUNCTION {
   return ((static_cast<size_t>(parity) * kCardsMax + src) * kOwnerRowsMax + own_row) * static_cast<size_t>(n);
 }
-// N words of each of the five sources' slots but `skip`'s, taken together: one load of every slot, then a spin over the
-// incomplete ones (one fence a round, not one wait per source), as mail_take does for one. N % 128 == 0 or N < 128.
+// N words of each slot of the sources in `mask` (bit s = source s), taken together: one load of every slot, then a spin
+// over the incomplete ones (one fence a round, not one wait per source), as mail_take does for one. N % 128 == 0 or
+// N < 128.
 template <int N>
-inline void take_five(esimd::simd<uint32_t, N> (&g)[kCardsMax], uint32_t *const (&slot)[kCardsMax], int skip, uint32_t empty, uint64_t wait_cycles,
+inline void take_mask(esimd::simd<uint32_t, N> (&g)[kCardsMax], uint32_t *const (&slot)[kCardsMax], unsigned mask, uint32_t empty, uint64_t wait_cycles,
                       uint32_t *error, uint32_t nan_word) SYCL_ESIMD_FUNCTION {
   constexpr int P = N < kMailMsgWords ? N : kMailMsgWords;
   auto load = [&](int s) SYCL_ESIMD_FUNCTION {
 #pragma unroll
     for (int m = 0; m < N / P; ++m) g[s].template select<P, 1>(m * P) = esimd::block_load<uint32_t, P>(slot[s] + m * P, kUc);
   };
-  auto missing = [&](int s) SYCL_ESIMD_FUNCTION { return s != skip && (g[s] == empty).any(); };
+  auto missing = [&](int s) SYCL_ESIMD_FUNCTION { return ((mask >> s) & 1u) != 0 && (g[s] == empty).any(); };
 #pragma unroll
   for (int s = 0; s < kCardsMax; ++s)
-    if (s != skip) load(s);
+    if ((mask >> s) & 1u) load(s);
   bool wait = false;
 #pragma unroll
   for (int s = 0; s < kCardsMax; ++s) wait = wait || missing(s);
   if (wait) {
     const uint64_t t0 = esimd::rdtsc();
     while (wait) {
-      esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::group>();  // (poll: group scope)
+      poll_fence();
       wait = false;
 #pragma unroll
       for (int s = 0; s < kCardsMax; ++s)
@@ -237,9 +239,15 @@ inline void take_five(esimd::simd<uint32_t, N> (&g)[kCardsMax], uint32_t *const 
   }
 #pragma unroll
   for (int s = 0; s < kCardsMax; ++s)
-    if (s != skip)
+    if ((mask >> s) & 1u)
 #pragma unroll
       for (int m = 0; m < N / P; ++m) esimd::block_store<uint32_t, P>(slot[s] + m * P, esimd::simd<uint32_t, P>(empty), kUc);
+}
+// take_mask over every source but `skip` (the taker's own card).
+template <int N>
+inline void take_five(esimd::simd<uint32_t, N> (&g)[kCardsMax], uint32_t *const (&slot)[kCardsMax], int skip, uint32_t empty, uint64_t wait_cycles,
+                      uint32_t *error, uint32_t nan_word) SYCL_ESIMD_FUNCTION {
+  take_mask<N>(g, slot, ((1u << kCardsMax) - 1u) & ~(1u << skip), empty, wait_cycles, error, nan_word);
 }
 // The five-card order of p[0..4] (the penta's): ((p0 + p1) + p4) + (p2 + p3), each partial sum opaque.
 template <int N>
@@ -365,48 +373,6 @@ inline OnePeers one_peers(const WireQuad &qd) {
   if (silent) p.take &= ~(1u << (C - 1));
   p.send = !(silent && qd.card == C - 1);
   return p;
-}
-// take_five over the sources of `mask` (bit s = source s): N words of each slot, taken together.
-template <int N>
-inline void take_mask(esimd::simd<uint32_t, N> (&g)[kCardsMax], uint32_t *const (&slot)[kCardsMax], unsigned mask, uint32_t empty, uint64_t wait_cycles,
-                      uint32_t *error, uint32_t nan_word) SYCL_ESIMD_FUNCTION {
-  constexpr int P = N < kMailMsgWords ? N : kMailMsgWords;
-  auto load = [&](int s) SYCL_ESIMD_FUNCTION {
-#pragma unroll
-    for (int m = 0; m < N / P; ++m) g[s].template select<P, 1>(m * P) = esimd::block_load<uint32_t, P>(slot[s] + m * P, kUc);
-  };
-  auto missing = [&](int s) SYCL_ESIMD_FUNCTION { return ((mask >> s) & 1u) != 0 && (g[s] == empty).any(); };
-#pragma unroll
-  for (int s = 0; s < kCardsMax; ++s)
-    if ((mask >> s) & 1u) load(s);
-  bool wait = false;
-#pragma unroll
-  for (int s = 0; s < kCardsMax; ++s) wait = wait || missing(s);
-  if (wait) {
-    const uint64_t t0 = esimd::rdtsc();
-    while (wait) {
-      esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::group>();  // (poll: group scope)
-      wait = false;
-#pragma unroll
-      for (int s = 0; s < kCardsMax; ++s)
-        if (missing(s)) {
-          load(s);
-          wait = wait || missing(s);
-        }
-      if (wait && esimd::rdtsc() - t0 > wait_cycles) {
-        error[0] = 1u;
-#pragma unroll
-        for (int s = 0; s < kCardsMax; ++s)
-          if (missing(s)) g[s] = nan_word;
-        break;
-      }
-    }
-  }
-#pragma unroll
-  for (int s = 0; s < kCardsMax; ++s)
-    if ((mask >> s) & 1u)
-#pragma unroll
-      for (int m = 0; m < N / P; ++m) esimd::block_store<uint32_t, P>(slot[s] + m * P, esimd::simd<uint32_t, P>(empty), kUc);
 }
 // The sum. v: this card's fp32 partial. Its halves (to_half) go to this card's region of each other card's inbox (the
 // first N / 2 words of the item's slot); the others' are taken together and the five summed at their halves' values in

@@ -10,6 +10,7 @@
 
 #include <sycl/ext/intel/esimd.hpp>
 
+#include "../comm/poll_fence.hpp"
 #include "xenithium/kernels/head/head.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/util/gumbel.hpp"
@@ -579,7 +580,7 @@ void topk_exchange(sycl::queue &q, const DfTopkWire &w, int rows, const uint64_t
       if (!ok) {
         const uint64_t t0 = esimd::rdtsc();
         while (!ok) {
-          esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::group>();  // (poll: group scope)
+          poll_fence();
           got = esimd::block_load<uint32_t, W>(inbox + slot, uc);
           ok = (got != kMailEmpty).all();
           if (!ok && esimd::rdtsc() - t0 > wait_cycles) break;

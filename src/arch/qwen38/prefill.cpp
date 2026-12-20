@@ -60,9 +60,6 @@ void Model::prefill(const int32_t *tokens, int n, const std::function<void(int, 
     for (int c = 0; c < nc_ && wall; ++c) pf_ph_stamp(c, ph_pre, 0);
     pf_start(tokens + r0, m, r0, on_rows, r0 + m < n ? tokens[r0 + m] : next_after);
     for (int c = 0; c < nc_ && wall; ++c) pf_ph_stamp(c, ph_pre, 1);
-    static const int hold_ms = util::env_int_or("XEN_PF_HOLD_MS", 0);
-    if (wall && hold_ms > 0 && pf_ph_[0])
-      for (int c = 0; c < nc_; ++c) k::stamp_rate(fab_.compute(c), pf_ph_[c] + 8192 - 2, static_cast<uint64_t>(hold_ms) * 2800000ull);
     // the next chunk's rows while this one runs (as the engine's hint; queued after this call's own: a take drops the
     // reads queued before the one it takes)
     if (r0 + m < n) prefill_ahead(slot_, tokens + r0, m, tokens + r0 + m, std::min(opt_.prefill_chunk, n - r0 - m));
@@ -574,7 +571,7 @@ std::vector<int64_t> Model::ple_row_ids(const int32_t *tokens, int n, kernels::P
 }
 
 int Model::pf_owner_min_rows() const {
-  static const int env = util::env_int_or("XEN_PF_OWNER_MIN", 0);  // experiment: the threshold (>= kPfOwnerMinRowsFive)
+  static const int env = util::env_int_or("XEN_PF_OWNER_MIN", 0);  // the threshold asked for (at least kPfOwnerMinRowsFive)
   if (env > 0) return std::max(env, kPfOwnerMinRowsFive);
   return nc_ > na_ ? kPfOwnerMinRowsFive : kPfOwnerMinRows;
 }
@@ -583,7 +580,7 @@ int Model::pf_lane_count(int m) const {
   // the diagnostics that read a card's whole chunk state mid-call keep every row on every card
   const bool whole_state = pf_trace_ || calib_cap_ || calib_hook_ || pf_eprof();
   if (!pf_owner_cards() || !ms_.shape.tp || whole_state || m < pf_owner_min_rows()) return 0;
-  const int lanes = m < kPfTwoLaneRows ? 1 : m < kPfFourLaneRows ? 2 : pf_lanes_long();
+  const int lanes = m < kPfTwoLaneRows ? 1 : m < kPfFourLaneRows ? 2 : kPfLanesMax;
   return nc_ == 2 ? std::min(lanes, kPfOwnerLanesTp2) : lanes;
 }
 
@@ -662,22 +659,22 @@ void Model::pf_ph_stamp(int c, int region, int end) {
 void Model::pf_ph_report() {
   if (pf_ph_kind_.empty()) return;
   const size_t n = pf_ph_kind_.size() * 2;
-  static const char *const names[] = {"attn-mix", "gdn", "qsa", "mlp-mix", "moe"};
   std::string line = "pf-phases (device ms per card, start->end of its launches; gap = idle between):";
   for (int c = 0; c < nc_; ++c) {
     std::vector<uint64_t> h(n);
     fab_.compute(c).memcpy(h.data(), pf_ph_[c], n * 8).wait();
+    // the card's nominal timestamp clock (its launch profile), as XEN_PF_PROFILE=3 reads its stamps on the server's queues
+    const double ms_per = rt::launch_profile(fab_.device(static_cast<size_t>(c))).ns_per_timestamp() / 1e6;
     double ms[7] = {}, gap = 0;
     for (size_t r = 0; r < pf_ph_kind_.size(); ++r) {
-      ms[pf_ph_kind_[r]] += static_cast<double>(h[2 * r + 1] - h[2 * r]) / 2.8e6;  // GT timestamps at 2.8 GHz
-      if (r > 0) gap += static_cast<double>(h[2 * r] - h[2 * r - 1]) / 2.8e6;
+      ms[pf_ph_kind_[r]] += static_cast<double>(h[2 * r + 1] - h[2 * r]) * ms_per;
+      if (r > 0) gap += static_cast<double>(h[2 * r] - h[2 * r - 1]) * ms_per;
     }
     char b[260];
     std::snprintf(b, sizeof b, "\n  card %d: pre %.1f attn-mix %.1f gdn %.1f qsa %.1f mlp-mix %.1f moe %.1f tail %.1f | gap %.1f | span %.1f", c, ms[5], ms[0], ms[1], ms[2],
-                  ms[3], ms[4], ms[6], gap, static_cast<double>(h[n - 1] - h[0]) / 2.8e6);
+                  ms[3], ms[4], ms[6], gap, static_cast<double>(h[n - 1] - h[0]) * ms_per);
     line += b;
   }
-  (void)names;
   std::fprintf(stderr, "%s\n", line.c_str());
   pf_ph_kind_.clear();
 }
@@ -972,15 +969,13 @@ void Model::pf_lane_attention_card(int lane, int layer, int c, bool sel_owner, u
   PfRun::Lane &ln = R.lanes[static_cast<size_t>(lane)];
   const int H = cfg_.hidden;
   const size_t at = static_cast<size_t>(ln.r0) * H, slot = static_cast<size_t>(R.slot);
-  k::PairSplitSend send[kMaxCards];
-  k::PairSplit att_split[kMaxCards];
   {
     Card &K = *cards_[static_cast<size_t>(c)];
     k::PairRowsWire pw = K.pf.pw;
     pw.split = true;
-    att_split[c] = pf_att_split(K, K.pf.lane[lane]);
-    send[c] = {&*K.pf.side, &att_split[c], ln.pend_seq};
-    pw.send = &send[c];
+    k::PairSplit att_split = pf_att_split(K, K.pf.lane[lane]);
+    k::PairSplitSend send{&*K.pf.side, &att_split, ln.pend_seq};
+    pw.send = &send;
     const int32_t *words = K.pf.lane_words + static_cast<size_t>(ln.w0) * k::kSegRec;  // the lane's first slice record
     if (!cfg_.full_attention[layer]) {
       // GDN over the lane: replays the previous step's pending rows (the call's first lane only), commits through its last row
@@ -1098,9 +1093,9 @@ void Model::pf_moe_card(int lane0, int count, int layer, int c, int parity) {
   const size_t at = static_cast<size_t>(r0) * cfg_.hidden;
   int m = 0;
   for (int j = lane0; j < lane0 + count; ++j) m += R.lanes[static_cast<size_t>(j)].m;
-  k::PairSplitSend send[kMaxCards][kPfLanesMax];
-  k::PairSplit fp32_split[kMaxCards][kPfLanesMax];
-  k::MoeSplitPart parts[kMaxCards][kPfLanesMax];
+  k::PairSplitSend send[kPfLanesMax];
+  k::PairSplit lane_split[kPfLanesMax];  // each lane's split with the MoE sums' encoding
+  k::MoeSplitPart parts[kPfLanesMax];
   {
     Card &K = *cards_[static_cast<size_t>(c)];
     k::MoeWeights w = ms_.w[c][layer];
@@ -1111,13 +1106,13 @@ void Model::pf_moe_card(int lane0, int count, int layer, int c, int parity) {
     mw.shared_own_rows = true;  // a lane's sum adds the shared term on its own rows only
     for (int i = 0; i < count; ++i) {
       const PfRun::Lane &ln = R.lanes[static_cast<size_t>(lane0 + i)];
-      fp32_split[c][i] = K.pf.lane[lane0 + i];
+      lane_split[i] = K.pf.lane[lane0 + i];
       // fp32 MoE sums; the 16-bit wire's beside the bf16 prompt wire at five cards
-      fp32_split[c][i].bf16 = fp32_split[c][i].bf16 && pf_moe_bf16(opt_.prefill_wire_bf16 && nc_ > na_);
-      send[c][i] = {&*K.pf.side, &fp32_split[c][i], ln.pend_seq};
-      parts[c][i] = {ln.r0 - r0, ln.m, &send[c][i]};
+      lane_split[i].bf16 = lane_split[i].bf16 && pf_moe_bf16(opt_.prefill_wire_bf16 && nc_ > na_);
+      send[i] = {&*K.pf.side, &lane_split[i], ln.pend_seq};
+      parts[i] = {ln.r0 - r0, ln.m, &send[i]};
     }
-    mw.parts = std::span<const k::MoeSplitPart>(parts[c], static_cast<size_t>(count));
+    mw.parts = std::span<const k::MoeSplitPart>(parts, static_cast<size_t>(count));
     mw.routed = R.moe_routed;
     // Per-row buffers at the rows' places in the chunk: what the lanes' sums read later (the partial, the shared term)
     // and what the rows' owners routed and shared before the call (pf_lane_mixers).
@@ -1832,7 +1827,8 @@ void Model::pf_finish() {
   // (its submission was the chunk's tail: ~20 ms of 370 at five cards). The same launches in the same order.
   std::vector<int32_t> early_next;
   bool drafted = false;
-  if (dmode == MtpPrefill::rows && !on_rows && !draft_slices && !pf_lp_ && !mtp_pf_picks_ && util::env_int_or("XEN_PF_EARLY_DRAFT", 1) != 0) {
+  static const bool early_draft = util::env_int_or("XEN_PF_EARLY_DRAFT", 1) != 0;
+  if (dmode == MtpPrefill::rows && !on_rows && !draft_slices && !pf_lp_ && !mtp_pf_picks_ && early_draft) {
     early_next.resize(static_cast<size_t>(m));
     for (int i = 0; i < m && !early_next.empty(); ++i) {
       const int32_t nx = i + 1 < m ? tokens[i + 1] : next_after;
@@ -1886,6 +1882,8 @@ void Model::pf_finish() {
       M.p1_seg_rows = rows;
       mtp_pass(0, rows, per_card([&](int c) -> const bf16 * { return head_->residual(c); }), per_card([&](int c) -> const int32_t * { return M.cards[static_cast<size_t>(c)].ids; }), M.p1_segs, rows);
       M.last_rows = rows;
+      M.back_row = -1;
+      M.back_rows.clear();
       if (mtp_pf_picks_) {
         const auto d = draft_picks(rows);
         mtp_pf_picks_->insert(mtp_pf_picks_->end(), d.begin(), d.end());

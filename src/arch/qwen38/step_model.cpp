@@ -293,6 +293,12 @@ std::vector<std::vector<int32_t>> StepModelAdapter::accept_mtp(const std::vector
       if (const auto &x = a[static_cast<size_t>(k)]; x.depth > 1) ahead.push_back(row0[static_cast<size_t>(k)] + x.n - 1), depth = std::max(depth, std::min(x.depth, kDepth));
     if (!ahead.empty()) m_.draft_chain_ahead(ahead, depth);
   }
+  if (vsegs_ > 1) {  // the rows whose pass-1 picks are read below: pass 1 runs its back half for them only
+    std::vector<int> pick;
+    for (int k = 0; k < vsegs_; ++k)
+      if (const auto &x = a[static_cast<size_t>(k)]; x.depth > 0) pick.push_back(row0[static_cast<size_t>(k)] + x.n - 1);
+    if (!pick.empty()) m_.draft_pick_rows(pick);
+  }
   m_.draft_pass1(nx, rows, kv_only_ && !any_depth);
   m_.commit_batch(keep);
   std::vector<std::vector<int32_t>> out(static_cast<size_t>(vsegs_));

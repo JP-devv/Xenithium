@@ -170,22 +170,22 @@ constexpr Setting kEntries[] = {
          "VRAM goes to hot experts.\n"
          "Takes (int8-v4): - prompt reading speed on the 27B, - a small numerics change, - on the 27B no decode page selection "
          "(`XEN_ATTN_SELECT`); the trained page selection and the long-prompt page selection run on it."},
-    {.key = "XEN_KV_SPLIT", .flag = "--kv-split", .label = "KV split on four cards", .group = Group::capacity, .kind = Kind::choice,
+    {.key = "XEN_KV_SPLIT", .flag = "--kv-split", .label = "KV split on four / five cards", .group = Group::capacity, .kind = Kind::choice,
      .bounds = {.choices = kKvSplitChoices}, .bind = bind<&serve::Options::kv_split>(), .value_hint = "heads|tokens",
      .needs = {Capability::moe_runtime_cards}, .unsupported = Unsupported::refused, .output = Output::numerics, .moves_memory = true,
-     .brief = "qwen38 on four cards: how the two cards that share a KV head store its KV cache.\n"
+     .brief = "qwen38 on four or five cards: how the two cards that share a KV head store its KV cache.\n"
          "\n"
          "`heads`  both cards hold every token of the head (each card stores half of the model's KV)\n"
          "`tokens`  each card holds every other token (each card stores a quarter)\n"
          "\n"
          "Gives (tokens): + KV pool: about 1.75x the tokens per GiB, so longer or more conversations fit.\n"
          "Takes (tokens): - a little decode speed (one more exchange between the two cards per attention layer), - a small numerics change.\n"
-         "Needs: four cards (XEN_Q38_TP 4).",
-     .docs = "qwen38 on four cards (`XEN_Q38_TP` 4): how the two cards that share a KV head store its KV cache.<br><br>`heads`  both cards hold every "
+         "Needs: four or five cards (XEN_Q38_TP 4 or 5); five cards run with `tokens` only.",
+     .docs = "qwen38 on four or five cards (`XEN_Q38_TP` 4 or 5): how the two cards that share a KV head store its KV cache.<br><br>`heads`  both cards hold every "
         "token of the head (each card stores half of the model's KV)<br>`tokens`  each card holds every other token (each card stores a "
         "quarter)<br><br>Gives (tokens): + KV pool: about 1.75x the tokens per GiB, so longer or more conversations fit.<br>Takes (tokens): - a "
-        "little decode speed (one more exchange between the two cards per attention layer), - a small numerics change.<br>Needs: four cards; "
-        "other card counts and models refuse `tokens`."},
+        "little decode speed (one more exchange between the two cards per attention layer), - a small numerics change.<br>Needs: four or five "
+        "cards (five run with `tokens` only); other card counts and models refuse `tokens`."},
     {.key = "XEN_HOT", .flag = "--hot", .label = "Hot experts in VRAM", .group = Group::capacity, .kind = Kind::integer,
      .bounds = {.lo = 0, .empty_ok = true}, .names = kHotNames, .bind = bind<&serve::Options::hot>(), .value_hint = "N",
      .needs = {Capability::expert_tiering}, .moves_memory = true, .default_text = "",

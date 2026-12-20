@@ -388,6 +388,7 @@ constexpr Setting kEntries[] = {
          "count."},
     {.key = "XEN_CHAIN_AHEAD", .label = "Draft chain records sent ahead", .group = Group::speculative, .kind = Kind::toggle, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .default_text = "1",
      .brief = "qwen38 with the MTP drafter: the later draft passes' segment records go to the cards before the first pass instead of between passes"
          " (a host copy queued behind work waits until that queue drains, so the cards idled between passes). Empty or `1`: on; `0`: off.\n"
          "\n"
@@ -395,11 +396,32 @@ constexpr Setting kEntries[] = {
          "Output: identical."},
     {.key = "XEN_MTP_FH_ROWS", .label = "Drafter front GEMM rows per launch", .group = Group::speculative, .kind = Kind::integer, .bounds = {.lo = 1, .hi = 16, .empty_ok = true},
      .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .default_text = "16",
      .brief = "qwen38 with the MTP drafter: how many step rows one launch of the drafter's first GEMM covers (1-16; default 16). The rows of a "
          "launch share one read of the weights.\n"
          "\n"
          "Gives (more): + generation speed with many streams.\n"
          "Output: identical (rows are independent)."},
+    {.key = "XEN_MTP_BACK_ROWS", .label = "Drafter pass 1: back half for the read rows only", .group = Group::speculative, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline},
+     .default_text = "1",
+     .brief = "qwen38 with the MTP drafter: the drafter's first pass runs its attention for every verified row (each writes the drafter's KV), "
+         "but only one row per stream is drafted from. With this on, the pass's second half (the MLP mixer, the experts, the head and the pick) "
+         "runs for those rows only: one row of a single stream's step, one row per stream with several. Empty or `1`: on; `0`: every row, as "
+         "before.\n"
+         "\n"
+         "Gives: + generation speed (a shorter drafter pass: about 0.4 ms of a 16-stream step, 0.03 ms of a single stream's).\n"
+         "Output: every token is still the model's own pick; the drafts are the same picks (the checks gave identical greedy replies on and "
+         "off)."},
+    {.key = "XEN_MTP_NORM_REG", .label = "Drafter input norm: low-level kernel", .group = Group::speculative, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .default_text = "1",
+     .brief = "qwen38 with the MTP drafter: the norm of a drafter pass's inputs (the embedding and the hidden state) runs as 40 one-thread items "
+         "per input with block loads instead of 256 items of single reads (4 us a pass instead of 28). Empty or `1`: on; `0`: the previous "
+         "kernel.\n"
+         "\n"
+         "Gives: + generation speed (three passes a step).\n"
+         "Output: every token is still the model's own pick; the norm's sum is taken in another order, so a draft can differ in rare ties."},
 };
 
 }  // namespace

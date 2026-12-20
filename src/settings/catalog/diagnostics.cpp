@@ -280,10 +280,6 @@ constexpr Setting kEntries[] = {
          " the end of its launches, and the idle gaps between).\n"
          "\n"
          "Takes: - a little prompt reading speed."},
-    {.key = "XEN_PF_HOLD_MS", .label = "Prompt chunk hold (experiment)", .group = Group::diagnostics, .kind = Kind::integer, .bounds = {.lo = 0, .empty_ok = true},
-     .unit = "ms", .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
-     .brief = "qwen38 experiment, with XEN_PF_WALL: keeps every card busy for this long after a chunk's first launches, to tell host submission "
-         "from card time."},
     {.key = "XEN_PF_WIRE_STATS", .label = "16-bit prompt wire peaks", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
      .brief = "qwen38 diagnostic: the largest magnitude each card converted for the 16-bit prompt wire, logged every 4,096 conversions (an operand "
@@ -292,12 +288,6 @@ constexpr Setting kEntries[] = {
      .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
      .brief = "qwen38 diagnostic: checksums per card of what the drafter's prompt pass reads after its first launches; equal sums on two paths mean"
          " the same bits (XEN_PF_STATE_LIGHT against the copies)."},
-    {.key = "XEN_DEC_PF_TEST", .label = "Mixer weights into L2 first", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
-     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
-     .brief = "qwen38 diagnostic: prefetches each mixer's weights into L2 in a launch of its own before the mixer (serial), to see what a warm L2 "
-         "is worth to a kernel.\n"
-         "\n"
-         "Takes: - generation speed."},
 };
 
 }  // namespace

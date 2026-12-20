@@ -39,7 +39,7 @@ inline uint64_t wait_flag_lines(const uint32_t *base, int card, int cards, uint3
     const uint32_t *line = base + 4 * s;
     esimd::simd<uint32_t, 4> v = esimd::block_load<uint32_t, 4>(line, mail::kUc);
     while (v[0] != seq && !timed_out) {
-      esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::group>();  // (poll: group scope)
+      poll_fence();
       v = esimd::block_load<uint32_t, 4>(line, mail::kUc);
       if (v[0] != seq && esimd::rdtsc() - t0 > wait_cycles) {
         error[0] = 1u;

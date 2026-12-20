@@ -11,7 +11,8 @@ namespace k = kernels;
 
 namespace {
 
-// One card's candidate buffers: the select kernel's scratch, the tile ids and their 16 values per row.
+// The candidate buffers of one card: the select kernel's scratch and the tile ids on the card; vals: the tiles' 16
+// values per row, which the gather stores straight into pinned host memory (queue()).
 struct CandBytes {
   size_t scratch = 0, tiles = 0, vals = 0;
 };
@@ -26,7 +27,7 @@ CandBytes cand_bytes(int vocab_per_card, int max_rows) {
 
 size_t HeadCands::card_bytes(int vocab_per_card, int max_rows) {
   const CandBytes b = cand_bytes(vocab_per_card, max_rows);
-  return b.scratch + b.tiles + b.vals;
+  return b.scratch + b.tiles;  // (vals: host memory)
 }
 
 HeadCands::HeadCands(Fabric &fab, int vocab_per_card, int max_rows) : fab_(fab), vpc_(vocab_per_card), rows_(max_rows) {
@@ -35,7 +36,6 @@ HeadCands::HeadCands(Fabric &fab, int vocab_per_card, int max_rows) : fab_(fab),
   for (size_t c = 0; c < C; ++c) {
     scratch_.push_back(fab_.alloc(c, b.scratch));
     tiles_.push_back(static_cast<int32_t *>(fab_.alloc(c, b.tiles)));
-    vals_.push_back(static_cast<float *>(fab_.alloc(c, b.vals)));
   }
   host_tiles_ = static_cast<int32_t *>(fab_.alloc_host(C * b.tiles));
   host_vals_ = static_cast<float *>(fab_.alloc_host(C * b.vals));
@@ -44,7 +44,6 @@ HeadCands::HeadCands(Fabric &fab, int vocab_per_card, int max_rows) : fab_(fab),
 HeadCands::~HeadCands() {
   for (void *p : scratch_) fab_.release(p);
   for (void *p : tiles_) fab_.release(p);
-  for (void *p : vals_) fab_.release(p);
   if (host_tiles_) fab_.release(host_tiles_);
   if (host_vals_) fab_.release(host_vals_);
 }
@@ -55,8 +54,8 @@ void HeadCands::queue(const std::vector<const float *> &logits, int rows, int T)
   const size_t C = fab_.size();
   if (logits.size() != C || rows < 1 || rows > rows_ || T < 1 || T > k::kHeadTilesMax) throw std::invalid_argument("HeadCands::run: shape");
   queued_ = false;
-  // Each card's selection; its gather stores the values and the tiles' ids straight into the pinned host buffers (the
-  // layout a copy of tiles_ / vals_ had), so nothing is copied back: a copy to host memory waits for its queue to drain.
+  // Each card's selection; its gather stores the values and the tiles' ids straight into the pinned host buffers (card
+  // c's rows at [c][rows_][tiles]), so nothing is copied back: a copy to host memory waits for its queue to drain.
   const size_t TM = static_cast<size_t>(k::kHeadTilesMax * k::head_select_parts(vpc_)), R = static_cast<size_t>(rows_);
   q_ev_.assign(C, sycl::event{});
   for (size_t c = 0; c < C; ++c)

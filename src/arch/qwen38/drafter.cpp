@@ -116,7 +116,7 @@ const std::vector<kernels::DenseWeights> *Model::mtp_head() {
 // With the draft vocabulary head, a sampled request's rows pick argmax(logit / T + Gumbel noise) (draft_gumbel;
 // the slot from the pass's segment records, or slot_fixed for the prefill's last slice); greedy rows are untouched.
 void Model::mtp_lm_pick(int rows, const std::vector<const Head::bf16 *> &in, const std::vector<int32_t *> &tok, const std::vector<float *> &logits,
-                        int pass, int seg_rows, int slot_fixed) {
+                        int pass, int seg_rows, int slot_fixed, int seg_block) {
   Mtp &M = *mtp_;
   if (!M.cards[0].vhead.w && !M.cards[0].vhead4.w) {
     head_->lm_pick(rows, in, tok, logits, mtp_head());
@@ -137,7 +137,7 @@ void Model::mtp_lm_pick(int rows, const std::vector<const Head::bf16 *> &in, con
     const auto &hc = head_->card(c);
     const Mtp::Card &X = M.cards[static_cast<size_t>(c)];
     if (c < M.vcards)
-      k::draft_gumbel(q, logits[static_cast<size_t>(c)], n, rows, n, c * n, kk, s0, slot_fixed < 0 ? X.seg + static_cast<size_t>(pass) * k::kMaxSegs * k::kSegRec : nullptr,
+      k::draft_gumbel(q, logits[static_cast<size_t>(c)], n, rows, n, c * n, kk, s0, slot_fixed < 0 ? X.seg + static_cast<size_t>(seg_block < 0 ? pass : seg_block) * k::kMaxSegs * k::kSegRec : nullptr,
                       k::kSegRec, seg_rows, slot_fixed, X.noise, pass);
     k::greedy_pick(q, logits[static_cast<size_t>(c)], n, rows, n, c * n, hc.scratch, nc_ > 1 ? &hc.wire : nullptr, tok[static_cast<size_t>(c)]);
     int32_t *t = tok[static_cast<size_t>(c)];
@@ -185,7 +185,7 @@ MtpPassBytes Model::mtp_pass_bytes(const Config &cfg, const ModelDims &d) {
                       .gid = R * 4,
                       .tok = static_cast<size_t>(Mtp::kPasses) * Mtp::kTokStride * 4,
                       .logits = R * static_cast<size_t>(d.vocab_per_card) * 4,  // as the head's (Head::logits_floats)
-                      .seg = static_cast<size_t>(Mtp::kPasses) * k::kMaxSegs * k::kSegRec * 4,
+                      .seg = static_cast<size_t>(Mtp::kPasses + 1) * k::kMaxSegs * k::kSegRec * 4,
                       .noise = d.slots * sizeof(k::DraftNoiseRec),
                       .route = sizeof(k::MoeRoute),
                       .ring = d.slots * k::kQsaRing * k::kQsaIdxDim * 2,
@@ -202,7 +202,7 @@ void Model::load_mtp(const std::string &dir) {
       M->mem.push_back(p);
       return p;
     };
-    M->seg_host = static_cast<int32_t *>(pin(static_cast<size_t>(Mtp::kPasses) * k::kMaxSegs * k::kSegRec * 4));
+    M->seg_host = static_cast<int32_t *>(pin(static_cast<size_t>(Mtp::kPasses + 1) * k::kMaxSegs * k::kSegRec * 4));
     M->ids_host = static_cast<int32_t *>(pin(static_cast<size_t>(Head::kRows) * 4));
     M->noise_pin = static_cast<k::DraftNoiseRec *>(pin(static_cast<size_t>(slots()) * sizeof(k::DraftNoiseRec)));
     M->next_rows = opt_.prefill_chunk + k::kDecodeRows;  // as the chunk buffers: a chunk + a short last slice's padding
@@ -251,16 +251,16 @@ void Model::load_mtp(const std::string &dir) {
     X.mlp = mixer(L + "mlp_hyper_connection.", true);
     X.fin = mixer(P + "hyper_connection_mixer.", false);
     const auto qsh = mtp_shape(qs_, opt_.mtp_kv, c < na_ ? c : na_ - 1);
-    if (c < na_) {
-    X.qw.qkv = D.at(c, A + "q_proj.weight").dense();
-    X.qw.idx = D.at(c, A + "indexer.index_qk_proj.weight").dense();
-    X.qw.o = D.at(c, A + "o_proj.weight").dense();
-    X.qw.q_norm = raw(A + "q_norm.weight");
-    X.qw.k_norm = raw(A + "k_norm.weight");
-    X.qw.iq_norm = raw(A + "indexer.q_layernorm.weight");
-    X.qw.ik_norm = raw(A + "indexer.k_layernorm.weight");
-    if (X.qw.qkv.n != qsh.qkv_n() || X.qw.idx.n != qsh.idx_n() || X.qw.idx.kind != k::DenseKind::bf16 || X.qw.o.n != H || X.qw.o.k != qsh.o_k())
-      throw std::runtime_error("qwen38 mtp: unexpected attention shapes");
+    if (c < na_) {  // (TP5's fifth card: no drafter attention)
+      X.qw.qkv = D.at(c, A + "q_proj.weight").dense();
+      X.qw.idx = D.at(c, A + "indexer.index_qk_proj.weight").dense();
+      X.qw.o = D.at(c, A + "o_proj.weight").dense();
+      X.qw.q_norm = raw(A + "q_norm.weight");
+      X.qw.k_norm = raw(A + "k_norm.weight");
+      X.qw.iq_norm = raw(A + "indexer.q_layernorm.weight");
+      X.qw.ik_norm = raw(A + "indexer.k_layernorm.weight");
+      if (X.qw.qkv.n != qsh.qkv_n() || X.qw.idx.n != qsh.idx_n() || X.qw.idx.kind != k::DenseKind::bf16 || X.qw.o.n != H || X.qw.o.k != qsh.o_k())
+        throw std::runtime_error("qwen38 mtp: unexpected attention shapes");
     }
     const auto &r = D.at(c, L + "mlp.gate.weight");
     X.mw.router = r.dense();
@@ -503,6 +503,11 @@ void Model::draft_chain_ahead(const std::vector<int> &rows, int depth) {
   mtp_->ahead_rows = rows, mtp_->ahead_depth = depth;
 }
 
+void Model::draft_pick_rows(const std::vector<int> &rows) {
+  if (!mtp_ || rows.empty() || static_cast<int>(rows.size()) > k::kMaxSegs) return;
+  mtp_->pick_rows = rows;
+}
+
 void Model::mtp_pass(int pass, int rows, const std::vector<const bf16 *> &hidden, const std::vector<const int32_t *> &ids,
                      const std::vector<std::pair<int, int64_t>> &segs, int seg_rows, bool kv_only, bool seg_sent) {
   namespace sx = sycl::ext::oneapi::experimental;
@@ -545,7 +550,7 @@ void Model::mtp_pass(int pass, int rows, const std::vector<const bf16 *> &hidden
   }
   const int64_t bound = bound_bucket(need);
   const auto &st0 = M.cards[0].st;
-  const Mtp::GraphKey key{pass, rows, seg_rows, hidden[0], ids[0], pair_parity_, moe_parity_, bound, st0.cur, st0.lcur, st0.lora_ld, kv_only ? 1 : 0};
+  const Mtp::GraphKey key{pass, rows, seg_rows, hidden[0], ids[0], pair_parity_, moe_parity_, bound, st0.cur, st0.lcur, st0.lora_ld, M.key_part(pass, kv_only)};
   auto it = M.graphs.find(key);
   const bool mp_missed = it == M.graphs.end();
   if (it == M.graphs.end()) {
@@ -592,7 +597,7 @@ void Model::mtp_record_graph(int pass, int rows, const std::vector<const bf16 *>
   namespace sx = sycl::ext::oneapi::experimental;
   Mtp &M = *mtp_;
   const auto &st0 = M.cards[0].st;
-  const Mtp::GraphKey key{pass, rows, seg_rows, hidden[0], ids[0], pair_parity_, moe_parity_, bound, st0.cur, st0.lcur, st0.lora_ld, kv_only ? 1 : 0};
+  const Mtp::GraphKey key{pass, rows, seg_rows, hidden[0], ids[0], pair_parity_, moe_parity_, bound, st0.cur, st0.lcur, st0.lora_ld, M.key_part(pass, kv_only)};
   {
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<sx::command_graph<sx::graph_state::modifiable>> g;
@@ -632,7 +637,7 @@ void Model::mtp_record_graph(int pass, int rows, const std::vector<const bf16 *>
     if (static const int glk = util::env_int_or("XEN_GRAPH_LOG", 0); glk >= 2)
       std::fprintf(stderr, "graph-key mtp pass %d rows %d seg %d hid %d ids %d pp %d mp %d bound %lld cur %d lcur %d ld %d kv %d\n", pass, rows, seg_rows,
                    static_cast<int>(reinterpret_cast<uintptr_t>(hidden[0]) >> 6 & 0xffff), static_cast<int>(reinterpret_cast<uintptr_t>(ids[0]) >> 2 & 0xffff), pp, mp,
-                   static_cast<long long>(bound), start[0].cur, start[0].lcur, start[0].lora_ld, kv_only ? 1 : 0);
+                   static_cast<long long>(bound), start[0].cur, start[0].lcur, start[0].lora_ld, std::get<11>(key));
     ++M.graphs_n;
     M.graphs_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (static const bool glog = util::env_flag("XEN_GRAPH_LOG"); glog && M.graphs_n % 32 == 0)
@@ -646,7 +651,7 @@ void Model::mtp_record_graph(int pass, int rows, const std::vector<const bf16 *>
 void Model::mtp_record_buckets(const std::vector<int64_t> &buckets) {
   Mtp &M = *mtp_;
   struct Base {
-    int pass, rows, seg_rows, pp, mp, kv_only;
+    int pass, rows, seg_rows, pp, mp, part;  // part: the key's last word (Mtp::key_part)
     std::vector<Mtp::Hc> hc;
     std::vector<const bf16 *> hidden;
     std::vector<const int32_t *> ids;
@@ -676,16 +681,50 @@ void Model::mtp_record_buckets(const std::vector<int64_t> &buckets) {
   };
   for (const auto &b : bases)
     for (const int64_t bound : buckets) {
-      const Mtp::GraphKey key{b.pass, b.rows, b.seg_rows, b.hidden[0], b.ids[0], b.pp, b.mp, bound, b.hc[0].cur, b.hc[0].lcur, b.hc[0].lora_ld, b.kv_only};
+      const Mtp::GraphKey key{b.pass, b.rows, b.seg_rows, b.hidden[0], b.ids[0], b.pp, b.mp, bound, b.hc[0].cur, b.hc[0].lcur, b.hc[0].lora_ld, b.part};
       if (M.graphs.count(key)) continue;
       set(b.pp, b.mp, b.hc);
-      mtp_record_graph(b.pass, b.rows, b.hidden, b.ids, b.seg_rows, bound, b.kv_only != 0);
+      const int back0 = M.back_row, mode0 = M.mode;
+      M.set_part(b.part);  // the part of the pass the base's graph holds
+      mtp_record_graph(b.pass, b.rows, b.hidden, b.ids, b.seg_rows, bound, b.part == 1);
+      M.back_row = back0, M.mode = mode0;
     }
   set(pp0, mp0, hc0);
 }
 
 int Model::mtp_graphs_recorded() const { return mtp_ ? mtp_->graphs_n : dflash_ ? dflash_->graphs() : 0; }  // or DFlash's
 double Model::mtp_graph_record_ms() const { return mtp_ ? mtp_->graphs_ms : 0; }
+
+// Pass 1's back half on its gathered rows (draft_pass1): rows 0 .. rows - 1 of the drafter's state and of ym (the
+// attention's sums) are the back rows; the picks land at tok[0 .. rows) and take their noise from the records'
+// block after the passes' (one 1-row segment per back row).
+void Model::mtp_back(int rows) {
+  Mtp &M = *mtp_;
+  for (int c = 0; c < nc_; ++c) {
+    auto &q = fab_.compute(c);
+    Mtp::Card &X = M.cards[static_cast<size_t>(c)];
+    Card &K = *cards_[static_cast<size_t>(c)];
+    k::hc_mixer(q, hs_.shape, rows, X.st, K.ym, X.mlp, head_->scratch(c), K.xm);
+    k::MoeWeights w = X.mw;
+    w.blobs = X.tab;
+    k::MoeScratch sc = K.msc;
+    sc.route = X.route;
+    if (dec_pf_ & 4) {
+      sc.pf.items = dec_pf_items_;
+      sc.pf.add(X.fin.up.w, X.fin.up.bytes());
+    }
+    k::moe_decode(q, mtp_moe_shape(c), rows, K.xm, w, sc, wire_of(K.mw), moe_parity_, K.ym, opt_.moe_gu_ksplit, opt_.moe_dn_ksplit);
+  }
+  moe_parity_ ^= 1;
+  for (int c = 0; c < nc_; ++c) {
+    Mtp::Card &X = M.cards[static_cast<size_t>(c)];
+    Card &K = *cards_[static_cast<size_t>(c)];
+    k::hc_mixer(fab_.compute(c), hs_.shape, rows, X.st, K.ym, X.fin, head_->scratch(c), X.out);
+  }
+  mtp_lm_pick(rows, per_card([&](int c) -> const bf16 * { return M.cards[static_cast<size_t>(c)].out; }),
+              per_card([&](int c) { return M.cards[static_cast<size_t>(c)].tok; }),
+              per_card([&](int c) { return M.cards[static_cast<size_t>(c)].logits; }), 0, 1, -1, Mtp::kPasses);
+}
 
 // The launches of one pass (eager, or inside a recording). bound: the QSA grid bound (>= pos + rows).
 // kv_only: up to the drafter KV's writes (QSA projections + prep); no wire, no picks.
@@ -694,6 +733,10 @@ void Model::mtp_submit(int pass, int rows, const std::vector<const bf16 *> &hidd
   Mtp &M = *mtp_;
   const int H = cfg_.hidden, S = hs_.shape.streams, W = hs_.shape.width();
   if (S != k::kDenseRows) throw std::logic_error("qwen38 mtp: the front runs a row's streams as one 4-row GEMM");
+  if (pass == 0 && !kv_only && M.mode == Mtp::kBack) {
+    mtp_back(rows);
+    return;
+  }
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(c);
     Mtp::Card &X = M.cards[static_cast<size_t>(c)];
@@ -719,7 +762,7 @@ void Model::mtp_submit(int pass, int rows, const std::vector<const bf16 *> &hidd
     k::PairWire pw_pf;  // XEN_DEC_PF & 2: the MLP mixer's up GEMM beside the attention sum
     if ((dec_pf_ & 2) && pw && !kv_only) {
       pw_pf = *pw;
-      pw_pf.pf.items = dec_pf_items_, pw_pf.pf.delay = dec_pf_delay_;
+      pw_pf.pf.items = dec_pf_items_;
       pw_pf.pf.add(X.mlp.up.w, X.mlp.up.bytes());
       pw = &pw_pf;
     }
@@ -739,30 +782,42 @@ void Model::mtp_submit(int pass, int rows, const std::vector<const bf16 *> &hidd
   }
   if (kv_only) return;
   pair_parity_ ^= 1;
+  if (pass == 0 && M.mode == Mtp::kFront) return;  // (draft_pass1 gathers the back rows; mtp_back follows)
+  // Pass 1 before one chain (draft_pass1: Mtp::back_row): only that row's pick and state are read, so the layer's
+  // back half runs for it alone, at its place in the buffers (hc_mixer_at: hc_mixer's bits for the row). Every
+  // row's drafter KV is in: the attention above wrote it.
+  const int back = pass == 0 ? M.back_row : -1;
+  if (back >= rows) throw std::logic_error("qwen38 mtp: the back row is not a row of this pass");
+  const k::RowRange back_rows{back, back + 1};
+  const size_t back_at = back >= 0 ? static_cast<size_t>(back) * H : 0;
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(c);
     Mtp::Card &X = M.cards[static_cast<size_t>(c)];
     Card &K = *cards_[static_cast<size_t>(c)];
-    k::hc_mixer(q, hs_.shape, rows, X.st, K.ya, X.mlp, head_->scratch(c), K.xm);
+    if (back >= 0) k::hc_mixer_at(q, hs_.shape, back_rows, X.st, K.ya, X.mlp, head_->scratch(c), K.xm);
+    else k::hc_mixer(q, hs_.shape, rows, X.st, K.ya, X.mlp, head_->scratch(c), K.xm);
     k::MoeWeights w = X.mw;
     w.blobs = X.tab;
     k::MoeScratch sc = K.msc;
     sc.route = X.route;
     if (dec_pf_ & 4) {  // the final mixer's up GEMM beside the combine and its sum
-      sc.pf.items = dec_pf_items_, sc.pf.delay = dec_pf_delay_;
+      sc.pf.items = dec_pf_items_;
       sc.pf.add(X.fin.up.w, X.fin.up.bytes());
     }
-    k::moe_decode(q, mtp_moe_shape(c), rows, K.xm, w, sc, wire_of(K.mw), moe_parity_, K.ym, opt_.moe_gu_ksplit, opt_.moe_dn_ksplit);
+    k::moe_decode(q, mtp_moe_shape(c), back >= 0 ? 1 : rows, K.xm + back_at, w, sc, wire_of(K.mw), moe_parity_, K.ym + back_at, opt_.moe_gu_ksplit,
+                  opt_.moe_dn_ksplit);
   }
   moe_parity_ ^= 1;
   for (int c = 0; c < nc_; ++c) {
     Mtp::Card &X = M.cards[static_cast<size_t>(c)];
     Card &K = *cards_[static_cast<size_t>(c)];
-    k::hc_mixer(fab_.compute(c), hs_.shape, rows, X.st, K.ym, X.fin, head_->scratch(c), X.out);
+    if (back >= 0) k::hc_mixer_at(fab_.compute(c), hs_.shape, back_rows, X.st, K.ym, X.fin, head_->scratch(c), X.out);
+    else k::hc_mixer(fab_.compute(c), hs_.shape, rows, X.st, K.ym, X.fin, head_->scratch(c), X.out);
   }
-  mtp_lm_pick(rows, per_card([&](int c) -> const bf16 * { return M.cards[static_cast<size_t>(c)].out; }),
-              per_card([&](int c) { return M.cards[static_cast<size_t>(c)].tok + pass * Mtp::kTokStride; }),
-              per_card([&](int c) { return M.cards[static_cast<size_t>(c)].logits; }), pass, seg_rows, -1);
+  // (the back row: a 1-row pick at the row's place; its noise is its slot's, the pass's one segment: record 0)
+  mtp_lm_pick(back >= 0 ? 1 : rows, per_card([&](int c) -> const bf16 * { return M.cards[static_cast<size_t>(c)].out + back_at; }),
+              per_card([&](int c) { return M.cards[static_cast<size_t>(c)].tok + pass * Mtp::kTokStride + (back >= 0 ? back : 0); }),
+              per_card([&](int c) { return M.cards[static_cast<size_t>(c)].logits; }), pass, back >= 0 ? 1 : seg_rows, -1);
 }
 
 // Pass 1 over a prefill chunk: the drafter layer on every row at once, on the
@@ -841,16 +896,16 @@ void Model::mtp_prefill_rows(int m, int64_t pos0, std::vector<k::HcState> &cs, c
       d.cur ^= 1;
       k::hc_mixer_rows_flip(d, X.attn);
     } else {
-    k::hc_combine(q, hs_.shape, m, st, K.pf.ym);  // the target's hidden of every row -> st.residual()
-    q.memcpy(K.pf.ids, M.next_host, static_cast<size_t>(m) * 4);
-    embed_rows(q, c, K.pf.ids, m, 1, K.pf.xa);
-    k::mtp_front_norm(q, H, S, m, K.pf.xa, st.residual(), X.norm_e, X.norm_h, hs_.shape.eps, K.pf.xm, K.pf.hc.xn);
-    k::pf_dense(q, m, X.fe, K.pf.xm, H, k::PfOut{K.pf.hc.part, nullptr, H}, K.pf.a8.on());
-    k::pf_dense(q, m * S, X.fh, K.pf.hc.xn, H, k::PfOut{K.pf.hc.gate, nullptr, H}, K.pf.a8.on());  // m x S rows x hidden = rows x width
-    d = st;
-    k::mtp_front_add(q, H, S, m, K.pf.hc.part, K.pf.hc.gate, d.res[d.cur ^ 1]);
-    d.cur ^= 1;
-    k::hc_mixer_rows(q, hs_.shape, m, d, nullptr, X.attn, K.pf.hc, K.pf.xa);
+      k::hc_combine(q, hs_.shape, m, st, K.pf.ym);  // the target's hidden of every row -> st.residual()
+      q.memcpy(K.pf.ids, M.next_host, static_cast<size_t>(m) * 4);
+      embed_rows(q, c, K.pf.ids, m, 1, K.pf.xa);
+      k::mtp_front_norm(q, H, S, m, K.pf.xa, st.residual(), X.norm_e, X.norm_h, hs_.shape.eps, K.pf.xm, K.pf.hc.xn);
+      k::pf_dense(q, m, X.fe, K.pf.xm, H, k::PfOut{K.pf.hc.part, nullptr, H}, K.pf.a8.on());
+      k::pf_dense(q, m * S, X.fh, K.pf.hc.xn, H, k::PfOut{K.pf.hc.gate, nullptr, H}, K.pf.a8.on());  // m x S rows x hidden = rows x width
+      d = st;
+      k::mtp_front_add(q, H, S, m, K.pf.hc.part, K.pf.hc.gate, d.res[d.cur ^ 1]);
+      d.cur ^= 1;
+      k::hc_mixer_rows(q, hs_.shape, m, d, nullptr, X.attn, K.pf.hc, K.pf.xa);
     }
     if (c >= na_) {  // TP5's fifth card: + 0 into the rows' sum
       k::pair_reduce_rows(q, m - kr0, H, K.pf.zero, wire_of(K.pf.pw), pf_pair_parity_, K.pf.ya + static_cast<size_t>(kr0) * H);
@@ -971,6 +1026,8 @@ void Model::mtp_prefill_rows(int m, int64_t pos0, std::vector<k::HcState> &cs, c
   M.p1_segs = {{slot_, pos0 + 4 * (slices - 1)}};
   M.p1_seg_rows = rows;
   M.last_rows = rows;
+  M.back_row = -1;
+  M.back_rows.clear();
   if (mtp_pf_picks_) {
     const auto d = draft_picks(rows);
     mtp_pf_picks_->insert(mtp_pf_picks_->end(), d.begin(), d.end());
@@ -1001,6 +1058,28 @@ void Model::draft_pass1(const int32_t *next, int rows, bool kv_only) {
   for (int c = 0; c < nc_; ++c) fab_.compute(c).memcpy(M.cards[static_cast<size_t>(c)].ids, M.ids_host, static_cast<size_t>(rows) * 4);
   M.p1_segs = segs;
   M.p1_seg_rows = batch_code_;
+  M.back_row = -1;
+  M.back_rows.clear();
+  // several segments: the rows whose picks are read (draft_pick_rows), when they are at most half of the verify's
+  // (XEN_MTP_BACK_ROWS=0: the back half for every row, as before; the gather below moves a row's residual streams,
+  // attention sum and low-rank row in one item range of width / 2, so the low-rank row must fit in it)
+  static const bool back_on = util::env_int_or("XEN_MTP_BACK_ROWS", 1) != 0;
+  std::vector<int> pr = std::exchange(M.pick_rows, {});
+  if (!back_on || kv_only || !opt_.graphs || profiling_ || segs.size() < 2 || pr.size() * 2 > static_cast<size_t>(rows) || hs_.shape.width() % 2 ||
+      cfg_.hidden % 2 || M.cards[0].st.lora_ld * 2 > hs_.shape.width() || !std::all_of(pr.begin(), pr.end(), [&](int r) { return r >= 0 && r < rows; }))
+    pr.clear();
+  if (!pr.empty()) {  // their records (the picks' noise is each row's slot's), while the cards' queues are empty
+    int32_t *w = M.seg_host + static_cast<size_t>(Mtp::kPasses) * k::kMaxSegs * k::kSegRec;
+    std::fill(w, w + k::kMaxSegs * k::kSegRec, 0);
+    for (size_t j = 0; j < pr.size(); ++j) {
+      const auto [slot, pos1] = M.p1_row(pr[j]);
+      w[j * k::kSegRec + k::kSegPos] = static_cast<int32_t>(pos1);
+      w[j * k::kSegRec + k::kSegRope] = static_cast<int32_t>(seqs_[static_cast<size_t>(slot)].rope_delta);
+      w[j * k::kSegRec + k::kSegSlot] = slot;
+    }
+    for (int c = 0; c < nc_; ++c)
+      fab_.compute(c).memcpy(M.cards[static_cast<size_t>(c)].seg + static_cast<size_t>(Mtp::kPasses) * k::kMaxSegs * k::kSegRec, w, pr.size() * k::kSegRec * 4);
+  }
   // the chain that follows (draft_chain_ahead): its passes' records now, while the cards' queues are empty
   M.sent_rows.clear(), M.sent_passes = 0;
   if (const std::vector<int> ar = std::exchange(M.ahead_rows, {}); !ar.empty() && !kv_only && opt_.graphs && !profiling_ &&
@@ -1025,9 +1104,55 @@ void Model::draft_pass1(const int32_t *next, int rows, bool kv_only) {
         fab_.compute(c).memcpy(M.cards[static_cast<size_t>(c)].seg + static_cast<size_t>(kk - 1) * k::kMaxSegs * k::kSegRec, w, static_cast<size_t>(ns) * k::kSegRec * 4);
       M.sent_rows = ar, M.sent_passes = kk - 1;
     }
+    // one segment and one chain: nothing else reads this pass's picks (step_model: a depth-1 segment reads them, and
+    // then no row is announced), so its back half runs for the chain's row only
+    // (the graph key's last word is 2 + the row: below the parts' words)
+    if (back_on && ar.size() == 1 && segs.size() == 1 && rows > 1 && ar[0] >= 0 && ar[0] < Mtp::kFront - 2) M.back_row = ar[0];
   }
-  mtp_pass(0, rows, per_card([&](int c) -> const bf16 * { return head_->residual(c); }),
-           per_card([&](int c) -> const int32_t * { return M.cards[static_cast<size_t>(c)].ids; }), segs, batch_code_, kv_only);
+  const auto p1_hidden = per_card([&](int c) -> const bf16 * { return head_->residual(c); });
+  const auto p1_ids = per_card([&](int c) -> const int32_t * { return M.cards[static_cast<size_t>(c)].ids; });
+  if (!pr.empty()) {
+    // through the attention for every row; then each back row's state (residual streams, the mixer's low-rank row) and
+    // attention sum to rows 0 .. n - 1 of the buffers the next launches read (one launch per card, the rows by a
+    // table in the launch, as draft_chains' gather); then the back half on those rows
+    struct ModeReset {  // a pass that throws (a graph that does not record) leaves no part behind for the next pass 1
+      int &m;
+      ~ModeReset() { m = 0; }
+    } mode_reset{M.mode};
+    M.mode = Mtp::kFront;
+    mtp_pass(0, rows, p1_hidden, p1_ids, segs, batch_code_, false);
+    struct Srcs {
+      int16_t v[k::kMaxSegs];
+    } sr{};
+    for (size_t j = 0; j < pr.size(); ++j) sr.v[j] = static_cast<int16_t>(pr[j]);
+    const size_t wn = static_cast<size_t>(hs_.shape.width()) / 2, hn = static_cast<size_t>(cfg_.hidden) / 2;
+    std::vector<std::pair<int, int64_t>> bsegs;
+    for (int r : pr) bsegs.push_back(M.p1_row(r));
+    for (int c = 0; c < nc_; ++c) {
+      Mtp::Card &X = M.cards[static_cast<size_t>(c)];
+      Card &K = *cards_[static_cast<size_t>(c)];
+      const auto *res = reinterpret_cast<const uint32_t *>(X.st.res[X.st.cur]);
+      auto *res2 = reinterpret_cast<uint32_t *>(X.st.res[X.st.cur ^ 1]);
+      const float *lo = X.st.lora[X.st.lcur];
+      float *lo2 = X.st.lora[X.st.lcur ^ 1];
+      const size_t ld = static_cast<size_t>(X.st.lora_ld);
+      const auto *ya = reinterpret_cast<const uint32_t *>(K.ya);
+      auto *ym = reinterpret_cast<uint32_t *>(K.ym);
+      fab_.compute(c).parallel_for(sycl::range<1>(pr.size() * wn), [=](sycl::id<1> i) {
+        const size_t j = i[0] / wn, x = i[0] % wn, s = static_cast<size_t>(sr.v[j]);
+        res2[j * wn + x] = res[s * wn + x];
+        if (x < hn) ym[j * hn + x] = ya[s * hn + x];
+        if (x < ld) lo2[j * ld + x] = lo[s * ld + x];
+      });
+      X.st.cur ^= 1, X.st.lcur ^= 1;
+    }
+    M.mode = Mtp::kBack;
+    mtp_pass(0, static_cast<int>(pr.size()), p1_hidden, p1_ids, bsegs, 1, false, true);
+    M.mode = 0;
+    M.back_rows = pr;
+  } else {
+    mtp_pass(0, rows, p1_hidden, p1_ids, segs, batch_code_, kv_only);
+  }
   // a KV-only pass leaves no picks or chain state: nothing may draft from it
   M.last_rows = kv_only ? 0 : rows;
 }
@@ -1036,8 +1161,10 @@ std::vector<int32_t> Model::draft_chain(int row, int depth) {
   if (!mtp_) throw std::logic_error("qwen38 model: no drafter loaded (ModelOptions::mtp_dir)");
   Mtp &M = *mtp_;
   if (row < 0 || row >= M.last_rows || depth < 1 || depth > Mtp::kPasses || M.p1_seg_rows == 0) throw std::invalid_argument("qwen38 model: draft_chain row / depth");
+  if (M.back_row >= 0 && row != M.back_row) throw std::logic_error("qwen38 model: draft_chain: pass 1 ran its picks for another row");
   const int W = hs_.shape.width();
   const auto [slot, pos1] = M.p1_row(row);
+  const int row1 = M.pick_at(row);  // pass 1's pick and state of the row
   int done = 1;
   static const bool dt_on = util::env_flag("XEN_DRAFT_TIME");
   static double dt_sub = 0, dt_wait = 0;
@@ -1046,7 +1173,7 @@ std::vector<int32_t> Model::draft_chain(int row, int depth) {
   for (int kk = 2; kk <= depth; ++kk) {
     const int64_t pos = pos1 + kk - 1;
     if (pos >= cap_) break;
-    const size_t at = kk == 2 ? static_cast<size_t>(row) : 0;
+    const size_t at = kk == 2 ? static_cast<size_t>(row1) : 0;
     std::vector<const bf16 *> hid;
     std::vector<const int32_t *> ids;
     for (int c = 0; c < nc_; ++c) {
@@ -1072,7 +1199,7 @@ std::vector<int32_t> Model::draft_chain(int row, int depth) {
     }
   }
   std::vector<int32_t> d;
-  d.push_back(t[row]);
+  d.push_back(t[row1]);
   for (int kk = 2; kk <= done; ++kk) d.push_back(t[(kk - 1) * Mtp::kTokStride]);
   return d;
 }
@@ -1093,6 +1220,7 @@ std::vector<std::vector<int32_t>> Model::draft_chains(const std::vector<int> &ro
   Mtp &M = *mtp_;
   const int n = static_cast<int>(rows.size());
   if (n < 1 || n > buf_rows() || depth < 1 || depth > Mtp::kPasses || M.p1_seg_rows == 0) throw std::invalid_argument("qwen38 model: draft_chains rows / depth");
+  if (M.back_row >= 0) throw std::logic_error("qwen38 model: draft_chains: pass 1 ran its picks for one row");
   for (int r : rows)
     if (r < 0 || r >= M.last_rows) throw std::invalid_argument("qwen38 model: draft_chains row");
   const int W = hs_.shape.width();
@@ -1106,7 +1234,7 @@ std::vector<std::vector<int32_t>> Model::draft_chains(const std::vector<int> &ro
   std::vector<Chain> ch;
   for (int r : rows) {
     const auto [slot, pos1] = M.p1_row(r);
-    ch.push_back({slot, pos1, r, 1});
+    ch.push_back({slot, pos1, M.pick_at(r), 1});
   }
   for (int kk = 2; kk <= depth; ++kk) {
     std::vector<int> live;
@@ -1165,7 +1293,7 @@ std::vector<std::vector<int32_t>> Model::draft_chains(const std::vector<int> &ro
   // each pass's picks sit at the chain's row of that pass: pass 1 at its verify row, pass k at its
   // index among the chains pass k ran
   std::vector<std::vector<int32_t>> out(static_cast<size_t>(n));
-  for (int i = 0; i < n; ++i) out[static_cast<size_t>(i)].push_back(t[rows[static_cast<size_t>(i)]]);
+  for (int i = 0; i < n; ++i) out[static_cast<size_t>(i)].push_back(t[M.pick_at(rows[static_cast<size_t>(i)])]);
   for (int kk = 2; kk <= depth; ++kk) {
     int j = 0;
     for (int i = 0; i < n; ++i)
@@ -1180,6 +1308,12 @@ std::vector<int32_t> Model::draft_picks(int rows) {
   std::vector<int32_t> t(static_cast<size_t>(rows));
   fab_.compute(static_cast<size_t>(nc_ - 1)).wait_and_throw();
   fab_.compute(0).memcpy(t.data(), mtp_->cards[0].tok, t.size() * 4).wait();
+  if (const auto &br = mtp_->back_rows; !br.empty()) {  // the back rows' picks sit compacted: each at its verify row
+    std::vector<int32_t> at(static_cast<size_t>(rows), 0);
+    for (size_t j = 0; j < br.size(); ++j)
+      if (br[j] < rows) at[static_cast<size_t>(br[j])] = t[j];
+    return at;
+  }
   return t;
 }
 

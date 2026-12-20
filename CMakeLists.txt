@@ -37,6 +37,12 @@ if(NOT XENITHIUM_DEVICE_COMPILER_NOTES)
   set(CMAKE_CXX_LINKER_LAUNCHER ${PROJECT_SOURCE_DIR}/scripts/quiet-device-link.sh)
 endif()
 option(XENITHIUM_BUILD_TESTS "Build the gates" ON)
+# A kernel that waits for another card polls with a work-group-scope fence between two reads
+# (src/kernels/comm/poll_fence.hpp). ON builds every wait loop with the system-scope fence instead.
+option(XENITHIUM_POLL_FENCE_SYSTEM "Build the cross-card wait loops with system-scope fences" OFF)
+if(XENITHIUM_POLL_FENCE_SYSTEM)
+  add_compile_definitions(XENITHIUM_POLL_FENCE_SYSTEM)
+endif()
 # Device-code AOT at link time runs one backend compile per split module; the jobs run them in parallel (the same
 # device images, a much shorter link).
 set(XENITHIUM_LINK_JOBS "16" CACHE STRING "parallel device-code compiles per SYCL link")

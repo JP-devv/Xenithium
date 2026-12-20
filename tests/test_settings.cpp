@@ -267,6 +267,26 @@ void test_refuses_and_warns() {
          "refuses: a weak admin token (5 characters), saying why without repeating the token");
   expect(!finding(check_on("qwen38", {{"XEN_ADMIN_TOKEN", "a-token-of-sixteen+"}}), "admin-token.weak") && !finding(check_on("qwen38", {}), "admin-token.weak"),
          "refuses: quiet for a token the console would take, and for none");
+  // five cards (XEN_Q38_TP 5): the KV split by tokens, an MTP drafter, W4A16 decode experts; its switches unused below
+  const st::Values five = {{"XEN_Q38_TP", "5"}, {"XEN_KV_SPLIT", "tokens"}, {"XEN_MTP", "mtp-int4"}};
+  const st::Report five_ok = check_on("qwen38", five);
+  expect(!finding(five_ok, "five-cards.kv-split-tokens") && !finding(five_ok, "five-cards.no-block-drafter") && !finding(five_ok, "decode-moe.w4a8-not-five-cards"),
+         "refuses: quiet for the five-card setup");
+  st::Values heads = five, block = five, a8 = five;
+  heads["XEN_KV_SPLIT"] = "heads", block["XEN_DRAFTER_MODEL"] = "dflash2", a8["XEN_DECODE_MOE"] = "w4a8";
+  const st::Finding *by_heads = finding(check_on("qwen38", heads), "five-cards.kv-split-tokens");
+  expect(by_heads && by_heads->severity == st::Severity::error && finding(check_on("qwen38", {{"XEN_Q38_TP", "5"}}), "five-cards.kv-split-tokens"),
+         "refuses: five cards with the KV split by heads, set or by default");
+  expect(finding(check_on("qwen38", block), "five-cards.no-block-drafter"), "refuses: five cards with a DFlash drafter");
+  expect(finding(check_on("qwen38", a8), "decode-moe.w4a8-not-five-cards"), "refuses: five cards with W4A8 decode experts");
+  st::Values four_a8 = a8, four_block = block;
+  four_a8["XEN_Q38_TP"] = "4", four_block["XEN_Q38_TP"] = "4";
+  expect(!finding(check_on("qwen38", four_a8), "decode-moe.w4a8-not-five-cards") && !finding(check_on("qwen38", four_block), "five-cards.no-block-drafter") &&
+             !finding(check_on("qwen38", {{"XEN_Q38_TP", "4"}, {"XEN_KV_SPLIT", "heads"}}), "five-cards.kv-split-tokens"),
+         "refuses: the five-card rules are quiet on four cards");
+  expect(!unused_on("qwen38", "XEN_C4_ROUTE", {{"XEN_Q38_TP", "4"}}).empty() && unused_on("qwen38", "XEN_C4_ROUTE", {{"XEN_Q38_TP", "5"}}).empty() &&
+             !unused_on("qwen38", "XEN_PF_WIRE16", {{"XEN_Q38_TP", "2"}}).empty(),
+         "needs: the five-card switches are unused below five cards");
 }
 
 void test_unsupported() {
