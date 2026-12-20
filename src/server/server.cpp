@@ -2304,6 +2304,13 @@ struct Server::Impl final : core::EventSink {
       std::vector<text::PromptSegment> segments;
       std::string terr;
       if (!chat_fmt->render_segments(*messages, tools, opt, segments, terr)) return send_error({400, terr});
+      // Muse's bundled template leaves the recipient open even with thinking disabled.
+      // For a direct image answer, complete its generation header before tokenization.
+      // A tool-enabled turn must still be free to pick a function recipient.
+      if (opt.muse_media && !image_urls.empty() && opt.enable_thinking == text::Flag::no && opt.add_generation_prompt &&
+          (!tools || tools->is_null() || (tools->is_array() && tools->arr.empty())) && !segments.empty() &&
+          segments.back().special && segments.back().text.ends_with("<|start|>assistant"))
+        segments.back().text += " to=user<|message|>";
       prompt.clear();
       std::string rendered;  // the whole prompt text (the placeholder-literal path below)
       bool data_segments = false;  // message data tokenized without special tokens (Qwen4): a quoted placeholder is text already
