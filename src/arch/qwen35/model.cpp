@@ -153,7 +153,7 @@ ModelOptions arch_options(ModelOptions o, bool llama, bool flint, bool muse) {
     // group 16 at head_dim 128: the fa body takes the window / ring and the Muse gate (gqa_fa.cpp, fa_muse), so the
     // many-row prefill runs on the fa body with the caller's prefill_attn numerics (the KV cache still holds the
     // sliding window / full-NoPE pattern).
-    o.prefill_defer = false;  // the sandwich norms the mixer/MLP sums in place, after the two-card sum
+    o.prefill_defer = true;  // the owner-rows norms (the Muse sandwich norms handle the pending sums)
   }
   return o;
 }
@@ -2839,6 +2839,13 @@ void Model::prefill(const int32_t *ids, int n, const std::function<void(int64_t,
     pf_chunk(ids + r0, m, static_cast<bool>(on_rows), on_rows, r0 + m == n, r0 + m < n ? ids[r0 + m] : next);
   }
   pf_prof_.total = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  static const bool pf_prof_log = util::env_flag("XEN_PF_PROFILE");
+  if (pf_prof_log)
+    std::fprintf(stderr,
+                 "pf-profile rows %d total %.1f: embed %.1f norms %.1f attn %.1f mlp %.1f head %.1f split %.1f | attn parts %.1f %.1f %.1f %.1f %.1f | mlp parts %.1f %.1f %.1f %.1f\n",
+                 n, pf_prof_.total, pf_prof_.embed, pf_prof_.norms, pf_prof_.attn, pf_prof_.mlp, pf_prof_.head, pf_prof_.split,
+                 pf_prof_.attn_parts[0], pf_prof_.attn_parts[1], pf_prof_.attn_parts[2], pf_prof_.attn_parts[3], pf_prof_.attn_parts[4],
+                 pf_prof_.mlp_parts[0], pf_prof_.mlp_parts[1], pf_prof_.mlp_parts[2], pf_prof_.mlp_parts[3]);
 }
 
 // A norm whose xn feeds only W4A8 GEMMs may skip the bf16 xn: W4A8 on, every matrix on it (no keep list), every call

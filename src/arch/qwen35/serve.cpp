@@ -372,10 +372,12 @@ class Backend final : public serve::Backend {
     if (!o_.lora.empty())  // a bad adapter ends the start here (exit 2), before the cards are opened
       lora_vram(o_, arch_id == "llama" ? arch::llama::parse_config(cfg) : Config::parse(cfg), cards_of(o_), mo.prefill_chunk);
     loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
-    fab_ = std::make_unique<Fabric>(*loader_, serve::cards_for(*loader_, o_.tp, o_.card, arch_id, true), false);  // no queue profiling
+    const bool pf_prof = std::getenv("XEN_PF_PROFILE") != nullptr;  // diagnostic: profiling queues + the per-stage prefill times
+    fab_ = std::make_unique<Fabric>(*loader_, serve::cards_for(*loader_, o_.tp, o_.card, arch_id, true), pf_prof);  // queue profiling only for XEN_PF_PROFILE
     mo.loader = loader_.get();
     mo.later_bytes = muse ? mvp.bytes : vp.bytes;  // the tower loads after the model: its VRAM stays free in the load's KV checks
     model_ = std::make_unique<Model>(*fab_, o_.model_dir, mo);
+    if (pf_prof) model_->set_profile(true);
     StepOptions so;
     so.wire_bf16 = o_.wire == "bf16";
     so.wire_i8 = o_.wire == "int8";  // opt-in: a numerics change

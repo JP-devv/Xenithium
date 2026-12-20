@@ -102,19 +102,24 @@ DFlash 2 + vision enabled; 125 requests, 0 failures.
 
 | Metric | Result |
 |---|---:|
-| Single-stream decode (benchmark mix) | 228 tok/s |
-| Agentic mix | 218 tok/s |
-| Throughput at 1 / 4 / 8 streams | 184 / 467 / 592 tok/s |
-| Prefill at 2K / 8K / 32K | 4,760 / 4,648 / 4,301 tok/s |
+| Single-stream decode (benchmark mix) | 269 tok/s |
+| Agentic mix | 255 tok/s |
+| Throughput at 1 / 4 / 8 streams | 196 / 427 / 590 tok/s |
+| Prefill at 2K / 8K / 32K | 5,462 / 5,172 / 4,785 tok/s |
 | Decode at 32K context | 141 tok/s |
-| Accepted tokens per speculative step | 3.75 |
+| Accepted tokens per speculative step | 4.29 |
 
 The many-row prefill attention runs on the FA body (`gqa_fa.cpp`, `fa_muse`: group 16 at
 head_dim 128, the sliding window / ring and the Muse gate, int8 q·k on the int8 KV) — before
 that port the prefill used the batch body and read 1,736 / 1,045 / 625 tok/s at 2K / 8K / 32K
-(32K cold TTFT 49.6 s; now 7.2 s). The decode attention runs the int8 q·k numerics on the
+(32K cold TTFT 49.6 s; now 6.5 s). The decode attention runs the int8 q·k numerics on the
 group-16 decode kernel (`attn_seg128`, `XEN_DECODE_ATTN=auto` → `int8-fast` on the int8 KV) —
 with exact decode attention the 32K decode was 88 tok/s and the short-context mix 209 tok/s.
+
+The draft chain runs the assistant's 16-row block (`XEN_SEG_ROWS=16`, block 16) with
+`XEN_DRAFT_DEPTHS=15,15,9,7,3,3,3,3` and adaptive depth on; the prefill GEMMs run every matrix
+on oneDNN (`XEN_PREFILL_GEMM=onednn-all`, `XEN_PREFILL_GEMM_ROWS=256`) and the owner-rows norm
+scheme is on (`prefill_defer`), which together take prefill from ~4.7k to ~5.4k tok/s at 2K.
 
 Without the drafter, single-stream decode was 69–70 tok/s. Host gates `muse_glimmer`,
 `muse-math` and `muse-vision` pass.
