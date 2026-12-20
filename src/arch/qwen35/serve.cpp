@@ -62,9 +62,9 @@ serve::Options resolve(serve::Options o, std::string_view arch_id) {
   if (trees && o.attn_select > 0)
     std::fprintf(stderr, "server: draft trees for steps under the page budget (--attn-select %d pages); a sequence past it, and the ones decoding beside it, draft chains\n",
                  o.attn_select);
-  // auto = int8-fast where it is built - the dense 27B's heads on the int8 K codes, dense or page-selected - else exact
-  // (bf16 KV, llama / flint)
-  if (o.decode_attn == "auto") o.decode_attn = !llama && !flint && !muse && kv8 ? "int8-fast" : "exact";
+  // auto = int8-fast where it is built - the dense 27B's heads on the int8 K codes, dense or page-selected, and Muse's
+  // group-16 heads on the int8 KV (attn_seg128) - else exact (bf16 KV, llama / flint)
+  if (o.decode_attn == "auto") o.decode_attn = !llama && !flint && kv8 ? "int8-fast" : "exact";
   if (o.lm_head == "auto") {  // by the directory's head formats: int8 rows need lm_head.weight, int4 rows lm_head.qweight
     try {
       const auto ck = model::Checkpoint::open(o.model_dir);

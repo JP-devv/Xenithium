@@ -760,6 +760,13 @@ sycl::event attn_seg128(sycl::queue &q, const GqaShape &s, int rows, const GqaCa
   if (!s.dec_exact()) {  // the decode attention numerics, one row per group (the 128-GRF pick: gqa_attn_group)
     if (rm != 1) throw std::invalid_argument("gqa_decode: the decode attention numerics run 1-row groups at 128 GRF");
     const int32_t *rec = sw.rec;
+    if (s.grp() == 16 && s.head_dim == 128) {  // arch muse_glimmer: group 16 at head_dim 128, the windowed / global layers
+      if (!i8) return attn_seg<QsaKv::bf16, 16, 1, 0, false, 128, 0, false>(q, s, rows, c, rec, sw.stride, sw.seg_rows, sc.q, sc.part, ns, nullptr, nullptr, pf);
+      if (s.dec_qk == 0) return attn_seg<QsaKv::i8, 16, 1, 0, false, 128, 0, false>(q, s, rows, c, rec, sw.stride, sw.seg_rows, sc.q, sc.part, ns, nullptr, nullptr, pf);
+      if (s.dec_qk == 2) return attn_seg<QsaKv::i8, 16, 1, 0, false, 128, 2, false>(q, s, rows, c, rec, sw.stride, sw.seg_rows, sc.q, sc.part, ns, nullptr, nullptr, pf);
+      return s.dec_p_lo ? attn_seg<QsaKv::i8, 16, 1, 0, false, 128, 1, true>(q, s, rows, c, rec, sw.stride, sw.seg_rows, sc.q, sc.part, ns, nullptr, nullptr, pf)
+                        : attn_seg<QsaKv::i8, 16, 1, 0, false, 128, 1, false>(q, s, rows, c, rec, sw.stride, sw.seg_rows, sc.q, sc.part, ns, nullptr, nullptr, pf);
+    }
     if (!i8) return attn_seg<QsaKv::bf16, 6, 1, 0, false, 256, 0, false>(q, s, rows, c, rec, sw.stride, sw.seg_rows, sc.q, sc.part, ns, nullptr, nullptr, pf);
     if (s.dec_qk == 0) return attn_seg<QsaKv::i8, 6, 1, 0, false, 256, 0, false>(q, s, rows, c, rec, sw.stride, sw.seg_rows, sc.q, sc.part, ns, nullptr, nullptr, pf);
     if (s.dec_qk == 2) return attn_seg<QsaKv::i8, 6, 1, 0, false, 256, 2, false>(q, s, rows, c, rec, sw.stride, sw.seg_rows, sc.q, sc.part, ns, nullptr, nullptr, pf);
@@ -841,6 +848,7 @@ GqaGroup gqa_attn_group(const GqaShape &s, int seg, int pos_bound) {
     return {2, 128};
   }
   if (s.head_dim == 128 && s.grp() == 16) {  // Muse: RM*G <= 64 in the segment kernel, so at most 4 rows
+    if (!s.dec_exact()) return {1, 128};  // the decode attention numerics run 1-row groups at 128 GRF (attn_seg128)
     if (seg <= 1) return {1, 128};
     if (seg <= 2) return {2, 128};
     return {4, 128};
@@ -1008,7 +1016,9 @@ GqaEvents gqa_decode(sycl::queue &q, const GqaShape &s, int rows, const bf16 *x,
     throw std::invalid_argument("gqa_decode: a KV ring needs a window and ring_pages >= (window + rows - 2) / 64 + 2");
   if (s.window > 0 && (step.select > 0 || step.attn_rows < 0)) throw std::invalid_argument("gqa_decode: a window runs on the group kernel without selection");
   if (!s.dec_exact()) {  // the decode attention numerics (GqaShape::dec_qk / dec_p_lo)
-    if (s.grp() != 6 || s.head_dim != kD || s.window > 0) throw std::invalid_argument("gqa_decode: the decode attention numerics are built for grp 6 at head_dim 256");
+    const bool muse16 = s.grp() == 16 && s.head_dim == 128 && s.muse;  // Muse's windowed / global layers on the int8 KV
+    if (!muse16 && (s.grp() != 6 || s.head_dim != kD || s.window > 0))
+      throw std::invalid_argument("gqa_decode: the decode attention numerics are built for grp 6 at head_dim 256, or grp 16 at head_dim 128 (Muse)");
     if (s.dec_qk < 0 || s.dec_qk > 2 || (s.dec_qk && !qsa_kv_scaled(s.kv))) throw std::invalid_argument("gqa_decode: dec_qk 0 / 1 / 2, int8 q.k on the int8 KV");
     if (s.dec_qk == 2 && s.dec_p_lo) throw std::invalid_argument("gqa_decode: dec_qk 2 runs with P hi only");
     if (step.attn_rows < 0) throw std::invalid_argument("gqa_decode: the decode attention numerics run on the group kernel");
