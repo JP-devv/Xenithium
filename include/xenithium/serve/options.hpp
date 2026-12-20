@@ -166,6 +166,8 @@ struct Options {
   // chat prompt is a mark, and each slot keeps the snapshot its next turn continues from; 0 = the plain LRU store
   int pc_mark_last = 1;
   int pc_slot_reserve = 1;
+  int constraint_in_prompt = 1;  // server::Config::constraint_in_prompt
+  int tool_grammar = 1;  // server::Config::tool_grammar
 
   // ---- image input ----
   int vision = 0;  // load the checkpoint's vision tower (qwen38); 0 = text only

@@ -125,50 +125,6 @@ json::Value with_constraint_note(const json::Value& messages, const std::string&
   return out;
 }
 
-// tool_choice auto with Qwen XML tool calls: the structural tag of xgrammar's qwen_3_5 builtin (builtin_structural_tag.py).
-// Text is free; once the model writes "<tool_call>\n<function=" the call is one of the offered tools' names, then that
-// tool's parameters (qwen_xml: a string raw, anything else as JSON) with their schema's names, types and required set.
-json::Value tool_grammar_tag(const json::Value& tools, bool parallel_calls) {
-  using Value = json::Value;
-  Value tags = Value::array();
-  for (const Value& t : tools.arr) {
-    const Value* f = t.get_object("function");
-    const std::string* name = f ? f->get_string("name") : nullptr;
-    if (!name) continue;
-    const Value* given = f->get("parameters");
-    Value params = given && given->is_object() ? *given : Value::object();
-    if (params.obj.empty()) {
-      params.set("type", Value::string("object"));
-      params.set("properties", Value::object());
-    }
-    Value content = Value::object();
-    content.set("type", Value::string("json_schema"));
-    content.set("json_schema", std::move(params));
-    content.set("style", Value::string("qwen_xml"));
-    Value tag = Value::object();
-    tag.set("type", Value::string("tag"));
-    tag.set("begin", Value::string("<tool_call>\n<function=" + *name + ">\n"));
-    tag.set("content", std::move(content));
-    tag.set("end", Value::string("\n</function>\n</tool_call>"));
-    tags.push(std::move(tag));
-  }
-  if (tags.arr.empty()) return Value();
-  Value trig = Value::array(), ex = Value::array();
-  trig.push(Value::string("<tool_call>\n<function="));
-  ex.push(Value::string("<think>"));
-  ex.push(Value::string("</think>"));
-  Value fmt = Value::object();
-  fmt.set("type", Value::string("triggered_tags"));
-  fmt.set("triggers", std::move(trig));
-  fmt.set("tags", std::move(tags));
-  fmt.set("excludes", std::move(ex));
-  fmt.set("stop_after_first", Value::boolean(!parallel_calls));
-  Value out = Value::object();
-  out.set("type", Value::string("structural_tag"));
-  out.set("format", std::move(fmt));
-  return out;
-}
-
 }  // namespace detail
 
 namespace {
@@ -820,6 +776,7 @@ struct Server::Impl final : core::EventSink {
   // shared by schema text (and the token they start after), up to 64.
   std::shared_ptr<const text::ConstraintVocab> cvocab;
   std::unordered_map<std::string, std::shared_ptr<const core::ConstraintSpec>> specs;
+  std::unordered_map<std::string, std::string> failed_specs;  // key -> the compile's error (the same source fails the same way)
   int32_t think_end = -1;
   std::vector<int32_t> parser_markup;  // special tokens a chat output parser reads as text (Detokenizer::keep_special)
   int32_t im_start = -1;  // a chat prompt's last message header (<|im_start|>, flint: <|assistant|>) = the prefix cache's mark
@@ -877,6 +834,10 @@ struct Server::Impl final : core::EventSink {
                                                           std::string& err) {
     std::unique_lock<std::mutex> lk(spec_mu);
     if (const auto it = specs.find(key); it != specs.end()) return it->second;
+    if (const auto it = failed_specs.find(key); it != failed_specs.end()) {
+      err = it->second;
+      return nullptr;
+    }
     if (const auto it = compiling.find(key); it != compiling.end()) {
       const auto slot = it->second;
       spec_cv.wait(lk, [&] { return slot->done; });
@@ -903,6 +864,9 @@ struct Server::Impl final : core::EventSink {
     if (spec) {
       if (specs.size() >= 64) specs.clear();
       specs.emplace(std::move(key), spec);
+    } else if (e.find("bad_alloc") == std::string::npos) {  // out of memory may pass: compiled again next time
+      if (failed_specs.size() >= 64) failed_specs.clear();
+      failed_specs.emplace(std::move(key), e);
     }
     spec_cv.notify_all();
     if (!spec) err = e;
@@ -2533,8 +2497,7 @@ struct Server::Impl final : core::EventSink {
       opt.images = cfg.media != nullptr;
       Value noted;  // the messages with the constraint told (constraint_note)
       {
-        static const bool by_default = util::env_is_one("XEN_CONSTRAINT_IN_PROMPT");
-        bool tell = by_default;
+        bool tell = cfg.constraint_in_prompt;
         if (!read_bool(r, "constraint_in_prompt", tell, err)) return send_error(err);
         if (tell)
           if (const std::string note = detail::constraint_note(constraint_schema, constrained, raw_choice, xg.on, static_cast<int>(xg.kind), xg.source); !note.empty()) {
@@ -2674,15 +2637,7 @@ struct Server::Impl final : core::EventSink {
       if (tools_on && (choice_mode == "function" || choice_mode == "required")) {
         if (constrained)
           return send_error({400, "tool_choice \"" + choice_mode + "\" cannot be combined with response_format / guided decoding", "BadRequestError", "tool_choice"});
-        auto params_of = [](const Value& t) {
-          const Value* f = t.get_object("function");
-          const Value* ps = f ? f->get("parameters") : nullptr;
-          if (ps && ps->is_object()) return *ps;
-          Value o = Value::object();
-          o.set("type", Value::string("object"));
-          o.set("properties", Value::object());
-          return o;
-        };
+        const auto params_of = text::tool_arguments_schema;
         if (choice_mode == "function") {
           forced = 1;
           forced_name = choice_name;
@@ -2727,15 +2682,13 @@ struct Server::Impl final : core::EventSink {
         }
         constrained = true;
         raw_choice = false;
-      } else if (tools_on && (choice_mode.empty() || choice_mode == "auto") && !constrained && !xg.on && chat_fmt->qwen_xml_tools() &&
-                 text::xgrammar_available()) {
+      } else if (tools_on && (choice_mode.empty() || choice_mode == "auto") && !constrained && !xg.on && text::xgrammar_available()) {
         // tool_choice auto (XEN_TOOL_GRAMMAR, or the request's tool_grammar): a call the model starts is one of the
-        // offered tools with its parameters' names and types (detail::tool_grammar_tag); text and reasoning stay free
-        static const bool by_default = util::env_is_one("XEN_TOOL_GRAMMAR");
-        bool want = by_default;
+        // offered tools with its parameters' names and types (ChatFormat::tool_call_grammar); text and reasoning stay free
+        bool want = cfg.tool_grammar;
         if (!read_bool(r, "tool_grammar", want, err)) return send_error(err);
         if (want)
-          if (const Value tag = detail::tool_grammar_tag(*tools, parallel_calls); tag.is_object()) {
+          if (const Value tag = chat_fmt->tool_call_grammar(*tools, parallel_calls); tag.is_object()) {
             xg.on = true;
             xg.kind = text::XgrammarKind::structural_tag;
             xg.source = json::dump(tag);

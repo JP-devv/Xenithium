@@ -360,9 +360,8 @@ bool BatchEngine::jump_forward(Req &r) {
     for (int j = 1; j <= n; ++j)
       if (r.tree[static_cast<size_t>(j)] < 0 || r.tree[static_cast<size_t>(j)] >= j) return false;
   }
-  constexpr int kC = 16;  // candidates per draft position (StepModel::draft_cands)
-  const std::vector<int32_t> &cv = m_.draft_cands(r.slot);
-  const int cpos = cfg_.grammar_draft_pick ? static_cast<int>(cv.size()) / kC : 0;
+  const DraftCands cv = m_.draft_cands(r.slot);
+  const int kC = cv.width, cpos = cfg_.grammar_draft_pick ? cv.positions() : 0;
   int rejected = 0, picked = 0;
   bool jf = false;
   // XEN_GRAMMAR_DRAFT_LOG: the first ruled-out draft of a chain (a tree: its first draft), its candidates and which
@@ -373,10 +372,10 @@ bool BatchEngine::jump_forward(Req &r) {
     x.pos = pos;
     x.draft = r.drafts[static_cast<size_t>(pos)];
     x.tree = tree;
-    if (cv.size() >= static_cast<size_t>(pos + 1) * kC) {
+    if (pos < cv.positions()) {
       x.have = true;
-      for (int q = 0; q < kC; ++q) {
-        x.cand[q] = cv[static_cast<size_t>(pos) * kC + static_cast<size_t>(q)];
+      for (int q = 0; q < std::min<int>(kC, static_cast<int>(std::size(x.cand))); ++q) {
+        x.cand[q] = cv.ids[static_cast<size_t>(pos) * kC + static_cast<size_t>(q)];
         if (mask_allows(mk, x.cand[q])) x.allowed |= static_cast<uint16_t>(1u << q);
       }
     }
@@ -397,7 +396,7 @@ bool BatchEngine::jump_forward(Req &r) {
       }
       bool got = false;
       for (int q = 0; i < cpos && q < kC && !got; ++q) {
-        const int32_t x = cv[static_cast<size_t>(i) * kC + static_cast<size_t>(q)];
+        const int32_t x = cv.ids[static_cast<size_t>(i) * kC + static_cast<size_t>(q)];
         got = x >= 0 && x != t && c.try_accept(x);
         if (got) r.drafts[static_cast<size_t>(i)] = x;
       }
@@ -466,7 +465,7 @@ bool BatchEngine::jump_forward(Req &r) {
     } else {  // no node left: a chain of the drafter's best candidates
       r.tree.clear();
       r.drafts.clear();
-      for (int i = 0; i < std::min(n, cpos); ++i) r.drafts.push_back(cv[static_cast<size_t>(i) * kC]);
+      for (int i = 0; i < std::min(n, cpos); ++i) r.drafts.push_back(cv.ids[static_cast<size_t>(i) * kC]);
       if (auto c = r.constraint->clone()) walk(*c, n);
     }
   }
@@ -483,6 +482,12 @@ bool BatchEngine::jump_forward(Req &r) {
   return jf;
 }
 
+
+// A constrained request past its wait (a thinking chat's </think>) when picks or the draft log read the candidates. A
+// request whose reasoning ends inside this step gets them from the next pass on (a step without them trims instead).
+bool BatchEngine::wants_draft_cands(const Req &r) const {
+  return r.constraint && r.constraint->waiting_for() < 0 && (cfg_.grammar_draft_pick || draft_log_);
+}
 
 bool BatchEngine::is_stop(const Req &r, int32_t tok) const {
   const auto &st = r.params.stop_token_ids;
@@ -1189,6 +1194,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     const Req &r = *active_[dec[static_cast<size_t>(k)]];
     const auto dn = r.sampler ? r.sampler->draft_noise() : Sampler::DraftNoise{};
     m_.draft_sampling(r.slot, dn.key, dn.pos, dn.inv_t);
+    m_.want_draft_cands(r.slot, wants_draft_cands(r));
   }
   {  // the going requests' tokens go to the client here, before the drafter pass below
     std::vector<Event> now;
@@ -2791,6 +2797,7 @@ void BatchEngine::loop() {
             for (const auto &q : active_) dec_n += q->prefilled == q->prompt.size();
             const auto dn = r.sampler ? r.sampler->draft_noise() : Sampler::DraftNoise{};
             m_.draft_sampling(r.slot, dn.key, dn.pos, dn.inv_t);
+            m_.want_draft_cands(r.slot, wants_draft_cands(r));
             r.drafts = m_.first_drafts(r.slot, pk[0].tok, m_.draft_depth(std::max(1, dec_n)), std::max(1, dec_n));
             r.tree = m_.draft_parents(r.slot);
             r.conf = cfg_.conf_rows && r.tree.empty() && !r.drafts.empty() ? m_.draft_probs(r.slot) : std::vector<float>{};
