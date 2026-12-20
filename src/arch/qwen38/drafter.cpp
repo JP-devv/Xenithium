@@ -1127,6 +1127,7 @@ void Model::draft_pass1(const int32_t *next, int rows, bool kv_only) {
     for (size_t j = 0; j < pr.size(); ++j) sr.v[j] = static_cast<int16_t>(pr[j]);
     const size_t wn = static_cast<size_t>(hs_.shape.width()) / 2, hn = static_cast<size_t>(cfg_.hidden) / 2;
     std::vector<std::pair<int, int64_t>> bsegs;
+    bsegs.reserve(pr.size());
     for (int r : pr) bsegs.push_back(M.p1_row(r));
     for (int c = 0; c < nc_; ++c) {
       Mtp::Card &X = M.cards[static_cast<size_t>(c)];
@@ -1149,7 +1150,7 @@ void Model::draft_pass1(const int32_t *next, int rows, bool kv_only) {
     M.mode = Mtp::kBack;
     mtp_pass(0, static_cast<int>(pr.size()), p1_hidden, p1_ids, bsegs, 1, false, true);
     M.mode = 0;
-    M.back_rows = pr;
+    M.back_rows = std::move(pr);
   } else {
     mtp_pass(0, rows, p1_hidden, p1_ids, segs, batch_code_, kv_only);
   }

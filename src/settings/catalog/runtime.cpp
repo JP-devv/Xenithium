@@ -9,6 +9,7 @@ namespace {
 
 constexpr Choice kLogIntervalNames[] = {{"0", "off"}};
 constexpr Choice kWarmStreamsChoices[] = {{"", "auto (on with four and five cards)"}, {"1", "on"}, {"0", "off"}};
+constexpr Choice kNoDumpChoices[] = {{"", "at its exit (the default)"}, {"1", "from its start"}, {"0", "never"}};
 constexpr Choice kDecPfNames[] = {{"", "auto (6 on four and five cards, 0 below)"}};
 
 constexpr Setting kEntries[] = {
@@ -56,6 +57,21 @@ constexpr Setting kEntries[] = {
          "environment is kept.\n"
          "\n"
          "Gives: + generation speed: a recorded step is several hundred such launches a card.\n"
+         "Output: identical."},
+    {.key = "XEN_NO_DUMP", .label = "Hide the server from GPU monitors", .group = Group::runtime, .kind = Kind::choice,
+     .bounds = {.choices = kNoDumpChoices, .empty_ok = true}, .delivery = Delivery::environment,
+     .brief = "When the server process stops being dumpable (`prctl(PR_SET_DUMPABLE, 0)`). From then on other processes of the same user cannot "
+         "read its `/proc/PID/fdinfo`, `fd` and `io`, so GPU monitors run by that user (nvtop, intel_gpu_top) show nothing for it. A guard for "
+         "hosts whose `xe` kernel driver stalls when a monitor reads a server's GPU memory statistics while the server exits and frees its VRAM "
+         "(seen once, on kernel 7.0.14 with five cards: the host stopped answering until a restart). A monitor run as root still reads them.\n"
+         "\n"
+         "Empty  from the start of the server's own exit (a stop once it serves, a refused load), 0.2 s before it frees anything: the default\n"
+         "`1`  from the start of the process: also covers a server that is killed or that crashes\n"
+         "`0`  never\n"
+         "\n"
+         "Takes (1): - the server's per-process figures in this user's GPU monitors, core files, attaching a debugger or profiler as this user, "
+         "the load bar of the launcher's console; with an admin token set, the console calls the server without it (it cannot see that the "
+         "server holds the port).\n"
          "Output: identical."},
     {.key = "XEN_L0_CMDBUF_KB", .label = "Driver: command buffer size", .group = Group::runtime, .kind = Kind::integer, .bounds = {.lo = 0, .empty_ok = true},
      .unit = "KiB", .delivery = Delivery::environment,

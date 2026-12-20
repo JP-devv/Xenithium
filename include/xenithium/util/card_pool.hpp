@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <exception>
 #include <thread>
+#include <utility>
 #include <type_traits>
 #include <vector>
 
@@ -60,7 +61,7 @@ class CardPool {
     }
     for (auto &e : err_)
       if (e) {
-        std::exception_ptr x = e;
+        const std::exception_ptr x = std::move(e);  // (the slots are cleared for the next call before it is rethrown)
         for (auto &f : err_) f = nullptr;
         std::rethrow_exception(x);
       }

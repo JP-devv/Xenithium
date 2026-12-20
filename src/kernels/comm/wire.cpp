@@ -333,20 +333,24 @@ sycl::event to_bf16(sycl::queue &q, const float *part, bf16 *st, int lo, int hi,
 float *half_peak(sycl::queue &q, int card) {
   static const bool on = util::env_flag("XEN_PF_WIRE_STATS");
   if (!on || card < 0 || card >= kCardsMax) return nullptr;
-  static float *w[kCardsMax] = {};
+  static std::atomic<float *> w[kCardsMax] = {};  // (each card's word is made by its own submit thread, read by all)
   static std::atomic<uint64_t> calls{0};
-  if (!w[card]) {
-    float *p = sycl::malloc_host<float>(16, q);
-    p[0] = 0.f;
-    w[card] = p;
+  float *mine = w[card].load();
+  if (!mine) {
+    mine = sycl::malloc_host<float>(16, q);
+    mine[0] = 0.f;
+    w[card].store(mine);
   }
   if ((calls.fetch_add(1) & 4095) == 4095) {
     std::string line;
-    for (int c = 0; c < kCardsMax; ++c) line += (c ? " / " : "") + (w[c] ? std::to_string(w[c][0]) : std::string("-"));
+    for (int c = 0; c < kCardsMax; ++c) {
+      const float *p = w[c].load();
+      line += (c ? " / " : "") + (p ? std::to_string(p[0]) : std::string("-"));
+    }
     std::fprintf(stderr, "wire-stats: largest |partial| on the half wire so far, by card: %s (finite up to %.0f)\n", line.c_str(),
                  static_cast<double>(split::kHalfWireMax / split::kHalfWireScale));
   }
-  return w[card];
+  return mine;
 }
 // to_bf16 for the half encoding (PairSplit::half): rows [lo, hi) of part as halves of the scaled, clamped value
 // (split::to_half_wire) into the same rows of st (halves in the stage's 16-bit elements).

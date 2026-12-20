@@ -127,6 +127,17 @@ Memory:
   and the logits inboxes.
 - Prompt scratch sized by a launch's rows (`XEN_PF_HC_FULL`, `XEN_PF_ROWS_WIRE_FULL` restore the old sizes).
 
+Every model:
+
+- A refused load ends cleanly. The server ends an uncaught load error without unwinding, and the GPU driver keeps a
+  card's copy engine running for a few seconds after the last upload, so the kernel was left a running context to
+  reset: a page fault and `Engine reset: engine_class=bcs` per card in its log, on the upstream build too. Such a load
+  now ends as a normal exit once the cards' queues are idle (`Fabric::drain_all`), 0.3 s after its message. 1-4 resets
+  a refused load before, none after, at five, four and two cards.
+- A server leaves the view of GPU monitors where its own exit begins (`XEN_NO_DUMP`, see "Rules"): the guard against
+  a kernel stall that froze this host once.
+- The start log names the driver settings the server applied.
+
 Off by default and the operator's call: `XEN_TWO_DEEP=1` drafts to the full depth at two streams (about +13% there).
 
 ## The switches
@@ -166,6 +177,7 @@ a rounding, can differ. "Numerics" means the values change in their last bits.
 | `XEN_PF_THREADS` (hidden) | on | four, five cards | `0` | same output |
 | `XEN_PF_STATE_LIGHT`, `XEN_PF_EMBED_OWN`, `XEN_PF_EARLY_DRAFT` (hidden) | on | prompt calls by owner rows | `0` | same output |
 | `XEN_PF_HC_FULL`, `XEN_PF_ROWS_WIRE_FULL` (hidden) | off | qwen38 | `1`: scratch for a whole chunk | same output |
+| `XEN_NO_DUMP` | at the exit | every model | `0`: never hidden; `1`: hidden from the start | same output |
 
 Diagnostics (hidden, off): `XEN_STEP_TRACE`, `XEN_STEP_HOST`, `XEN_STEP_DRAIN`, `XEN_DRAFT_TIME`, `XEN_GRAPH_LOG`,
 `XEN_VRAM_TRACE`, `XEN_PF_WALL`, `XEN_PF_PHASES`, `XEN_PF_WIRE_STATS`, `XEN_MTP_PF_SUM`.
@@ -200,12 +212,34 @@ The two driver settings, on against off, on the models that are not Flash-Next: 
 against 394 / 790 / 1,275 and the dense 27B 168 / 455 against 170 / 453, with the same hash in each of 70 compared
 cases on both. They stay on for every model.
 
+Small hosts: the server pinned to a few logical CPUs of the same machine (`taskset`), the shipped presets, tokens/s
+at 1 / 4 / 16 streams:
+
+| Setup | This build | Upstream build | Difference | This build, all 24 CPUs |
+|---|---|---|---|---|
+| Two B70, 4 logical CPUs (two cores) | 104 / 191 / 265 | 82 / 163 / 223 | +27 / +17 / +19% | 159 / 246 / 330 |
+| Four B70, 8 logical CPUs (four cores) | 282 / 608 / 1,090 | 251 / 564 / 998 | +12 / +8 / +9% | 283 / 601 / 1,100 |
+| Five B70, 8 logical CPUs (four cores) | 310 / 664 / 1,201 | | | 311 / 663 / 1,197 |
+| Two B70, 4 efficiency cores | 163 / 243 / - | | | 159 / 246 / 330 |
+
+Four cores carry four or five cards at full speed. Two cores cost two cards a third of their speed, on the upstream
+build more. The needle and sampling checks pass on each of these servers.
+
+What this does not show. Every run here is on Arc Pro B70 cards behind one switch, with one kernel (7.0.14), one
+compute runtime (26.35) and oneAPI 2026.2. A smaller card is emulated in its Xe cores and its memory, not in its
+memory bandwidth, its link or its timing, and nobody has run this branch on a real B60, B65 or B50. What speaks for
+them: the waits between the cards are bounded by the cards' clocks and not by iteration counts, the added host code
+takes a card's cores and memory from the device and its plan, and the tuning constants that were measured on B70s
+(the L2 prefetch amounts, the k splits of the fifths, the one-hop sum's row limit) are switches. To check a setup of
+your own, start the server and run `scripts/server-checks.py --url ... all`, then `soak` (see "Checks").
+
 What reaches those setups, and how to take it back:
 
 - **Every model, every card count:** the two driver settings (`XEN_L0_POSTSYNC_SKIP=0`, `XEN_L0_CMDBUF_KB=0` restore
   the driver's defaults; a value of those driver keys already in the environment is kept), the sampling candidates'
-  path (no switch; the `sampling` check compares it with whole rows), and with more than one card the poll fence's
-  scope (the build option above).
+  path (no switch; the `sampling` check compares it with whole rows), the exit guard (`XEN_NO_DUMP=0`: never; it
+  costs a stop 0.2 s), a refused load's normal exit (no switch), and with more than one card the poll fence's scope
+  (the build option above).
 - **qwen38 on any card count:** `XEN_QSA_PREP_REG`, the MTP drafter's `XEN_MTP_NORM_REG`, `XEN_MTP_BACK_ROWS`,
   `XEN_CHAIN_AHEAD` and `XEN_MTP_FH_ROWS`, parallel graph finalizes, and the prompt scratch sized by a launch's rows
   (less scratch, so more KV or more hot experts: see the plan column).
@@ -365,15 +399,26 @@ Items 3 and 4 under "The fifth card", and 16K-chunk scratch sizing (prefill item
 - Never set the driver keys `DisableIndirectAccess=1`, `ForceSystemMemoryPlacement=1024`,
   `DisablePipeControlPrecedingPostSyncCommand=1` or `EnablePassInlineData=0`: device loss or engine resets.
 - Do not build the kernels library while a server runs.
-- A load that is refused after its uploads began (the cold experts' host-memory check, for one) exits with copies in
-  flight, and the kernel logs a reset of the copy engine (`Engine reset: engine_class=bcs`) for one or more cards. The
-  upstream build does the same and the cards are fine afterwards. A refused option (the list under "The setup") is
-  refused before any upload and leaves no trace. Worth a drain of the copy queues before such a load unwinds.
+- A process that ends with `_Exit` within a few seconds of its last upload leaves the kernel a copy engine to reset
+  (`Engine reset: engine_class=bcs` after a page fault, per card): the driver's submission thread for that engine is
+  still running, although every queue is idle. A normal `exit` lets the driver stop it. This is what a refused load
+  did (the cold experts' host-memory check, for one) until the server ended it with `exit`; a server killed in the
+  middle of a load still does it. The cards are fine afterwards.
 - Kernel 7.0.14 / xe: a process that reads DRM fdinfo (nvtop, intel_gpu_top) while a server with large VRAM use exits
   can stall the whole host (an RCU stall in `xe_drm_client_fdinfo` -> `show_meminfo` -> `ttm_bo_release`; ssh stops
-  answering and only a restart helps). It happened once here. Test servers were then started not dumpable
-  (`prctl(PR_SET_DUMPABLE, 0)` from an `LD_PRELOAD` shim), which hides their fdinfo from other processes of the same
-  user; the monitor shows nothing for them. Worth a `--no-dump` server flag or a kernel fix.
+  answering and only a restart helps). It happened once here. A server now stops being dumpable
+  (`prctl(PR_SET_DUMPABLE, 0)`) where its own exit begins, 0.2 s before it frees anything: from then on other
+  processes of the same user cannot open its `/proc/PID/fdinfo`. Measured on five cards: listed until the SIGTERM,
+  denied 10 ms after it and for the 7.5 s the teardown takes; a refused load the same. `XEN_NO_DUMP=1` hides the
+  server from its start, which also covers one that is killed or crashes and costs the monitors' view, core files and
+  the load bar of the launcher's console; `0` never hides it. The stall cannot be provoked on purpose, so what the
+  guard does to it is reasoned and not measured; every test server here ran hidden from its start (several hundred
+  starts and stops, no stall). The kernel bug itself is not fixed, and a monitor run as root still reads everything.
+- The server's host memory grows under load to a plateau, and that is glibc: its per-thread arenas keep the
+  high-water marks of the requests' transient buffers. Five cards go from 8.1 to 16.2 GiB in the first 35 minutes of
+  16 clients and stay there (in five minutes: 68 new arena mappings holding 5.4 GiB, the main heap unchanged). Not
+  the recorded graphs (their cap is reached in the first 30 s), not the prefix cache (the same curve with it off),
+  and the upstream build does the same.
 - A prompt call's sums must give a row the same bits whatever the call's size (the prefix cache and prompts read in
   parts depend on it). Whoever changes a sum's rounding changes it on the split sum and on the mailbox sum, and
   checks the whole-call path with `XEN_PF_PROFILE=1` (it is the only everyday way into the 128+ rows whole call).
@@ -405,6 +450,7 @@ scripts/server-checks.py --url ... --against a.json needles cache sampling paths
 | `sampling` | seeded sampled requests, plain and with a zero `logit_bias` | the candidate tiles and the whole rows sample different text |
 | `paths` | 16 greedy replies to prompts of 80-530 tokens | (hashes only) |
 | `logprobs` | the first token's top-5 log-probabilities of those prompts, three passes | a pass does not repeat the first |
+| `soak` (by name, not in `all`) | 16 clients for 10 minutes (`--soak-streams`, `--soak-seconds`): short and long prompts, greedy and sampled, second turns on a cached prefix, a fifth dropped by the client before or inside the reply, needles among them | a request ends in an error, a client hangs, a needle is missed under load and found when asked alone, no answer after the load |
 
 `--save` writes every case's hash and `--against` compares with a saved run: two servers of one build with
 `XEN_ADAPTIVE_DEPTH=0` that compute the same bits give the same hashes, which is how "same output" in the switch
@@ -414,14 +460,33 @@ What ran on this branch's head (oneAPI DPC++ 2026.2.0, compute runtime 26.35.397
 
 - **Gates:** host 40/40 and GPU 23/23 (`ctest -L host`, `-L gpu`). Five-card cases: `wire` (the sums of fp32, bf16
   and half operands against the host's `((p0 + p1) + p4) + (p2 + p3)`, the silent fifth card, the rows sums, the owner
-  sums and shares), `moe` (a short call's expert sum rounds as a long call's), `qwen38-vram` (the plan's five-card
-  rules), `settings` (the five-card refusals). The compiler's `-Wall -Wextra` is clean on every changed file.
-- **Settings:** `scripts/launch.sh --check` on the one-, two-, four- and five-card presets (224 settings, no problem
+  sums and shares, the queues' drain), `moe` (a short call's expert sum rounds as a long call's), `qwen38-vram` (the
+  plan's five-card rules), `settings` (the five-card refusals). The compiler's `-Wall -Wextra` is clean on every
+  changed file.
+- **Static analysis:** clang-tidy's bugprone, performance and analyzer checks over the 49 changed translation units
+  give 108 findings on lines this branch added, none of them a defect: 95 are the signed-shift and pass-by-value
+  notes that upstream's own lines carry 340 of, one is an analyzer false positive (a loop over a span that is empty
+  when its pointer is null), and the host-side ones worth a line were tidied.
+- **Settings:** `scripts/launch.sh --check` on the one-, two-, four- and five-card presets (225 settings, no problem
   each), `xenithium-settings docs --check` and `snapshot --check`.
+- **Random settings:** 600 settings files drawn from the catalog over the presets at one, two, four and five cards (a
+  third as smaller cards): 431 end as a memory plan and 169 as a refusal with its message, none as a crash or another
+  exit code. Twelve of the accepted ones were loaded at two, four and five cards: each passes the needle and sampling
+  checks. A refusal comes from the server; the launcher's own check sees about one in eight of them beforehand.
+- **Load with clients that go away** (`soak`): five cards for 45 minutes (11,798 replies, 2,502 requests dropped or
+  abandoned by the client) and for 20, with 24 clients on the 16 slots and with the prefix cache off; four cards
+  (2,380 replies in 10 minutes) and two cards. No request error, no error in a server log, no kernel event; the
+  needle, cache and sampling checks pass on each server afterwards. Every needle missed under load was missed alone
+  too (the model declines some of those prompts). The same eight minutes on four cards: 1,771 replies against the
+  upstream build's 1,602.
+- **Exits:** a load refused for host memory at five, four and two cards and two refused options end with exit code 1
+  or 2 and their message, with nothing in the kernel log. A stop, a refused load and the three values of
+  `XEN_NO_DUMP` hide the server when the switch says.
 - **The bench profile on five cards:** every check of `server-checks.py all` passes (needles 18/18 and 64/64, cache
   6/6, sampling 8/8, 0 of 32 logprobs differ). A second server repeats every hash. With the 17 same-output switches
   off the 70 hashed cases are equal; with the numerics switches off every check passes with the same needle answers.
-  **On four cards:** every check passes, and the same-output switches off give equal hashes.
+  **On four cards:** every check passes, and the same-output switches off give equal hashes. The build with the
+  exit guard repeats all 144 hashes of the build before it, at five cards and at four.
 - **The shipped presets** at one, two, four and five cards, Qwen4-35B-A3B and the dense 27B, each beside the upstream
   build, and the emulated smaller cards (the table under "Other card counts, other cards, other models").
 - **Five-card variants,** needles 18/18 on each: W4A16 prompt experts, graphs off, the fp32 prompt wire, 32 slots, no

@@ -56,7 +56,7 @@ void HeadCands::queue(const std::vector<const float *> &logits, int rows, int T)
   queued_ = false;
   // Each card's selection; its gather stores the values and the tiles' ids straight into the pinned host buffers (card
   // c's rows at [c][rows_][tiles]), so nothing is copied back: a copy to host memory waits for its queue to drain.
-  const size_t TM = static_cast<size_t>(k::kHeadTilesMax * k::head_select_parts(vpc_)), R = static_cast<size_t>(rows_);
+  const size_t TM = static_cast<size_t>(k::kHeadTilesMax) * static_cast<size_t>(k::head_select_parts(vpc_)), R = static_cast<size_t>(rows_);
   q_ev_.assign(C, sycl::event{});
   for (size_t c = 0; c < C; ++c)
     q_ev_[c] = k::head_cand_tiles(fab_.compute(c), logits[c], vpc_, rows, vpc_, T, scratch_[c], tiles_[c], host_vals_ + c * R * TM * 16, nullptr,

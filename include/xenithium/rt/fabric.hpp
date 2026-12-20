@@ -8,6 +8,7 @@
 #include <sycl/sycl.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <memory>
 #include <span>
@@ -23,6 +24,13 @@ class Fabric {
   // profiling: the compute queues record event timestamps (probes and tests read them). Servers pass false unless a
   // profile is requested: every submit to a profiling queue costs extra host time.
   Fabric(const l0::Loader &loader, std::vector<size_t> ranks, bool profiling = true);
+  ~Fabric();
+  // Waits, at most `limit`, for what the compute and copy queues of every live Fabric still run; true if they all
+  // finished. For a process about to exit without unwinding (the server ends an uncaught load error with _Exit): a
+  // card left with a running copy has its copy engine reset by the kernel when the process goes (xe logs
+  // "Engine reset: engine_class=bcs"). The waits run on a helper thread, because a queue's own wait has no limit and a
+  // lost device may never answer.
+  static bool drain_all(std::chrono::milliseconds limit);
   bool profiling() const { return profiling_; }
   // the property list of a compute queue (in order, plus profiling when on); side queues of a model take the same
   static sycl::property_list queue_props(bool profiling);

@@ -6,15 +6,19 @@
 // model dir supplies the weights, tokenizer.json, the chat template and generation_config.json (sampling defaults and
 // EOS ids).
 #include <execinfo.h>
+#include <sys/prctl.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <ctime>
 #include <exception>
 #include <fstream>
 #include <memory>
@@ -33,6 +37,7 @@
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/config.hpp"
 #include "xenithium/model/weights_id.hpp"
+#include "xenithium/rt/fabric.hpp"
 #include "xenithium/serve/backend.hpp"
 #include "xenithium/server/server.hpp"
 #include "xenithium/text/chat.hpp"
@@ -246,6 +251,26 @@ void plan_report(xenithium::server::Config &cfg, const memory::Plan &plan) {
 
 }  // namespace
 
+// The terminate handler's view of the start (main): the main thread, and whether the model is open (until then an
+// uncaught error is a refused load).
+static std::thread::id g_main_thread;
+static std::atomic<bool> g_load_done{false};
+
+// XEN_NO_DUMP empty (the default): the process stops being dumpable where its own exit begins, before it frees its
+// VRAM. GPU monitors of the same user (nvtop, intel_gpu_top) can then no longer open its /proc/PID/fdinfo, and the
+// pause lets a read that was already in the kernel finish (one fdinfo file: milliseconds). The guard against an xe
+// kernel driver stall: a monitor that reads a server's DRM fdinfo (its GPU memory statistics) while the server exits
+// and frees tens of GiB of VRAM stalled a host here once until a restart (RCU stall in xe_drm_client_fdinfo ->
+// show_meminfo -> ttm_bo_release, kernel 7.0.14). Not for a server that is killed or crashes: XEN_NO_DUMP=1 is.
+// Async-signal-safe calls only (prctl, nanosleep).
+static std::atomic<bool> g_hide_at_exit{false};
+static void hide_for_exit() {
+  if (!g_hide_at_exit.load()) return;
+  prctl(PR_SET_DUMPABLE, 0);
+  const timespec pause{0, 200'000'000};
+  nanosleep(&pause, nullptr);
+}
+
 int server_main(int argc, char **argv) {
   serve::Options o;
   std::vector<std::string> command_line;
@@ -261,9 +286,11 @@ int server_main(int argc, char **argv) {
   // hold ~1.2 MiB of VRAM whatever it carried. With 64 KiB buffers (a drafter pass fits one, a step graph chains them)
   // the same graphs take about 40 % of that, measured with no change in step time: more graphs stay recorded in the
   // room the KV pool leaves. Set before any device is opened. XEN_L0_CMDBUF_KB=0: the driver's default.
+  std::string driver_keys;  // the driver settings this start applied, for its log
   if (const int kb = xenithium::util::env_int_or("XEN_L0_CMDBUF_KB", 64); kb > 0 && !xenithium::util::env_set("OverrideCmdListCmdBufferSizeInKb")) {
     setenv("NEOReadDebugKeys", "1", 0);
     setenv("OverrideCmdListCmdBufferSizeInKb", std::to_string(kb).c_str(), 1);
+    driver_keys += "OverrideCmdListCmdBufferSizeInKb=" + std::to_string(kb) + " (XEN_L0_CMDBUF_KB)";
   }
   // The driver's post-sync write per kernel launch (compute-runtime's EnableWalkerPostSyncSkip): with it a launch that
   // signals no event programs none. A recorded step is ~780 such launches a card: on qwen38 with five cards a 4-row
@@ -272,6 +299,21 @@ int server_main(int argc, char **argv) {
   if (xenithium::util::env_int_or("XEN_L0_POSTSYNC_SKIP", 1) > 0 && !xenithium::util::env_set("EnableWalkerPostSyncSkip")) {
     setenv("NEOReadDebugKeys", "1", 0);
     setenv("EnableWalkerPostSyncSkip", "1", 1);
+    driver_keys += std::string(driver_keys.empty() ? "" : ", ") + "EnableWalkerPostSyncSkip=1 (XEN_L0_POSTSYNC_SKIP)";
+  }
+  // XEN_NO_DUMP: when the process stops being dumpable, which hides its /proc/PID/fdinfo, fd and io from other
+  // processes of the same user (hide_for_exit above has the reason). Empty: where its own exit begins; 1: from here on,
+  // which also covers a server that is killed or crashes; 0: never.
+  const std::string no_dump_text(xenithium::util::env_text("XEN_NO_DUMP").value_or(""));
+  if (!no_dump_text.empty() && no_dump_text != "1" && no_dump_text != "0") {
+    std::fprintf(stderr, "server: XEN_NO_DUMP %s: empty (not dumpable from the start of the exit), 1 (from the start) or 0 (never)\n", no_dump_text.c_str());
+    return 2;
+  }
+  const bool no_dump = no_dump_text == "1";
+  g_hide_at_exit.store(no_dump_text.empty());
+  if (no_dump && prctl(PR_SET_DUMPABLE, 0) != 0) {
+    std::fprintf(stderr, "server: XEN_NO_DUMP: prctl(PR_SET_DUMPABLE, 0) failed (%s)\n", std::strerror(errno));
+    return 1;
   }
   core::AdmissionConfig adm;
   core::parse_queue_policy(o.queue_policy, adm.policy);  // one of the catalog's choices (checked at parse)
@@ -294,6 +336,8 @@ int server_main(int argc, char **argv) {
     }
   }
 
+  if (!driver_keys.empty()) std::fprintf(stderr, "server: GPU driver settings applied: %s; 0 turns one off\n", driver_keys.c_str());
+  if (no_dump) std::fprintf(stderr, "server: not dumpable (XEN_NO_DUMP 1): this user's GPU monitors do not see the process, and it writes no core file\n");
   text::Tokenizer tok;
   std::string err;
   if (!tok.load(o.model_dir, err)) {
@@ -370,6 +414,7 @@ int server_main(int argc, char **argv) {
     backend->start(*be, tok, o.warmup);
     engine = std::move(be);
   }
+  g_load_done.store(true);
 
   xenithium::server::Config scfg;
   scfg.host = o.host;
@@ -422,6 +467,7 @@ int server_main(int argc, char **argv) {
   std::fprintf(stderr, "server: %s on http://%s:%d (model %s, max_model_len %d)%s\n", o.stub ? "stub engine" : "serving", o.host.c_str(), server.port(),
                o.served_name.c_str(), engine->model().max_model_len, chat ? "" : "; no chat format for this arch");
   server.run();
+  hide_for_exit();  // before anything is freed
   g_server = nullptr;  // qwen38-27b: a second SIGINT during shutdown hit the destroyed server (segfault after "stopped")
   engine->stop();
   std::fprintf(stderr, "server: stopped\n");
@@ -432,6 +478,7 @@ int server_main(int argc, char **argv) {
 // on a directory without lm_head.qweight) ends the server with its message and exit 1, without an abort's core dump. No
 // unwinding: catching it in main hung in the destructors of the half-built devices and threads.
 int main(int argc, char **argv) {
+  g_main_thread = std::this_thread::get_id();
   for (char **e = environ; e && *e; ++e)  // the settings bridge's guard is no setting of the launch
     if (const std::string_view kv = *e; kv.starts_with("XEN_") && !kv.starts_with(std::string(xenithium::server_cli::kSettingsApplied) + "="))
       g_start_env.emplace_back(*e);
@@ -445,6 +492,20 @@ int main(int argc, char **argv) {
       } catch (...) {
         std::fprintf(stderr, "server: unknown exception\n");
       }
+    }
+    hide_for_exit();  // before the process and its VRAM go
+    // A refused load (an uncaught error on the main thread before the model is open) ends as a normal exit, still
+    // without unwinding: the GPU driver stops its submission threads in its own teardown. The driver keeps a card's
+    // copy engine running for a few seconds after the last upload, and ending the process with _Exit inside that
+    // window leaves the kernel a running context to reset (xe logs a page fault and "Engine reset: engine_class=bcs"
+    // per card; measured: 1-4 a refused load with _Exit, none with exit, none with _Exit after 8 idle seconds).
+    // Only when the cards answer and are idle, and with a limit, so that a refusal always ends.
+    if (!g_load_done.load() && std::this_thread::get_id() == g_main_thread && xenithium::Fabric::drain_all(std::chrono::seconds(5))) {
+      std::thread([] {
+        std::this_thread::sleep_for(std::chrono::seconds(10));
+        std::_Exit(1);
+      }).detach();
+      std::exit(1);
     }
     std::_Exit(1);
   });

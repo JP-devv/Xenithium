@@ -6,6 +6,7 @@
 // widths pair_cols picks, including a halved one), several calls back to back alternating the parity with new data each
 // call: out == the host's bf16(p0 + p1) (fp32 wire) or bf16(bf16(p0) + bf16(p1)) (bf16 wire) on both cards, no timeout.
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -835,6 +836,23 @@ int main() {
     k::pair_wire_init(q, kNMax, inbox[c]).wait();
     rinbox[c] = static_cast<uint32_t *>(f.alloc_mailbox(c, k::pair_rows_wire_words(kRowsMax, kNMax) * 4));
     k::pair_rows_wire_init(q, kRowsMax, kNMax, rinbox[c]).wait();
+  }
+  {  // Fabric::drain_all: what the copy and compute queues were given and nobody waited for is done when it returns
+    const size_t bytes = size_t(kRowsMax) * kNMax * 2;
+    for (int c = 0; c < 2; ++c) {
+      f.copy(c).fill(out[c], 0x5A, bytes, /*blocking=*/false);
+      f.compute(c).memset(part[c], 0x3C, bytes);
+    }
+    const bool idle = xenithium::Fabric::drain_all(std::chrono::seconds(60));
+    size_t bad = 0;
+    std::vector<uint8_t> h(bytes);
+    for (int c = 0; c < 2; ++c) {
+      f.compute(c).memcpy(h.data(), out[c], bytes).wait();
+      for (const uint8_t b : h) bad += b != 0x5A;
+      f.compute(c).memcpy(h.data(), part[c], bytes).wait();
+      for (const uint8_t b : h) bad += b != 0x3C;
+    }
+    expect(idle && bad == 0, "Fabric::drain_all: the queues' pending fills are done when it returns");
   }
   std::mt19937 rng(7);
   std::normal_distribution<float> nd(0.f, 1.f);
