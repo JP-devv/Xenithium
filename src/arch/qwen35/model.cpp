@@ -150,11 +150,9 @@ ModelOptions arch_options(ModelOptions o, bool llama, bool flint, bool muse) {
     o.prefill_w4_a8 = false;
   }
   if (muse) {
-    // group 16 at head_dim 128: the fa body handles only group 8's window / sinks, so the many-row
-    // prefill runs on the batch body (the KV cache still holds the sliding window / full-NoPE pattern).
-    o.prefill_attn = k::kGqaAttnBatch;
-    o.prefill_attn_qk = 0;  // int8 q.k is the fa body's only
-    o.prefill_attn_p_lo = true;
+    // group 16 at head_dim 128: the fa body takes the window / ring and the Muse gate (gqa_fa.cpp, fa_muse), so the
+    // many-row prefill runs on the fa body with the caller's prefill_attn numerics (the KV cache still holds the
+    // sliding window / full-NoPE pattern).
     o.prefill_defer = false;  // the sandwich norms the mixer/MLP sums in place, after the two-card sum
   }
   return o;

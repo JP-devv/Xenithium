@@ -1298,9 +1298,9 @@ GqaEvents gqa_rows(sycl::queue &q, const GqaShape &s, int m, const bf16 *x, cons
   const GqaScratch all{sc.y, sc.q, sc.part, sc.attn, sc.partial};
   e.prep = prep_kv(q, s, m, w, c, rope, SegW{pos4, 0, 0}, all);
   if (c.kmin) gqa_bounds_range(q, s, c, pos0, m);  // the chunk's pages' key bounds
-  const bool fl = s.head_dim == 128 && s.grp() == 8;  // arch flint: the fa body takes the window / ring / sinks
+  const bool fl = s.head_dim == 128 && (s.grp() == 8 || s.grp() == 16);  // arch flint (grp 8) / Muse (grp 16): the fa body takes the window / ring
   if (block && (s.window > 0 || w.sinks) && !(fl && attn == kGqaAttnFa))
-    throw std::invalid_argument("gqa_rows: a window / sinks run on the batch body (attention 0) or, at grp 8, the fa body (3)");
+    throw std::invalid_argument("gqa_rows: a window / sinks run on the batch body (attention 0) or, at grp 8 / 16, the fa body (3)");
   if (c.ring_pages > 0 && (s.window <= 0 || c.ring_pages < (s.window + m - 2) / kTile + 2))
     throw std::invalid_argument("gqa_rows: the KV ring must hold the window and the chunk (ring_pages >= (window + m - 2) / 64 + 2)");
   // page sets once the call's context passes the budget (under it every row block would keep all its

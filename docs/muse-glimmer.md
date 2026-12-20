@@ -102,12 +102,17 @@ DFlash 2 + vision enabled; 125 requests, 0 failures.
 
 | Metric | Result |
 |---|---:|
-| Single-stream decode (benchmark mix) | 210 tok/s |
-| Agentic mix | 205 tok/s |
-| Throughput at 1 / 4 / 8 streams | 158 / 352 / 485 tok/s |
-| Prefill at 2K / 8K / 32K | 1,736 / 1,045 / 625 tok/s |
-| Decode at 32K context | 88.5 tok/s |
-| Accepted tokens per speculative step | 3.88 |
+| Single-stream decode (benchmark mix) | 209 tok/s |
+| Agentic mix | 198 tok/s |
+| Throughput at 1 / 4 / 8 streams | 162 / 339 / 488 tok/s |
+| Prefill at 2K / 8K / 32K | 4,804 / 4,664 / 4,305 tok/s |
+| Decode at 32K context | 88.1 tok/s |
+| Accepted tokens per speculative step | 3.83 |
+
+The many-row prefill attention runs on the FA body (`gqa_fa.cpp`, `fa_muse`: group 16 at
+head_dim 128, the sliding window / ring and the Muse gate, int8 q·k on the int8 KV) — before
+that port the prefill used the batch body and read 1,736 / 1,045 / 625 tok/s at 2K / 8K / 32K
+(32K cold TTFT 49.6 s; now 7.2 s).
 
 Without the drafter, single-stream decode was 69–70 tok/s. Host gates `muse_glimmer`,
 `muse-math` and `muse-vision` pass.
