@@ -166,7 +166,7 @@ struct Config {
   // at the end of the last user message (detail::constraint_note), and tool_choice auto calls constrained to the offered
   // tools (ChatFormat::tool_call_grammar).
   bool constraint_in_prompt = true;
-  bool tool_grammar = true;
+  int tool_grammar = 1;  // 0 off, 1 syntax (a call is well-formed; any name and values), 2 strict (offered tools, their types)
   // Structured output: the logits row length the token masks cover (0 = the tokenizer's
   // ids) and the ids that may end a constrained document.
   int64_t vocab = 0;

@@ -167,7 +167,7 @@ struct Options {
   int pc_mark_last = 1;
   int pc_slot_reserve = 1;
   int constraint_in_prompt = 1;  // server::Config::constraint_in_prompt
-  int tool_grammar = 1;  // server::Config::tool_grammar
+  std::string tool_grammar = "syntax";  // server::Config::tool_grammar: off | syntax | strict
 
   // ---- image input ----
   int vision = 0;  // load the checkpoint's vision tower (qwen38); 0 = text only

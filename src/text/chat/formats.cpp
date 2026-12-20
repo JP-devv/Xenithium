@@ -52,9 +52,51 @@ void glm_turns(std::string text, std::vector<text::PromptSegment> &out) {
 // (<tool_call>\n<function=NAME>\n<parameter=K>\nV\n</parameter>...): once the model writes "<tool_call>\n<function="
 // the call is one of the offered tools' names, then that tool's parameters (qwen_xml: a string raw, anything else as
 // JSON) with their schema's names, types and required set. Reasoning markers stay outside it.
-Value qwen_xml_tool_grammar(const Value &tools, bool parallel_calls) {
+// The markup alone (XEN_TOOL_GRAMMAR syntax): "<function=" any name ">\n", then any number of "<parameter=" any name
+// ">\n" any text "\n</parameter>\n", then the call's end; the name and the values are the model's.
+Value qwen_xml_call_markup() {
+  auto rx = [](const char *p) {
+    Value v = Value::object();
+    v.set("type", Value::string("regex"));
+    v.set("pattern", Value::string(p));
+    return v;
+  };
+  auto seq = [](Value a, Value b) {
+    Value e = Value::array();
+    e.push(std::move(a));
+    e.push(std::move(b));
+    Value v = Value::object();
+    v.set("type", Value::string("sequence"));
+    v.set("elements", std::move(e));
+    return v;
+  };
+  Value any = Value::object();
+  any.set("type", Value::string("any_text"));
+  Value param = Value::object();
+  param.set("type", Value::string("tag"));
+  param.set("begin", Value::string("<parameter="));
+  param.set("content", seq(rx("[^<>\\n]+>\\n"), std::move(any)));
+  param.set("end", Value::string("\n</parameter>\n"));
+  Value ptags = Value::array();
+  ptags.push(std::move(param));
+  Value params = Value::object();
+  params.set("type", Value::string("tags_with_separator"));
+  params.set("tags", std::move(ptags));
+  params.set("separator", Value::string(""));
+  params.set("at_least_one", Value::boolean(false));
+  params.set("stop_after_first", Value::boolean(false));
+  Value call = Value::object();
+  call.set("type", Value::string("tag"));
+  call.set("begin", Value::string("<tool_call>\n<function="));
+  call.set("content", seq(rx("[^<>\\n]+>\\n"), std::move(params)));
+  call.set("end", Value::string("</function>\n</tool_call>"));
+  return call;
+}
+
+Value qwen_xml_tool_grammar(const Value &tools, bool parallel_calls, bool strict) {
   Value tags = Value::array();
-  for (const Value &t : tools.arr) {
+  if (!strict) tags.push(qwen_xml_call_markup());
+  else for (const Value &t : tools.arr) {
     const Value *f = t.get_object("function");
     const std::string *name = f ? f->get_string("name") : nullptr;
     if (!name) continue;
@@ -139,8 +181,8 @@ class Glm47Chat final : public text::ChatFormat {
 class Qwen3Chat final : public text::ChatFormat {
  public:
   explicit Qwen3Chat(ChatTemplate t) : tpl_(t) {}
-  Value tool_call_grammar(const Value &tools, bool parallel_calls) const override {
-    return tpl_ == ChatTemplate::qwen38 ? qwen_xml_tool_grammar(tools, parallel_calls) : Value();
+  Value tool_call_grammar(const Value &tools, bool parallel_calls, bool strict) const override {
+    return tpl_ == ChatTemplate::qwen38 ? qwen_xml_tool_grammar(tools, parallel_calls, strict) : Value();
   }
   bool render_segments(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::vector<text::PromptSegment> &out,
                        std::string &err) const override {
@@ -202,7 +244,9 @@ class Qwen4Chat final : public text::ChatFormat {
  public:
   bool segmented() const override { return true; }
   bool join_tool_parts() const override { return false; }
-  Value tool_call_grammar(const Value &tools, bool parallel_calls) const override { return qwen_xml_tool_grammar(tools, parallel_calls); }
+  Value tool_call_grammar(const Value &tools, bool parallel_calls, bool strict) const override {
+    return qwen_xml_tool_grammar(tools, parallel_calls, strict);
+  }
   void split_turns(std::string text, std::vector<text::PromptSegment> &out) const override { chatml_turns(std::move(text), out); }
   bool render_segments(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::vector<text::PromptSegment> &out,
                        std::string &err) const override {
@@ -332,7 +376,9 @@ class JinjaChat final : public text::ChatFormat {
     return render_split(*this, messages, tools, opt, out, err);
   }
   void split_turns(std::string text, std::vector<text::PromptSegment> &out) const override { base_->split_turns(std::move(text), out); }
-  Value tool_call_grammar(const Value &tools, bool parallel_calls) const override { return base_->tool_call_grammar(tools, parallel_calls); }
+  Value tool_call_grammar(const Value &tools, bool parallel_calls, bool strict) const override {
+    return base_->tool_call_grammar(tools, parallel_calls, strict);
+  }
 
  private:
   std::unique_ptr<text::ChatFormat> base_;

@@ -3794,6 +3794,28 @@ ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
       }
     expect(ts && ok_good == 3 && ok_bad == 4, label + ": tool-call tag: " + std::to_string(ok_good) + "/3 valid texts and calls walk, " + std::to_string(ok_bad) +
                                                   "/4 malformed calls refused (unknown tool, wrong type, missing parameter, unknown parameter)" + (ts ? why : " [" + terr + "]"));
+    // syntax (the XEN_TOOL_GRAMMAR default): any name and any values pass, so a client still sees them; broken markup does not
+    const json::Value stag = text::open_chat_format("qwen4")->tool_call_grammar(tools, true, false);
+    const auto ss = stag.is_object() ? text::compile_xgrammar_constraint(*xv, K::structural_tag, json::dump(stag), -1, terr) : nullptr;
+    const std::pair<std::string, bool> stexts[] = {  // (text, walks)
+        {"Just text.", true},
+        {std::string("Clicking.\n") + call, true},
+        {"<tool_call>\n<function=left_click>\n<parameter=x>\n5\n</parameter>\n</function>\n</tool_call>", true},
+        {"<tool_call>\n<function=click>\n<parameter=x>\nfive\n</parameter>\n<parameter=dx>\n<b>7</b>\n</parameter>\n</function>\n</tool_call>", true},
+        {"<tool_call>\n<function=noargs>\n</function>\n</tool_call>", true},
+        {"<tool_call>\n<function=click>\n<param x>\n5\n</param>\n</function>\n</tool_call>", false},
+        {"<tool_call>\n<function=>\n</function>\n</tool_call>", false},
+        {"<tool_call>\n<function=click\n<parameter=x>\n5\n</parameter>\n</function>\n</tool_call>", false}};
+    int s_good = 0, s_bad = 0;
+    std::string swhy;
+    for (const auto &[d, valid] : stexts)
+      if (ss) {
+        const auto w = text::walk_xgrammar(*ss, tok.encode(d));
+        if ((w.first_rejected < 0) == valid) ++(valid ? s_good : s_bad);
+        else swhy += std::string(valid ? " [walking text refused at " + std::to_string(w.first_rejected) : " [broken markup accepted") + ": " + d.substr(0, 60) + "]";
+      }
+    expect(ss && s_good == 5 && s_bad == 3, label + ": tool-call syntax tag: " + std::to_string(s_good) + "/5 texts and calls (any name, any values) walk, " +
+                                                std::to_string(s_bad) + "/3 broken markups refused" + (ss ? swhy : " [" + terr + "]"));
   }
   {  // errors are messages, not crashes
     std::string e1, e2, e3;

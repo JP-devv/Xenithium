@@ -134,10 +134,11 @@ class ChatFormat {
   // tool_choice "none": true = the prompt is rendered without the tools (Flint), false = rendered with them (the
   // parser still drops calls).
   virtual bool exclude_tools_on_none() const { return false; }
-  // The xgrammar structural tag that constrains a tool call the model starts to one of `tools` (an OpenAI tools array)
-  // with its parameters' names and types; text outside a call stays free (XEN_TOOL_GRAMMAR). Null: the format has none.
-  virtual json::Value tool_call_grammar(const json::Value &tools, bool parallel_calls) const {
-    (void)tools, (void)parallel_calls;
+  // The xgrammar structural tag that constrains a tool call the model starts (XEN_TOOL_GRAMMAR); text outside a call
+  // stays free. strict: one of `tools` (an OpenAI tools array) with its parameters' names and types; else the call's
+  // markup only (any name, any values). Null: the format has none.
+  virtual json::Value tool_call_grammar(const json::Value &tools, bool parallel_calls, bool strict = true) const {
+    (void)tools, (void)parallel_calls, (void)strict;
     return {};
   }
   // A rendered prompt text as segments split at its turn headers (PromptSegment::role), all scaffolding: the format's

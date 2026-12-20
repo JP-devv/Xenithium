@@ -2683,12 +2683,18 @@ struct Server::Impl final : core::EventSink {
         constrained = true;
         raw_choice = false;
       } else if (tools_on && (choice_mode.empty() || choice_mode == "auto") && !constrained && !xg.on && text::xgrammar_available()) {
-        // tool_choice auto (XEN_TOOL_GRAMMAR, or the request's tool_grammar): a call the model starts is one of the
-        // offered tools with its parameters' names and types (ChatFormat::tool_call_grammar); text and reasoning stay free
-        bool want = cfg.tool_grammar;
-        if (!read_bool(r, "tool_grammar", want, err)) return send_error(err);
-        if (want)
-          if (const Value tag = chat_fmt->tool_call_grammar(*tools, parallel_calls); tag.is_object()) {
+        // tool_choice auto (XEN_TOOL_GRAMMAR, or the request's tool_grammar): a call the model starts is well-formed
+        // (syntax), or also one of the offered tools with its parameters' names and types (strict)
+        // (ChatFormat::tool_call_grammar); text and reasoning stay free
+        int level = cfg.tool_grammar;
+        if (const Value *tg = r.get("tool_grammar"); tg && !tg->is_null()) {
+          if (tg->is_bool()) level = tg->b ? 2 : 0;
+          else if (tg->is_string() && (tg->str == "off" || tg->str == "syntax" || tg->str == "strict"))
+            level = tg->str == "off" ? 0 : tg->str == "syntax" ? 1 : 2;
+          else return send_error({400, "tool_grammar is \"off\", \"syntax\", \"strict\", true (strict) or false (off)", "BadRequestError", "tool_grammar"});
+        }
+        if (level > 0)
+          if (const Value tag = chat_fmt->tool_call_grammar(*tools, parallel_calls, level == 2); tag.is_object()) {
             xg.on = true;
             xg.kind = text::XgrammarKind::structural_tag;
             xg.source = json::dump(tag);
