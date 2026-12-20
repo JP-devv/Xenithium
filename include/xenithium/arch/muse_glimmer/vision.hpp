@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "xenithium/model/config.hpp"
+#include "xenithium/util/image.hpp"
 
 namespace xenithium::arch::muse_glimmer {
 
@@ -49,6 +50,10 @@ struct MuseGrid {
 };
 bool muse_smart_resize(int height, int width, MuseGrid &out, std::string &err,
                        int patch = 14, int merge = 2, int cap = kMuseMaxMergedTokens);
+
+// Pack one resized temporal group in raster order, each patch [time][RGB][y][x].
+// A single still is repeated across the temporal dimension.
+std::vector<uint16_t> muse_pack_patches(std::span<const util::Image> frames, int patch, int temporal);
 
 // One axis of the bilinear sample of the 32 x 32 position table at half-pixel centres:
 //   src = (i + 0.5) * side / size - 0.5, floor / ceil taps with linear-hat weights.
@@ -87,7 +92,7 @@ MuseRope muse_rope(std::span<const std::array<int, 2>> pos, double theta = 10000
 // arange(gh * gw).view(gh/2, 2, gw/2, 2).permute(0, 2, 1, 3).reshape(-1): for merged token n at grid
 // cell (r, c), source patch (dy, dx) is (r*2+dy)*gw + c*2 + dx. idx has R * 4 entries, R = gh*gw/4.
 std::vector<int> muse_merge_indices(int gh, int gw);
-// out[n][(dy*2+dx)*hidden + d] = patches[idx[n*4 + dy*2+dx]][d]; out has R*4*hidden entries.
+// out[n][d*4 + dy*2+dx] = patches[idx[n*4 + dy*2+dx]][d]; out has R*4*hidden entries.
 void muse_merge(std::span<const float> patches, int hidden, const std::vector<int> &idx,
                 std::span<float> out);
 
