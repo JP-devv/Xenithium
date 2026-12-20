@@ -1180,6 +1180,13 @@ class FakeModel final : public core::StepModel {
   // tree = the drafts are a tree (draft_parents): along the chain drafts_for gives, each node first
   // gets a leaf sibling (the right token where the chain's draft is wrong, else a wrong one), then the chain node
   bool tree = false;
+  // cands = draft_cands: the target's 16 best tokens at each draft position (the DFlash drafter's top-16)
+  bool cands = false;
+  std::vector<std::vector<int32_t>> cands_;
+  const std::vector<int32_t> &draft_cands(int s) const override {
+    static const std::vector<int32_t> none;
+    return cands && static_cast<size_t>(s) < cands_.size() ? cands_[static_cast<size_t>(s)] : none;
+  }
   int tree_verifies = 0, tree_side_accepts = 0, multi_tree_verifies = 0;  // tree verifies of several segments
   // StepModel:wide_depth / wide_from (a lone sequence's wider block after a good verify)
   int wide_d = 0, wide_f = 0, wide_verifies = 0;
@@ -1402,6 +1409,25 @@ class FakeModel final : public core::StepModel {
   std::vector<std::vector<int>> pending_par_;  // their tree parents (empty: a chain)
   std::vector<int32_t> drafts_of(int s, const std::vector<int32_t> &h, int32_t next, int n) {
     auto d = drafts_for(h, next, n);
+    if (cands) {  // draft_cands: along the drafter's first path, the target's 16 best tokens per position (value, then id)
+      if (cands_.size() <= static_cast<size_t>(s)) cands_.resize(static_cast<size_t>(s) + 1);
+      auto &cv = cands_[static_cast<size_t>(s)];
+      cv.clear();
+      auto hh = h;
+      hh.push_back(next);
+      std::vector<float> row;
+      std::vector<int32_t> ids(static_cast<size_t>(vocab_));
+      for (const int32_t x : d) {
+        row_of(pick_of(hh), row);
+        for (int i = 0; i < vocab_; ++i) ids[static_cast<size_t>(i)] = i;
+        std::partial_sort(ids.begin(), ids.begin() + 16, ids.end(), [&](int32_t a, int32_t b) {
+          const float va = row[static_cast<size_t>(a)], vb = row[static_cast<size_t>(b)];
+          return va != vb ? va > vb : a < b;
+        });
+        cv.insert(cv.end(), ids.begin(), ids.begin() + 16);
+        hh.push_back(x);
+      }
+    }
     if (conf_d > 0) {  // the drafter's probabilities (draft_probs): high for a right draft, low for a wrong one
       if (probs_.size() <= static_cast<size_t>(s)) probs_.resize(static_cast<size_t>(s) + 1);
       auto &pr = probs_[static_cast<size_t>(s)];
@@ -1897,6 +1923,42 @@ struct ForcingSpec final : core::ConstraintSpec {
 
 // Jump-forward: forced tokens verified as drafts. Output == plain decoding and == jump-forward off (greedy and
 // sampled, chains and trees, full and candidate rows), and the forced drafts are accepted.
+// constraint_in_prompt: the system line naming the constraint (constraint_note / with_constraint_note)
+void test_constraint_note() {
+  using xenithium::server::detail::constraint_note;
+  using xenithium::server::detail::with_constraint_note;
+  json::Value schema, msgs;
+  json::parse(R"({"type":"object","properties":{"year":{"type":"integer"}},"required":["year"]})", schema);
+  const std::string n1 = constraint_note(schema, true, false, false, 0, "");
+  expect(n1.find("JSON schema") != std::string::npos && n1.find("\"year\"") != std::string::npos, "constraint note: a schema is named with its text");
+  json::Value obj;
+  json::parse(R"({"type":"object"})", obj);
+  expect(constraint_note(obj, true, false, false, 0, "") == "Answer with a JSON object.", "constraint note: json_object");
+  json::Value ch;
+  json::parse(R"({"enum":["yes","no"]})", ch);
+  const std::string n3 = constraint_note(ch, true, true, false, 0, "");
+  expect(n3.find("\nyes\nno") != std::string::npos, "constraint note: choices listed");
+  expect(constraint_note(schema, false, false, true, static_cast<int>(text::XgrammarKind::regex), "[a-z]+").find("regular expression exactly, and nothing else:\n[a-z]+") != std::string::npos,
+         "constraint note: a regex");
+  expect(constraint_note(schema, false, false, true, static_cast<int>(text::XgrammarKind::structural_tag), "{}").empty() &&
+             constraint_note(schema, false, false, false, 0, "").empty(),
+         "constraint note: nothing for a structural tag or no constraint");
+  json::parse(R"([{"role":"user","content":"hi"}])", msgs);
+  json::Value a = with_constraint_note(msgs, "NOTE");
+  expect(a.arr.size() == 1 && *a.arr[0].get_string("content") == "hi\n\nNOTE", "constraint note: appended to the user message");
+  json::parse(R"([{"role":"system","content":"Be brief."},{"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":"c"}])", msgs);
+  json::Value b = with_constraint_note(msgs, "NOTE");
+  expect(b.arr.size() == 4 && *b.arr[0].get_string("content") == "Be brief." && *b.arr[1].get_string("content") == "a" &&
+             *b.arr[3].get_string("content") == "c\n\nNOTE",
+         "constraint note: only the last user message changes (the system block and earlier turns render as before)");
+  json::parse(R"([{"role":"user","content":[{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":"x"}}]}])", msgs);
+  json::Value c = with_constraint_note(msgs, "NOTE");
+  expect(c.arr[0].get("content")->arr.size() == 3, "constraint note: a text part added to a user message of parts");
+  json::parse(R"([{"role":"system","content":"Be brief."}])", msgs);
+  json::Value d = with_constraint_note(msgs, "NOTE");
+  expect(d.arr.size() == 1 && *d.arr[0].get_string("content") == "Be brief.\n\nNOTE", "constraint note: no user message: the system message");
+}
+
 void test_jump_forward() {
   const int V = 4096;
   auto run = [&](int depth, bool tree, int cand_T, bool jf, std::map<uint64_t, std::vector<int32_t>> &out, core::Stats &st, int &errors) {
@@ -1974,6 +2036,61 @@ void test_jump_forward() {
   }
   expect(s2.spec_accepted_tokens > s1.spec_accepted_tokens,
          "jump-forward: more accepted drafts than the drafter alone (" + std::to_string(s2.spec_accepted_tokens) + " vs " + std::to_string(s1.spec_accepted_tokens) + ")");
+}
+
+// Grammar draft pick (BatchConfig::grammar_draft_pick) and trimming: a mask that allows 30% of the vocabulary, a
+// drafter with the target's top-16 per position. Output == plain decoding (greedy and sampled; chains, trees; picks on,
+// off, no candidates); picks are made and accepted (more accepted draft tokens than without); ruled-out rows trimmed.
+void test_grammar_draft_pick() {
+  const int V = 4096;
+  auto run = [&](int depth, bool tree, bool cands, bool pick, std::map<uint64_t, std::vector<int32_t>> &out, core::Stats &st, int &errors) {
+    FakeModel fm(4, 4096, 16, V);
+    fm.depth = depth;
+    fm.rows_max = 16;
+    fm.tree = tree;
+    fm.rich = true;
+    fm.cands = cands;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.adaptive_depth = false;
+    bc.grammar_draft_pick = pick;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    for (int i = 0; i < 6; ++i) {
+      core::SamplingParams p;
+      p.temperature = i % 2 ? 0.8f : 0.0f;
+      p.has_seed = true;
+      p.seed = 91 + i;
+      p.max_tokens = 90;
+      p.ignore_eos = true;
+      p.constraint = std::make_shared<HashMaskSpec>(V, 300, -1);
+      e.submit(static_cast<uint64_t>(1 + i), prompt_of(60 + i, 10 + i), p);
+    }
+    c.wait(6, 60);
+    st = e.stats();
+    e.stop();
+    out = c.toks;
+    errors = fm.errors;
+  };
+  std::map<uint64_t, std::vector<int32_t>> plain, off, chain, tree, nocand;
+  core::Stats s0, s1, s2, s3, s4;
+  int e0 = 0, e1 = 0, e2 = 0, e3 = 0, e4 = 0;
+  run(0, false, false, true, plain, s0, e0);
+  run(3, false, true, false, off, s1, e1);
+  run(3, false, true, true, chain, s2, e2);
+  run(7, true, true, true, tree, s3, e3);
+  run(3, false, false, true, nocand, s4, e4);
+  expect(plain.size() == 6 && plain == off && plain == chain && plain == tree && plain == nocand && e0 + e1 + e2 + e3 + e4 == 0,
+         "grammar draft pick: 6 requests (greedy + sampled) under a 30% mask == plain decoding, picks off, chains, trees, no candidates");
+  expect(s1.grammar_picked_drafts == 0 && s4.grammar_picked_drafts == 0 && s2.grammar_picked_drafts > 0 &&
+             s2.spec_accepted_tokens > s1.spec_accepted_tokens,
+         "grammar draft pick: ruled-out drafts replaced by the best allowed candidate (" + std::to_string(s2.grammar_picked_drafts) +
+             " picks), accepted draft tokens " + std::to_string(s1.spec_accepted_tokens) + " -> " + std::to_string(s2.spec_accepted_tokens));
+  expect(s1.grammar_trimmed_drafts > 0 && s3.grammar_trimmed_drafts > 0 && s3.grammar_rejected_drafts >= s3.grammar_trimmed_drafts,
+         "grammar draft pick: ruled-out rows not verified (chain " + std::to_string(s1.grammar_trimmed_drafts) + ", tree " +
+             std::to_string(s3.grammar_trimmed_drafts) + " of " + std::to_string(s3.grammar_rejected_drafts) + " dropped nodes)");
 }
 
 // Constrained requests verify draft trees (each walked row under the mask its path left): == plain decoding, with and
@@ -3642,6 +3759,38 @@ ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
   }
   expect(good == good_total && bad == bad_total, label + ": xgrammar " + std::to_string(good) + "/" + std::to_string(good_total) + " valid documents walk, " +
                                                      std::to_string(bad) + "/" + std::to_string(bad_total) + " invalid refused" + fails);
+  {  // the tool-call tag (XEN_TOOL_GRAMMAR): a Qwen XML call is one of the offered tools with its parameters' types
+    json::Value tools;
+    json::parse(R"([{"type":"function","function":{"name":"click","parameters":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x","y"]}}},
+                    {"type":"function","function":{"name":"type_text","parameters":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}}])",
+                tools);
+    const json::Value tag = xenithium::server::detail::tool_grammar_tag(tools, true);
+    std::string terr;
+    const auto ts = tag.is_object() ? text::compile_xgrammar_constraint(*xv, K::structural_tag, json::dump(tag), -1, terr) : nullptr;
+    const char *call = "<tool_call>\n<function=click>\n<parameter=x>\n5\n</parameter>\n<parameter=y>\n7\n</parameter>\n</function>\n</tool_call>";
+    const std::vector<std::string> good = {"Just text.", std::string("Clicking.\n") + call,
+                                           "<tool_call>\n<function=type_text>\n<parameter=text>\nhello world\n</parameter>\n</function>\n</tool_call>"};
+    const std::vector<std::string> bad = {"<tool_call>\n<function=left_click>\n<parameter=x>\n5\n</parameter>\n</function>\n</tool_call>",
+                                          "<tool_call>\n<function=click>\n<parameter=x>\nfive\n</parameter>\n<parameter=y>\n7\n</parameter>\n</function>\n</tool_call>",
+                                          "<tool_call>\n<function=click>\n<parameter=x>\n5\n</parameter>\n</function>\n</tool_call>",
+                                          "<tool_call>\n<function=click>\n<parameter=dx>\n5\n</parameter>\n<parameter=y>\n7\n</parameter>\n</function>\n</tool_call>"};
+    int ok_good = 0, ok_bad = 0;
+    std::string why;
+    for (const auto &d : good)
+      if (ts) {
+        const auto w = text::walk_xgrammar(*ts, tok.encode(d));
+        if (w.first_rejected < 0) ++ok_good;
+        else why += " [good rejected at " + std::to_string(w.first_rejected) + ": " + d.substr(0, 40) + "]";
+      }
+    for (const auto &d : bad)
+      if (ts) {
+        const auto w = text::walk_xgrammar(*ts, tok.encode(d));
+        if (w.first_rejected >= 0) ++ok_bad;
+        else why += " [bad accepted: " + d.substr(0, 60) + "]";
+      }
+    expect(ts && ok_good == 3 && ok_bad == 4, label + ": tool-call tag: " + std::to_string(ok_good) + "/3 valid texts and calls walk, " + std::to_string(ok_bad) +
+                                                  "/4 malformed calls refused (unknown tool, wrong type, missing parameter, unknown parameter)" + (ts ? why : " [" + terr + "]"));
+  }
   {  // errors are messages, not crashes
     std::string e1, e2, e3;
     const bool r1 = !text::compile_xgrammar_constraint(*xv, K::regex, "(ab", -1, e1);
@@ -7723,11 +7872,14 @@ int main() {
   test_masked_cands();
   test_masked_trees();
   test_jump_forward();
+  test_grammar_draft_pick();
+  test_constraint_note();
   test_cand_fallback();
   g_mask_sel = true;  // again, candidates selected under the masks
   test_masked_cands();
   test_masked_trees();
   test_jump_forward();
+  test_grammar_draft_pick();
   test_cand_fallback();
   g_mask_sel = false;
   test_tree_spec();

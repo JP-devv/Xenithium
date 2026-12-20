@@ -56,6 +56,121 @@ namespace xenithium::server {
 
 using json::Value;
 
+namespace detail {
+// The request's output constraint told to the model (XEN_CONSTRAINT_IN_PROMPT, or the request's constraint_in_prompt):
+// one line at the end of the last user message naming the schema / pattern / grammar / choices, as OpenAI's structured outputs show the model the
+// schema. Without it the model writes blind and the grammar corrects it token by token (field order, types, formats the
+// prompt never named). Empty: nothing to tell (no constraint, a structural tag).
+std::string constraint_note(const json::Value& schema, bool constrained, bool raw_choice, bool xg_on, int xg_kind, const std::string& xg_source) {
+  using Value = json::Value;
+  if (xg_on) {
+    switch (static_cast<text::XgrammarKind>(xg_kind)) {
+      case text::XgrammarKind::regex:
+        return "Answer with text that matches this regular expression exactly, and nothing else:\n" + xg_source;
+      case text::XgrammarKind::grammar:
+        return "Answer with text that follows this grammar exactly, and nothing else:\n" + xg_source;
+      case text::XgrammarKind::json_schema:
+        return "Answer with JSON that matches this JSON schema:\n" + xg_source;
+      case text::XgrammarKind::structural_tag:
+        return {};
+    }
+    return {};
+  }
+  if (!constrained) return {};
+  if (raw_choice) {
+    const Value* e = schema.get("enum");
+    if (!e || !e->is_array()) return {};
+    std::string s = "Answer with exactly one of these, and nothing else:";
+    for (const Value& v : e->arr) s += "\n" + (v.is_string() ? v.str : json::dump(v));
+    return s;
+  }
+  if (schema.obj.size() == 1 && schema.get_string("type") && *schema.get_string("type") == "object") return "Answer with a JSON object.";
+  return "Answer with JSON that matches this JSON schema:\n" + json::dump(schema);
+}
+
+// `messages` with the note added to the last user message (a string or text parts): everything before that message
+// renders as without the note, so a conversation's cached prefix survives a constrained turn (the note in the system
+// block changed the prompt from its first token). No user message: the system message, or a new one first.
+json::Value with_constraint_note(const json::Value& messages, const std::string& note) {
+  using Value = json::Value;
+  Value out = messages;
+  if (!out.is_array()) return out;
+  auto add = [&](Value& m) {
+    Value* c = m.get("content");
+    if (c && c->is_string()) {
+      c->str += (c->str.empty() ? "" : "\n\n") + note;
+      return true;
+    }
+    if (c && c->is_array()) {
+      Value part = Value::object();
+      part.set("type", Value::string("text"));
+      part.set("text", Value::string("\n\n" + note));
+      c->push(std::move(part));
+      return true;
+    }
+    return false;
+  };
+  for (size_t i = out.arr.size(); i-- > 0;)
+    if (out.arr[i].is_object())
+      if (const std::string* role = out.arr[i].get_string("role"); role && *role == "user") {
+        if (add(out.arr[i])) return out;
+        break;
+      }
+  if (!out.arr.empty() && out.arr[0].is_object())
+    if (const std::string* role = out.arr[0].get_string("role"); role && (*role == "system" || *role == "developer") && add(out.arr[0])) return out;
+  Value sys = Value::object();
+  sys.set("role", Value::string("system"));
+  sys.set("content", Value::string(note));
+  out.arr.insert(out.arr.begin(), std::move(sys));
+  return out;
+}
+
+// tool_choice auto with Qwen XML tool calls: the structural tag of xgrammar's qwen_3_5 builtin (builtin_structural_tag.py).
+// Text is free; once the model writes "<tool_call>\n<function=" the call is one of the offered tools' names, then that
+// tool's parameters (qwen_xml: a string raw, anything else as JSON) with their schema's names, types and required set.
+json::Value tool_grammar_tag(const json::Value& tools, bool parallel_calls) {
+  using Value = json::Value;
+  Value tags = Value::array();
+  for (const Value& t : tools.arr) {
+    const Value* f = t.get_object("function");
+    const std::string* name = f ? f->get_string("name") : nullptr;
+    if (!name) continue;
+    const Value* given = f->get("parameters");
+    Value params = given && given->is_object() ? *given : Value::object();
+    if (params.obj.empty()) {
+      params.set("type", Value::string("object"));
+      params.set("properties", Value::object());
+    }
+    Value content = Value::object();
+    content.set("type", Value::string("json_schema"));
+    content.set("json_schema", std::move(params));
+    content.set("style", Value::string("qwen_xml"));
+    Value tag = Value::object();
+    tag.set("type", Value::string("tag"));
+    tag.set("begin", Value::string("<tool_call>\n<function=" + *name + ">\n"));
+    tag.set("content", std::move(content));
+    tag.set("end", Value::string("\n</function>\n</tool_call>"));
+    tags.push(std::move(tag));
+  }
+  if (tags.arr.empty()) return Value();
+  Value trig = Value::array(), ex = Value::array();
+  trig.push(Value::string("<tool_call>\n<function="));
+  ex.push(Value::string("<think>"));
+  ex.push(Value::string("</think>"));
+  Value fmt = Value::object();
+  fmt.set("type", Value::string("triggered_tags"));
+  fmt.set("triggers", std::move(trig));
+  fmt.set("tags", std::move(tags));
+  fmt.set("excludes", std::move(ex));
+  fmt.set("stop_after_first", Value::boolean(!parallel_calls));
+  Value out = Value::object();
+  out.set("type", Value::string("structural_tag"));
+  out.set("format", std::move(fmt));
+  return out;
+}
+
+}  // namespace detail
+
 namespace {
 
 constexpr size_t kMaxChoices = 128;  // OpenAI's `n` bound
@@ -278,6 +393,7 @@ struct XgRequest {
   bool on = false;
   text::XgrammarKind kind = text::XgrammarKind::regex;
   std::string source, param;
+  bool server_chosen = false;  // the server's own grammar (tool calls): one it cannot compile runs unconstrained
 };
 
 // `response_format` (OpenAI) and the guided_json / guided_choice extensions become a JSON schema
@@ -1997,8 +2113,12 @@ struct Server::Impl final : core::EventSink {
            static_cast<double>(st.jf_accepted_tokens));
     metric("xenithium:grammar_rejected_draft_steps_total", "counter", "Steps with a draft the request's grammar rules out.",
            static_cast<double>(st.grammar_rejected_steps));
-    metric("xenithium:grammar_rejected_drafts_total", "counter", "Drafts from the first one a grammar rules out to the end of its chain.",
+    metric("xenithium:grammar_rejected_drafts_total", "counter", "Drafts a grammar rules out: from the first to the end of its chain (a tree: the nodes dropped).",
            static_cast<double>(st.grammar_rejected_drafts));
+    metric("xenithium:grammar_picked_drafts_total", "counter", "Ruled-out drafts replaced by the drafter's best candidate the grammar allows.",
+           static_cast<double>(st.grammar_picked_drafts));
+    metric("xenithium:grammar_trimmed_drafts_total", "counter", "Draft rows not verified because the grammar rules them out.",
+           static_cast<double>(st.grammar_trimmed_drafts));
     {  // per draft position: [i] / [i - 1] is position i's conditional acceptance
       const char* name = "vllm:spec_decode_num_accepted_tokens_per_pos_total";
       s += "# HELP ";
@@ -2411,6 +2531,17 @@ struct Server::Impl final : core::EventSink {
       if ((!image_urls.empty() || !video_urls.empty()) && !p.media_lane)  // ran as text: it must not hold a text lane with media work
         return send_error({400, "write the image_url / video_url keys of media parts plainly, not with JSON escapes", "BadRequestError", "messages"});
       opt.images = cfg.media != nullptr;
+      Value noted;  // the messages with the constraint told (constraint_note)
+      {
+        static const bool by_default = util::env_is_one("XEN_CONSTRAINT_IN_PROMPT");
+        bool tell = by_default;
+        if (!read_bool(r, "constraint_in_prompt", tell, err)) return send_error(err);
+        if (tell)
+          if (const std::string note = detail::constraint_note(constraint_schema, constrained, raw_choice, xg.on, static_cast<int>(xg.kind), xg.source); !note.empty()) {
+            noted = detail::with_constraint_note(*messages, note);
+            messages = &noted;
+          }
+      }
       std::vector<text::PromptSegment> segments;
       std::string terr;
       if (!chat_fmt->render_segments(*messages, tools, opt, segments, terr)) return send_error({400, terr});
@@ -2596,6 +2727,22 @@ struct Server::Impl final : core::EventSink {
         }
         constrained = true;
         raw_choice = false;
+      } else if (tools_on && (choice_mode.empty() || choice_mode == "auto") && !constrained && !xg.on && chat_fmt->qwen_xml_tools() &&
+                 text::xgrammar_available()) {
+        // tool_choice auto (XEN_TOOL_GRAMMAR, or the request's tool_grammar): a call the model starts is one of the
+        // offered tools with its parameters' names and types (detail::tool_grammar_tag); text and reasoning stay free
+        static const bool by_default = util::env_is_one("XEN_TOOL_GRAMMAR");
+        bool want = by_default;
+        if (!read_bool(r, "tool_grammar", want, err)) return send_error(err);
+        if (want)
+          if (const Value tag = detail::tool_grammar_tag(*tools, parallel_calls); tag.is_object()) {
+            xg.on = true;
+            xg.kind = text::XgrammarKind::structural_tag;
+            xg.source = json::dump(tag);
+            xg.param = "tools";
+            xg.server_chosen = true;
+            constrained = true;
+          }
       }
     } else {
       const Value* pv = r.get("prompt");
@@ -2636,7 +2783,14 @@ struct Server::Impl final : core::EventSink {
       const int32_t after = chat && thinking ? think_end : -1;
       if (xg.on) {
         sp.constraint = constraint_xg(xg.kind, xg.source, after, cerr);
-        if (!sp.constraint) return send_error({400, "structured output: " + cerr, "BadRequestError", xg.param});
+        // the tool-call grammar is the server's own choice, not the client's: a tool list it cannot compile runs the
+        // request unconstrained (reported once) instead of failing it
+        if (!sp.constraint && xg.server_chosen) {
+          static std::once_flag told;
+          std::call_once(told, [&] { std::fprintf(stderr, "server: tool-call grammar not compiled (%s); such requests run unconstrained\n", cerr.c_str()); });
+        } else if (!sp.constraint) {
+          return send_error({400, "structured output: " + cerr, "BadRequestError", xg.param});
+        }
       } else {
         const Value& s = raw_choice ? *constraint_schema.get("enum") : constraint_schema;
         sp.constraint = constraint_for(s, raw_choice, after, cerr);

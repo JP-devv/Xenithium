@@ -206,7 +206,11 @@ class StepModel {
   virtual std::vector<float> draft_probs(int slot) const { (void)slot; return {}; }
   // Diagnostic (XEN_GRAMMAR_DRAFT_LOG): each of the slot's last draft rows' 16 drafter candidates, best first (empty:
   // unknown).
-  virtual std::vector<int32_t> draft_cands(int slot) const { (void)slot; return {}; }
+  virtual const std::vector<int32_t> &draft_cands(int slot) const {
+    (void)slot;
+    static const std::vector<int32_t> none;
+    return none;
+  }
   // KV positions one decode step of a sequence at draft depth d writes past its position (the verify rows and the drafter
   // passes after it, up to the next drafts; d 0: the one row). Default: the MTP drafter's.
   virtual int64_t kv_ahead(int depth) const { return depth > 0 ? 2 + 2 * static_cast<int64_t>(depth) : 1; }
@@ -474,6 +478,10 @@ struct BatchConfig {
   // closing bracket, a fixed literal) verifies those as its drafts, instead of the drafter's, when the drafter's first
   // draft is not allowed there. Lossless: they are drafts, checked like any other.
   bool jump_forward = true;
+  // Grammar draft pick: where a constrained request's draft is ruled out by its grammar, the drafter's best candidate
+  // there that the grammar allows takes its place (StepModel::draft_cands, best first) and the drafts after it are
+  // checked as before. Lossless: they are drafts, checked like any other.
+  bool grammar_draft_pick = true;
   // Rows by the drafts' confidence: with a model that offers it (StepModel::conf_layouts), a step's rows go to the
   // drafts most likely accepted - k requests verify b rows, the rest b2 - among a fixed set of layouts whose step
   // graphs were recorded ahead, the one of the most expected tokens per ms (StepModel::conf_update_ms). A draft's
