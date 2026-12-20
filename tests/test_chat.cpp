@@ -251,6 +251,51 @@ Parsed want_of(std::string reasoning, std::string content, std::vector<std::pair
   return p;
 }
 
+void muse_cases() {
+  auto fmt = text::open_chat_format("muse_glimmer");
+  if (!check(fmt != nullptr, "open_chat_format(muse_glimmer)")) return;
+  json::Value tools;
+  check(json::parse(R"([{"type":"function","function":{"name":"shell","parameters":{"type":"object","properties":{"cmd":{"type":"string"},"n":{"type":"integer"}}}}}])",
+                    tools), "Muse tools");
+  const std::string call = "<atem:function_calls>\n<atem:invoke name=\"shell\">\n"
+                           "<atem:parameter name=\"cmd\">echo assistant to=self</atem:parameter>\n"
+                           "<atem:parameter name=\"n\">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+  const std::string shell = "<|start|>assistant to=shell<|message|>" + call;
+  const std::string args = R"({"cmd": "echo assistant to=self", "n": 3})";
+  const std::string plan = " to=self<|message|>Check.<|eom|>";
+  const std::string answer = "<|start|>assistant to=user<|message|>Done.<|eot|>";
+  recovery_case(*fmt, "muse/answer", true, nullptr, plan + answer, want_of("Check.", "Done.", {}));
+  recovery_case(*fmt, "muse/disabled", false, nullptr, plan + answer, want_of("", "Done.", {}));
+  recovery_case(*fmt, "muse/direct", false, nullptr, "391", want_of("", "391", {}));
+  recovery_case(*fmt, "muse/user", true, nullptr, "to=user<|message|>assistant to=shell is text",
+                want_of("", "assistant to=shell is text", {}));
+  recovery_case(*fmt, "muse/commentary", true, &tools,
+                plan + "<|start|>assistant to=commentary<|message|>Checking.<|eom|>" + shell,
+                want_of("Check.", "Checking.", {{"shell", args}}));
+  recovery_case(*fmt, "muse/parallel", true, &tools, plan + shell + "<|eom|>" + shell,
+                want_of("Check.", "", {{"shell", args}, {"shell", args}}));
+  recovery_case(*fmt, "muse/self_literal", true, &tools, " to=self<|message|>assistant to=user: " + call + "<|eom|>",
+                want_of("assistant to=user: " + call, "", {}));
+  recovery_case(*fmt, "muse/tool_example", true, &tools, " to=user<|message|>" + call, want_of("", call, {}));
+  recovery_case(*fmt, "muse/legacy", true, &tools, "plan" + call, want_of("plan\n", "", {{"shell", args}}));
+  recovery_case(*fmt, "muse/truncated", true, &tools, plan + "<|start|>assistant to=she", want_of("Check.", "", {}));
+
+  recovery_case(*fmt, "muse/cutoff", true, &tools, " to=self", want_of("", "", {}));
+  recovery_case(*fmt, "muse/no_tools", true, nullptr, shell + "<|eom|>" + answer, want_of("", "Done.", {}));
+  recovery_case(*fmt, "muse/incomplete_call", true, &tools,
+                shell.substr(0, shell.find("</atem:invoke>")) + "<|eom|>" + answer, want_of("", "Done.", {}));
+  recovery_case(*fmt, "muse/continued", true, nullptr, plan + "<|start|>assistant" + plan + answer,
+                want_of("Check.\nCheck.", "Done.", {}));
+
+  auto parser = fmt->parser(true, &tools);
+  std::vector<text::Delta> d;
+  parser->feed(" to=self<|mess", d);
+  check(d.empty(), "Muse buffers a split header");
+  parser->feed("age|>Plan<|eom|><|start|>assistant to=user<|message|>Hello", d);
+  check(d.size() == 2 && d[0].kind == text::Delta::reasoning && d[0].text == "Plan" &&
+        d[1].kind == text::Delta::content && d[1].text == "Hello", "Muse streams both bodies before finish");
+}
+
 void recovery_cases(const text::ChatFormat &fmt) {
   json::Value tools;
   check(json::parse(R"([{"type":"function","function":{"name":"execute_code","parameters":{"type":"object","properties":{"code":{"type":"string"}}}}},
@@ -541,6 +586,7 @@ int main(int argc, char **argv) {
   for (const auto &c : parser) parser_case(*fmt, c);
   g_no_tool_calls = false;
   recovery_cases(*fmt);
+  muse_cases();
 
   // The bool overload is the schema-less form: same parse, arguments left as strings.
   {

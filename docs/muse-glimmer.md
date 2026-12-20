@@ -63,18 +63,17 @@ to 50 s, but the cached turn slowed to 28 s (only 24,576 tokens matched) and a 3
 prompt took 26 s instead of 15 s, so 4096 is the better setting. The prefix cache is shared across
 API clients, so disable it where clients must not infer each other's prompt prefixes.
 
-Chat clients that send `enable_thinking` or `thinking.type` at the top level (instead of inside
-`chat_template_kwargs`) are also honoured: the runtime maps them to the chat format's thinking flag
-and drops `reasoning_effort` when thinking is disabled, so an answer lands in `content` rather than
-the `reasoning` channel. With the checkpoint's Jinja template (`XEN_CHAT_TEMPLATE=jinja`), clients
-may still emit reasoning-like prose into `content` when thinking is off; that is template behaviour,
-not a transport error.
+The server accepts top-level `enable_thinking` and `thinking.type` as well as
+`chat_template_kwargs`. Disabling thinking also drops `reasoning_effort`.
 
-When a client leaves thinking on and renders only `content`, Muse's final reply (the tail of its
-`assistant to=user` trace) is lifted into `content` when the parser produced none. This applies to
-both non-streaming responses and streaming chat chunks (a final `content` delta is emitted before
-the finish chunk). This keeps such clients from looking silent; the full trace is still returned in
-`reasoning`. Set `XEN_MUSE_ANSWER_FALLBACK=0` to disable this for Muse.
+For native Muse messages the parser uses the recipient before `<|message|>` to route each
+body as it arrives. `to=self` goes to `reasoning` when thinking is enabled and is suppressed
+otherwise. `to=commentary` and `to=user` go to `content`. This applies to both streaming and
+non-streaming chat responses. Recipient labels in the body are ordinary text. Direct answers
+with a prefilled user header and older unframed outputs remain supported.
+
+Only tokenizers without a native `<|message|>` token use the legacy heuristic for recovering
+an answer from reasoning. Set `XEN_MUSE_ANSWER_FALLBACK=0` to disable that heuristic.
 
 ## Tool calls
 
@@ -89,9 +88,10 @@ The checkpoint was tuned on ZCode agent trajectories and emits tool calls in ZCo
 
 `muse_glimmer` selects a parser that translates each complete `<atem:invoke>` block into
 `<tool_call>/<function>/<parameter>` before handing it to the qwen3 parser. Tool calls therefore
-arrive as regular OpenAI `tool_calls` deltas (with schema-based argument typing), `content` stays
-empty on a call turn, `finish_reason` is `tool_calls`, and the answer-fallback never fires while a
-call is pending. With tools offered and `tool_choice=auto`, the URL question that previously showed
+arrive as regular OpenAI `tool_calls` deltas with schema-based argument typing and a
+`tool_calls` finish reason. A preceding commentary message may also produce `content`.
+In framed output only tool recipients trigger this translation, so examples in the
+answer stay literal. With tools offered and `tool_choice=auto`, the URL question that previously showed
 raw `<atem:function_calls>` markup in chat now returns a `WebFetch` call; after the tool result is
 sent back, Muse produces the normal written answer.
 
