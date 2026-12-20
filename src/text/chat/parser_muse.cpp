@@ -16,6 +16,7 @@ namespace xenithium::text::chat::detail {
 
 namespace {
 
+constexpr std::string_view kAtemPrefix = "<atem:";
 constexpr std::string_view kCallsOpen = "<atem:function_calls>";
 constexpr std::string_view kCallsClose = "</atem:function_calls>";
 constexpr std::string_view kInvokeOpen = "<atem:invoke";
@@ -93,23 +94,50 @@ class MuseParser final : public text::OutputParser {
   bool tool_markup() const override { return inner_->tool_markup(); }
 
  private:
+  // Stream the text before any possible `<atem:` tag at once; keep only a trailing partial prefix of "<atem:" back
+  // for the next chunk (a tag may straddle chunks). A complete `<atem:invoke>...</atem:invoke>` block is translated
+  // to qwen3_xml when its close tag arrives; the wrapper tags are dropped wherever they land.
   void drain(std::vector<text::Delta> &out) {
     for (;;) {
-      const size_t close = buf_.find(kInvokeClose);
-      if (close == npos) return;  // an unfinished block waits for the next chunk
-      const size_t open = buf_.rfind(kInvokeOpen, close);
-      if (open == npos) {
-        // No matching open tag: keep the tag in the buffer so finish() passes it through unchanged.
+      const size_t tag = buf_.find(kAtemPrefix);
+      if (tag == npos) {
+        const size_t max_keep = buf_.size() < kAtemPrefix.size() - 1 ? buf_.size() : kAtemPrefix.size() - 1;
+        size_t keep = 0;
+        for (size_t n = max_keep; n > 0; --n)
+          if (buf_.compare(buf_.size() - n, n, kAtemPrefix, 0, n) == 0) { keep = n; break; }
+        const size_t take = buf_.size() - keep;
+        if (take > 0) {
+          std::string prefix = buf_.substr(0, take);
+          strip_call_wrappers(prefix);
+          if (!prefix.empty()) inner_->feed(prefix, out);
+          buf_.erase(0, take);
+        }
         return;
       }
-      const size_t end = close + kInvokeClose.size();
-      std::string block = buf_.substr(open, end - open);
-      std::string prefix = buf_.substr(0, open);
-      strip_call_wrappers(prefix);
-      if (!prefix.empty()) inner_->feed(prefix, out);
-      std::string xml = to_qwen_xml(block);
-      inner_->feed(xml.empty() ? std::string_view(block) : std::string_view(xml), out);
-      buf_.erase(0, end);
+      if (tag > 0) {
+        std::string prefix = buf_.substr(0, tag);
+        strip_call_wrappers(prefix);
+        if (!prefix.empty()) inner_->feed(prefix, out);
+        buf_.erase(0, tag);
+        continue;
+      }
+      // buf_ starts with "<atem:"
+      if (buf_.compare(0, kInvokeOpen.size(), kInvokeOpen) == 0) {
+        const size_t close = buf_.find(kInvokeClose);
+        if (close == npos) return;  // an unfinished block waits for the next chunk
+        std::string block = buf_.substr(0, close + kInvokeClose.size());
+        std::string xml = to_qwen_xml(block);
+        inner_->feed(xml.empty() ? std::string_view(block) : std::string_view(xml), out);
+        buf_.erase(0, close + kInvokeClose.size());
+        continue;
+      }
+      if (buf_.compare(0, kCallsOpen.size(), kCallsOpen) == 0) { buf_.erase(0, kCallsOpen.size()); continue; }
+      if (buf_.compare(0, kCallsClose.size(), kCallsClose) == 0) { buf_.erase(0, kCallsClose.size()); continue; }
+      // another atem tag (or a partial one): wait for its end; pass it through unchanged.
+      const size_t gt = buf_.find('>');
+      if (gt == npos) return;
+      inner_->feed(std::string_view(buf_.data(), gt + 1), out);
+      buf_.erase(0, gt + 1);
     }
   }
 
