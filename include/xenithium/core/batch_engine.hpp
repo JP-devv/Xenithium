@@ -51,6 +51,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <cstdio>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -203,6 +204,9 @@ class StepModel {
   virtual bool conf_replays(std::span<const int> slots, std::span<const int> rows) const { (void)slots, (void)rows; return false; }
   virtual double conf_update_ms(int sequences, int rows) const { (void)sequences, (void)rows; return 0; }
   virtual std::vector<float> draft_probs(int slot) const { (void)slot; return {}; }
+  // Diagnostic (XEN_GRAMMAR_DRAFT_LOG): each of the slot's last draft rows' 16 drafter candidates, best first (empty:
+  // unknown).
+  virtual std::vector<int32_t> draft_cands(int slot) const { (void)slot; return {}; }
   // KV positions one decode step of a sequence at draft depth d writes past its position (the verify rows and the drafter
   // passes after it, up to the next drafts; d 0: the one row). Default: the MTP drafter's.
   virtual int64_t kv_ahead(int depth) const { return depth > 0 ? 2 + 2 * static_cast<int64_t>(depth) : 1; }
@@ -273,9 +277,21 @@ class StepModel {
   // largest T the model serves (0 = none: logits() only). The engine uses it when every host request of the step reads
   // only its top_k (Sampler::cands_ok, no mask, no logprobs).
   virtual int cand_tiles() const { return 0; }
+  // The equal parts logits_cands' rows come in (cards: each part's top T tiles of 16 per HeadCands::run, a part's tiles
+  // together). 0 = unknown: no masked candidates (BatchEngine::masked_cands needs each part's bound).
+  virtual int cand_cards() const { return 0; }
   virtual int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) {
     (void)rows, (void)T, (void)ids, (void)vals;
     return 0;
+  }
+  // Candidates under token masks: masks[r] = row r's allowed tokens (bit t of word t / 64; null = no mask). Each part
+  // then selects its T tiles by their best allowed value (a tile with none allowed ranks below every other), so a
+  // masked row's allowed candidates decide it (BatchEngine::masked_cands, selected = true). The values returned are
+  // still all 16 of each tile. A model without it ignores the masks (cand_masks() false).
+  virtual bool cand_masks() const { return false; }
+  virtual int logits_cands_masked(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals, const uint64_t *const *masks) {
+    (void)masks;
+    return logits_cands(rows, T, ids, vals);
   }
   // Shared KV pages. kv_pool_tokens() > 0: the slots share a pool of that many tokens of KV, and a
   // sequence holds pages only for the positions it reserved: kv_reserve(slot, tokens) gives positions [0, tokens) of
@@ -454,6 +470,10 @@ struct BatchConfig {
   // to kDepthMax), not only the drafter's depth for this many sequences. A copy is right far more often than a draft,
   // so at 2-4 streams it fills segments the depth table keeps short. Needs `lookup`; lossless like it.
   bool lookup_deep = true;
+  // Jump-forward: a constrained request whose grammar forces its next tokens (TokenConstraint::forced: a key, a
+  // closing bracket, a fixed literal) verifies those as its drafts, instead of the drafter's, when the drafter's first
+  // draft is not allowed there. Lossless: they are drafts, checked like any other.
+  bool jump_forward = true;
   // Rows by the drafts' confidence: with a model that offers it (StepModel::conf_layouts), a step's rows go to the
   // drafts most likely accepted - k requests verify b rows, the rest b2 - among a fixed set of layouts whose step
   // graphs were recorded ahead, the one of the most expected tokens per ms (StepModel::conf_update_ms). A draft's
@@ -557,6 +577,21 @@ class BatchEngine final : public Engine {
     std::deque<std::pair<size_t, std::vector<int32_t>>> lk_pend;
     float lk_yield = 1.f, df_yield = 4.f;
     bool lk_used = false;
+    bool jf_used = false;  // the drafts from jf_from on are the grammar's forced tokens (jump_forward)
+    int jf_from = 0;
+    // XEN_GRAMMAR_DRAFT_LOG: the step's first draft the grammar rules out (pos -1: none), its drafter candidates and
+    // which of them the grammar allows there; logged with the target's token at that position after the verify
+    struct Rejected {
+      int pos = -1, forced = 0;
+      int32_t draft = -1;
+      int32_t cand[16] = {};
+      uint16_t allowed = 0;
+      bool have = false, tree = false;
+    } rej;
+    // how often its allowed candidates could not decide a row (an average: a miss counts 1); above kCandMiss the
+    // request asks for full rows, with a step on candidates every kCandProbe to see whether that changed
+    mutable float cand_miss = 0.0f;
+    mutable uint32_t cand_probe = 0;  // the drafts are the grammar's forced tokens (BatchConfig::jump_forward)
     bool lay_draft = false;  // drafting in pick_layout's last layout (kept unless another leads by kLayStick)
     bool lay_deep = false;  // in pick_deep's deeper class (kept likewise)
     std::vector<float> conf;  // its drafts' probabilities under the drafter (StepModel::draft_probs; empty: unknown)
@@ -568,6 +603,7 @@ class BatchEngine final : public Engine {
     const int32_t *cid = nullptr;  // the row's candidates instead of row (cn > 0)
     const float *cval = nullptr;
     int cn = 0;
+    bool cmasked = false;  // the candidates were selected under the request's mask (StepModel::logits_cands_masked)
     int32_t tok = -1;
     TokenLogprob lp;
     bool has_lp = false;
@@ -575,6 +611,10 @@ class BatchEngine final : public Engine {
 
   void loop();
   bool is_stop(const Req &r, int32_t tok) const;
+  bool jump_forward(Req &r);
+  static constexpr float kCandMiss = 0.15f;
+  static constexpr uint32_t kCandProbe = 16;
+  static void cand_observe(const Req &r, bool decided);
   // Emits token `tok` for r (appends to ev); returns the finish reason (none = continues).
   Finish emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev);
   // Logprobs on the model's side (device_logprobs) for the rows of the last step / verify:
@@ -584,6 +624,34 @@ class BatchEngine final : public Engine {
   // or 0 when one of them reads more than its top_k (a mask, a modifier, top_k off or above cand_tiles(), logprobs
   // without device_logprobs() or above kDevLpTop best).
   int cands_for(const std::vector<const Req *> &reqs) const;
+
+ public:
+  // A constrained row on the candidate path. ids / vals: the row's n candidates, `parts` equal blocks of whole 16-column
+  // tiles, each block holding its part's T best tiles (by tile maximum; HeadCands). Keeps the allowed candidates in
+  // fid / fval and says whether a draw over them is the draw over the masked full row: every allowed token is a
+  // candidate, or the need-th best allowed candidate (need = top_k, 1 for greedy) beats every part's bound strictly (a
+  // token outside the candidates is at most its part's T-th best tile maximum). An all-zero mask is no mask (as
+  // Sampler::prepare): every candidate kept, exact. selected: the tiles were selected by their best ALLOWED value
+  // (logits_cands_masked), so the bound is each part's T-th best allowed tile maximum (a tile without an allowed
+  // candidate: -inf; a part with fewer than T such tiles returned all its allowed tokens).
+  static bool masked_cands(const uint64_t *allowed, int64_t vocab, const int32_t *ids, const float *vals, int n, int T, int parts, int need,
+                           std::vector<int32_t> &fid, std::vector<float> &fval, bool selected = false);
+
+ private:
+  // A request's draw on its candidate row under its constraint (sample_rows): -1 = the full row decides.
+  int32_t masked_pick(Req &r, const int32_t *ids, const float *vals, int n, bool selected);
+  // The masks of a step's rows for logits_cands_masked (row_mask_, row_masked_): a constrained request's row j has the
+  // mask of the state its path leaves (the drafts before it accepted on a copy of its constraint); null = none.
+  // parents[k] = request k's tree (null = a chain). Returns whether any row has a mask.
+  bool step_masks(const std::vector<Req *> &reqs, const std::vector<int> &rr, const std::vector<int> &off, const int32_t *toks,
+                  const std::vector<const int *> &parents, int rows);
+  int cands_masked(int rows, int T, bool masks);
+  std::vector<uint64_t> mask_buf_;          // the rows' masks (step_masks)
+  std::vector<const uint64_t *> row_mask_;  // per row: into mask_buf_, or null
+  std::vector<uint8_t> row_masked_;         // per row: its candidates were selected under its mask
+  // Whether the constraint constrains a step whose rows carry these tokens (drafts): it constrains now, or it waits for a
+  // token among them (a draft </think>: the rows after it are constrained).
+  static bool constrains(const Req &r, const int32_t *t, int n);
   static constexpr int kDevLpTop = 20;  // the most top_logprobs the model's records carry (kernels::kLpMaxTop)
   void retire(size_t i, Finish f);
   // pages for the next decode step of the requests in cand (indexes in active_), oldest admitted first; when
@@ -719,6 +787,7 @@ class BatchEngine final : public Engine {
   bool stop_ = false;
 
   mutable std::mutex stats_mu_;
+  std::FILE *draft_log_ = nullptr;  // XEN_GRAMMAR_DRAFT_LOG (Req::rej)
   Stats stats_;
   LoopClock loop_clock_;              // under stats_mu_
   std::vector<SlotInfo> slots_pub_;  // under stats_mu_: the active requests as of the last loop
@@ -757,6 +826,7 @@ class BatchEngine final : public Engine {
   // first token does not keep its request out of the step that follows it.
   void publish_early(std::vector<Event> &evs);
   std::vector<float> logits_;
+  int cand_T_ = 0;  // the T of the step's candidate rows
   std::vector<int32_t> cand_ids_;  // the step's candidate rows (StepModel:logits_cands)
   std::vector<float> cand_vals_;
   std::deque<std::pair<int, double>> pf_samples_;  // recent prefill calls: (rows, ms)

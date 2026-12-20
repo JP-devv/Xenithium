@@ -708,6 +708,7 @@ class Model {
   // Each of the slot's last DFlash chain drafts' probability under the drafter (arch::DFlash::draft_probs; empty after
   // a tree or without the drafter).
   std::vector<float> draft_probs(int slot) const;
+  std::vector<int32_t> draft_cands(int slot) const { return dflash_ ? dflash_->draft_cands(slot) : std::vector<int32_t>{}; }
   // Whether verify_batch of these slots with these rows each (in step order) would replay a recorded step graph now:
   // the key it would take (rows, segment word, parities, bound bucket) is in the graph cache. No graph is recorded.
   [[nodiscard]] bool verify_replays(std::span<const int> seg_slots, std::span<const int> rows) const;
@@ -886,7 +887,7 @@ class Model {
   void logits(int rows, std::vector<float> &out);
   // Each row's sampling candidates instead of the whole row: both cards' top T 16-column tiles by the bf16-rounded
   // maximum (arch::HeadCands), ids / vals [rows][n], n = 2 x T x 16 returned; vals as logits().
-  int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals);
+  int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals, const uint64_t *const *masks = nullptr);
   // Log-softmax statistics of the head's current rows on the cards (kernels/head/logprob.hpp):
   // rec = [card][rows][kLpRec] records, xt[r] = the bf16 logit of targets[r] (+inf where < 0: no
   // target). The head's rows: the last step / verify, or a prefill slice inside on_rows. Waits.

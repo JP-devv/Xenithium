@@ -3,6 +3,8 @@
 #include "xenithium/util/host_mem.hpp"
 
 #include <algorithm>
+#include <bit>
+#include <functional>
 #include <numeric>
 #include <atomic>
 #include <cmath>
@@ -114,6 +116,10 @@ struct BatchEngine::Pool {
 };
 
 BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(cfg)) {
+  if (const auto p = util::env_text("XEN_GRAMMAR_DRAFT_LOG"); p && !p->empty()) {
+    draft_log_ = std::fopen(std::string(*p).c_str(), "a");
+    if (!draft_log_) std::fprintf(stderr, "engine: XEN_GRAMMAR_DRAFT_LOG %s cannot be opened: no draft log\n", std::string(*p).c_str());
+  }
   if (cfg_.model.max_model_len <= 0 || cfg_.model.max_model_len > m_.capacity())
     cfg_.model.max_model_len = static_cast<int32_t>(m_.capacity());
   cfg_.model.prompt_logprobs = m_.prompt_logprobs();
@@ -148,6 +154,7 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
 
 BatchEngine::~BatchEngine() {
   stop();
+  if (draft_log_) std::fclose(draft_log_);
   // the prefix cache's snapshots go back to the model (a later engine over the same model would
   // otherwise find its snapshot pool held by this one's)
   if (pc_on_)
@@ -333,6 +340,70 @@ std::pair<double, double> BatchEngine::pf_fit() const {
   return {a, b};
 }
 
+// The drafts against the request's grammar: the first one it does not allow (a chain: walked on a copy of the
+// constraint; a tree: its first draft only) cannot be accepted, nor can any after it on its path. Counted
+// (grammar_rejected_*). Jump-forward then puts the grammar's forced tokens from that point in those rows, when it forces
+// any (a chain, at most as many rows as the drafter's drafts: the step's layout holds). An allowed draft stays: it is
+// the model's own split of the forced text more often than the grammar's longest tokens are (measured: forced drafts
+// in place of allowed ones were accepted 77 times in 470 steps). r.jf_from = the first forced row's draft index.
+bool BatchEngine::jump_forward(Req &r) {
+  r.jf_from = 0;
+  if (!r.constraint || r.drafts.empty() || r.lk_used) return false;
+  const uint64_t *al = r.constraint->allowed();  // null: this position is free (or before </think>); a later one may not be
+  auto ok = [](const uint64_t *m, int32_t t) { return !m || ((m[static_cast<size_t>(t) >> 6] >> (t & 63)) & 1); };
+  const int n = static_cast<int>(r.drafts.size());
+  int bad = -1;
+  std::unique_ptr<TokenConstraint> c;
+  if (!ok(al, r.drafts[0])) {
+    bad = 0;
+  } else if (r.tree.empty() && n > 1 && (c = r.constraint->clone())) {
+    c->accept(r.drafts[0]);
+    for (int i = 1; i < n; ++i) {
+      if (!ok(c->allowed(), r.drafts[static_cast<size_t>(i)])) {
+        bad = i;
+        break;
+      }
+      c->accept(r.drafts[static_cast<size_t>(i)]);
+    }
+  }
+  if (bad < 0) return false;
+  if (draft_log_) {  // the candidates at the first ruled-out draft, and which the grammar allows there
+    const uint64_t *mk = bad == 0 ? al : c->allowed();
+    const auto cv = m_.draft_cands(r.slot);
+    auto &x = r.rej;
+    x = {};
+    x.pos = bad;
+    x.draft = r.drafts[static_cast<size_t>(bad)];
+    x.tree = !r.tree.empty();
+    if (cv.size() >= static_cast<size_t>(bad + 1) * 16) {
+      x.have = true;
+      for (int b = 0; b < 16; ++b) {
+        x.cand[b] = cv[static_cast<size_t>(bad) * 16 + static_cast<size_t>(b)];
+        if (ok(mk, x.cand[b])) x.allowed |= static_cast<uint16_t>(1u << b);
+      }
+    }
+    std::vector<int32_t> f;
+    (bad == 0 ? r.constraint.get() : c.get())->forced(f, 4);
+    x.forced = static_cast<int>(f.size());
+  }
+  {
+    std::lock_guard<std::mutex> lk(stats_mu_);
+    stats_.grammar_rejected_steps++;
+    stats_.grammar_rejected_drafts += static_cast<uint64_t>(r.tree.empty() ? n - bad : n);  // a tree: every node under its root
+  }
+  if (!cfg_.jump_forward) return false;
+  std::vector<int32_t> f;
+  (bad == 0 ? r.constraint.get() : c.get())->forced(f, n - bad);
+  if (f.empty()) return false;
+  r.drafts.resize(static_cast<size_t>(bad));
+  r.drafts.insert(r.drafts.end(), f.begin(), f.end());
+  r.tree.clear();
+  r.conf.clear();
+  r.jf_from = bad;
+  return true;
+}
+
+
 bool BatchEngine::is_stop(const Req &r, int32_t tok) const {
   const auto &st = r.params.stop_token_ids;
   if (std::find(st.begin(), st.end(), tok) != st.end()) return true;
@@ -384,8 +455,8 @@ void BatchEngine::sample_rows(std::vector<Pick> &picks) {
   parallel(picks.size(), [&](size_t i) {
     Pick &p = picks[i];
     Req &r = *p.r;
-    if (p.cn > 0) {  // candidates (no mask, no logprobs); -1 = nothing finite kept: the full row decides below
-      p.tok = r.sampler->sample_cands(p.cid, p.cval, p.cn);
+    if (p.cn > 0) {  // candidates (no logprobs); -1 = nothing finite kept, or a mask they cannot decide: the full row below
+      p.tok = r.constraint ? masked_pick(r, p.cid, p.cval, p.cn, p.cmasked) : r.sampler->sample_cands(p.cid, p.cval, p.cn);
       return;
     }
     const uint64_t *allowed = r.constraint ? r.constraint->allowed() : nullptr;
@@ -405,10 +476,138 @@ int BatchEngine::cands_for(const std::vector<const Req *> &reqs) const {
     if (!r->host) continue;
     // logprobs of a candidate row come from the model's records (device_logprobs)
     const bool lp_ok = r->params.logprobs < 0 || (m_.device_logprobs() && r->params.logprobs <= kDevLpTop);
-    if (!r->sampler || r->constraint || !lp_ok || !r->sampler->cands_ok(tmax)) return 0;
+    if (!r->sampler || !lp_ok) return 0;
+    if (r->constraint) {
+      // a token mask reads the row's allowed candidates (masked_cands): every tile there is, for the most exact rows
+      if (m_.cand_cards() <= 0 || !r->sampler->cands_ok_masked(tmax)) return 0;
+      // a request whose rows its candidates often cannot decide (a sampled one whose top_k reaches past the allowed
+      // candidates) reads full rows: a step that falls back fetches both, a walk that stops early loses its drafts
+      if (r->cand_miss > kCandMiss && ++r->cand_probe % kCandProbe != 0) return 0;
+      T = std::max(T, tmax);
+      continue;
+    }
+    if (!r->sampler->cands_ok(tmax)) return 0;
     T = std::max(T, r->params.top_k);
   }
   return T;
+}
+
+bool BatchEngine::step_masks(const std::vector<Req *> &reqs, const std::vector<int> &rr, const std::vector<int> &off, const int32_t *toks,
+                             const std::vector<const int *> &parents, int rows) {
+  const size_t W = static_cast<size_t>((m_.vocab() + 63) / 64);
+  if (mask_buf_.size() < static_cast<size_t>(rows) * W) mask_buf_.resize(static_cast<size_t>(rows) * W);
+  row_mask_.assign(static_cast<size_t>(rows), nullptr);
+  std::atomic<bool> any{false};
+  auto bit = [](const uint64_t *m, int32_t t) { return !m || ((m[static_cast<size_t>(t) >> 6] >> (t & 63)) & 1); };
+  // each request on its own thread (its rows of row_mask_ / mask_buf_ are its own)
+  parallel(reqs.size(), [&](size_t k) {
+    Req *r = reqs[k];
+    if (!r || !r->constraint) return;
+    const int n = rr[k], o = off[k];
+    const int32_t *t = toks + o;
+    const int *par = parents[k];
+    std::vector<std::unique_ptr<TokenConstraint>> st(static_cast<size_t>(n));
+    std::vector<uint8_t> live(static_cast<size_t>(n), 0);  // row j's state is known (its path's drafts allowed)
+    auto put = [&](int j, const uint64_t *m) {
+      if (!m || std::all_of(m, m + W, [](uint64_t w) { return w == 0; })) return;  // an all-zero mask is no mask (Sampler::prepare)
+      uint64_t *dst = mask_buf_.data() + static_cast<size_t>(o + j) * W;
+      std::copy(m, m + W, dst);
+      row_mask_[static_cast<size_t>(o + j)] = dst;
+      any = true;
+    };
+    put(0, r->constraint->allowed());
+    live[0] = 1;
+    for (int j = 1; j < n; ++j) {
+      const int p = par ? par[j] : j - 1;
+      if (p < 0 || p >= j || !live[static_cast<size_t>(p)]) continue;
+      if (!bit(row_mask_[static_cast<size_t>(o + p)], t[j])) continue;  // the path through a disallowed draft: never walked
+      TokenConstraint *from = p == 0 ? r->constraint.get() : st[static_cast<size_t>(p)].get();
+      // a chain steps one copy along (its parent row is done with it); a tree copies its parent's state
+      std::unique_ptr<TokenConstraint> c = (!par && p > 0) ? std::move(st[static_cast<size_t>(p)]) : from->clone();
+      if (!c) break;  // the constraint cannot copy itself: the rows after are selected without masks
+      c->accept(t[j]);
+      put(j, c->allowed());
+      live[static_cast<size_t>(j)] = 1;
+      st[static_cast<size_t>(j)] = std::move(c);
+    }
+  });
+  return any.load();
+}
+
+int BatchEngine::cands_masked(int rows, int T, bool masks) {
+  row_masked_.assign(static_cast<size_t>(rows), 0);
+  if (!masks) return m_.logits_cands(rows, T, cand_ids_, cand_vals_);
+  for (int i = 0; i < rows; ++i) row_masked_[static_cast<size_t>(i)] = row_mask_[static_cast<size_t>(i)] != nullptr;
+  return m_.logits_cands_masked(rows, T, cand_ids_, cand_vals_, row_mask_.data());
+}
+
+void BatchEngine::cand_observe(const Req &r, bool decided) {
+  r.cand_miss += ((decided ? 0.0f : 1.0f) - r.cand_miss) * 0.2f;
+  if (!decided && r.cand_miss > kCandMiss) r.cand_probe = 0;
+}
+
+bool BatchEngine::masked_cands(const uint64_t *allowed, int64_t vocab, const int32_t *ids, const float *vals, int n, int T, int parts, int need,
+                               std::vector<int32_t> &fid, std::vector<float> &fval, bool selected) {
+  fid.clear();
+  fval.clear();
+  int64_t total = 0;
+  for (int64_t w = 0; w < (vocab + 63) / 64; ++w) total += std::popcount(allowed[w]);
+  if (total == 0) {  // no mask
+    fid.assign(ids, ids + n);
+    fval.assign(vals, vals + n);
+    return true;
+  }
+  for (int i = 0; i < n; ++i)
+    if (ids[i] >= 0 && ids[i] < vocab && ((allowed[ids[i] >> 6] >> (ids[i] & 63)) & 1)) fid.push_back(ids[i]), fval.push_back(vals[i]);
+  if (static_cast<int64_t>(fid.size()) == total) return true;  // every allowed token is here
+  if (need < 1 || static_cast<int>(fid.size()) < need || T < 1 || parts < 1 || n % 16 != 0 || (n / 16) % parts != 0) return false;
+  const int per = n / 16 / parts;  // tiles per part
+  if (per < T) return false;
+  float bound = -std::numeric_limits<float>::infinity();
+  std::vector<float> mx(static_cast<size_t>(per));
+  for (int c = 0; c < parts; ++c) {
+    for (int i = 0; i < per; ++i) {
+      const size_t at = (static_cast<size_t>(c) * per + i) * 16;
+      const float *v = vals + at;
+      if (!selected) {
+        mx[static_cast<size_t>(i)] = *std::max_element(v, v + 16);
+        continue;
+      }
+      float m = -std::numeric_limits<float>::infinity();  // the tile's best allowed value (its selection key)
+      for (int j = 0; j < 16; ++j) {
+        const int32_t id = ids[at + static_cast<size_t>(j)];
+        if (id >= 0 && id < vocab && ((allowed[id >> 6] >> (id & 63)) & 1)) m = std::max(m, v[j]);
+      }
+      mx[static_cast<size_t>(i)] = m;
+    }
+    // the part's T-th best tile maximum: a tile it did not return has no larger maximum
+    std::nth_element(mx.begin(), mx.begin() + (T - 1), mx.end(), std::greater<float>());
+    bound = std::max(bound, mx[static_cast<size_t>(T - 1)]);
+  }
+  std::vector<float> top(fval);
+  std::nth_element(top.begin(), top.begin() + (need - 1), top.end(), std::greater<float>());
+  return top[static_cast<size_t>(need - 1)] > bound;
+}
+
+int32_t BatchEngine::masked_pick(Req &r, const int32_t *ids, const float *vals, int n, bool selected) {
+  const uint64_t *allowed = r.constraint->allowed();
+  if (!allowed) return r.sampler->sample_cands(ids, vals, n);  // waiting (</think>) or done: no mask
+  thread_local std::vector<int32_t> fid;
+  thread_local std::vector<float> fval;
+  const int need = r.sampler->greedy_pick() ? 1 : r.params.top_k;
+  const bool ok = masked_cands(allowed, m_.vocab(), ids, vals, n, cand_T_, m_.cand_cards(), need, fid, fval, selected);
+  cand_observe(r, ok);  // plain decode steps count too (cands_for's switch to full rows)
+  if (!ok) return -1;
+  return r.sampler->sample_cands(fid.data(), fval.data(), static_cast<int>(fid.size()));
+}
+
+bool BatchEngine::constrains(const Req &r, const int32_t *t, int n) {
+  if (!r.constraint) return false;
+  const int32_t w = r.constraint->waiting_for();
+  if (w < 0) return true;
+  for (int j = 0; j < n; ++j)
+    if (t[j] == w) return true;
+  return false;
 }
 
 void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::pair<size_t, Finish>> &done, uint64_t &gen_add) {
@@ -542,28 +741,50 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   // at each row: the draws a chain would make along the same tokens); constrained requests and the lookup's drafts
   // verify as a chain (exact either way, the rows of a chain follow the tokens before them)
   std::vector<uint8_t> is_tree(static_cast<size_t>(N), 0);
+  std::vector<uint8_t> act(static_cast<size_t>(N), 0);  // the constraint constrains this step's rows (constrains())
   std::vector<int> paths(static_cast<size_t>(rows), 0);
   for (int k = 0; k < N; ++k) {
     const Req &r = *active_[dec[static_cast<size_t>(k)]];
     int32_t *t = toks.data() + off[static_cast<size_t>(k)];
     t[0] = r.next;
     for (int j = 1; j < rr[static_cast<size_t>(k)]; ++j) t[j] = j < rv[static_cast<size_t>(k)] ? r.drafts[static_cast<size_t>(j - 1)] : t[0];
-    const bool tree = step_trees && rr[static_cast<size_t>(k)] > 1 && !r.constraint && !r.lk_used &&
+    // a constraint still waiting for </think> with none among the drafts constrains none of the rows: the request
+    // verifies and draws as an unconstrained one (tree, prepared rows, candidates)
+    act[static_cast<size_t>(k)] = constrains(r, t + 1, rr[static_cast<size_t>(k)] - 1);
+    // a constrained request walks its tree too: the walk takes one path from the root, its constraint accepting each
+    // token before the next row's draw, so every row's mask is the state its path left (as along a chain)
+    const bool tree = step_trees && rr[static_cast<size_t>(k)] > 1 && !r.lk_used &&
                       r.tree.size() >= static_cast<size_t>(rr[static_cast<size_t>(k)]);  // (a prefix of the tree's rows)
     is_tree[static_cast<size_t>(k)] = tree;
     segs.push_back({r.slot, t, rr[static_cast<size_t>(k)], tree ? r.tree.data() : nullptr});
     host |= r.host;
   }
   m_.verify(segs);
+  // the rows' masks while the cards verify (the picks below wait for them)
+  int cand_T = 0;
+  bool masks = false;
+  if (host) {
+    std::vector<const Req *> hr;
+    for (int k = 0; k < N; ++k) hr.push_back(active_[dec[static_cast<size_t>(k)]].get());
+    cand_T = cands_for(hr);
+    if (cand_T > 0 && m_.cand_masks()) {
+      std::vector<Req *> rq;
+      std::vector<const int *> par;
+      for (int k = 0; k < N; ++k) {
+        Req *q = active_[dec[static_cast<size_t>(k)]].get();
+        rq.push_back(act[static_cast<size_t>(k)] ? q : nullptr);
+        par.push_back(is_tree[static_cast<size_t>(k)] ? q->tree.data() : nullptr);
+      }
+      masks = step_masks(rq, rv, off, toks.data(), par, rows);  // the rows with drafts (rv), not the padding
+    }
+  }
   std::vector<int32_t> dev(static_cast<size_t>(rows));
   m_.picks(rows, dev.data());
   // when every host request reads only its top_k, each row's candidates (both cards' top T tiles) instead of the
   // whole rows; cn = candidates per row, 0 = full rows in logits_
   int cn = 0;
   if (host) {
-    std::vector<const Req *> hr;
-    for (int k = 0; k < N; ++k) hr.push_back(active_[dec[static_cast<size_t>(k)]].get());
-    if (const int T = cands_for(hr); T > 0) cn = m_.logits_cands(rows, T, cand_ids_, cand_vals_);
+    if (cand_T > 0) cand_T_ = cand_T, cn = cands_masked(rows, cand_T, masks);
     else m_.logits(rows, logits_);
   }
   // device logprobs: every row of a greedy request that wants them (its token there is the pick)
@@ -590,7 +811,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       Req &r = *active_[dec[static_cast<size_t>(k)]];
       prepared[static_cast<size_t>(k)] = lp_ready[static_cast<size_t>(k)] = 0;
       if (!r.host) continue;
-      prepared[static_cast<size_t>(k)] = r.sampler && !r.constraint;
+      prepared[static_cast<size_t>(k)] = r.sampler && !act[static_cast<size_t>(k)];
       lp_ready[static_cast<size_t>(k)] = r.params.logprobs >= 0;
       if (!prepared[static_cast<size_t>(k)] && !lp_ready[static_cast<size_t>(k)]) continue;
       const int rk = rr[static_cast<size_t>(k)];
@@ -625,7 +846,31 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     bool empty = false;
     for (int k = 0; k < N && !empty; ++k) {
       const Req &r = *active_[dec[static_cast<size_t>(k)]];
-      for (int j = 0; r.host && j < rr[static_cast<size_t>(k)]; ++j) empty |= r.prep[static_cast<size_t>(j)].idx.empty() && r.prep[static_cast<size_t>(j)].pick < 0;
+      for (int j = 0; r.host && prepared[static_cast<size_t>(k)] && j < rr[static_cast<size_t>(k)]; ++j)
+        empty |= r.prep[static_cast<size_t>(j)].idx.empty() && r.prep[static_cast<size_t>(j)].pick < 0;
+    }
+    // a constrained request's first row on its allowed candidates (its mask now: the state before the step) must be
+    // decidable there; a later row that is not ends the request's walk at that row (the chain below)
+    std::vector<int32_t> fid;
+    std::vector<float> fval;
+    for (int k = 0; k < N && !empty; ++k) {
+      Req &r = *active_[dec[static_cast<size_t>(k)]];
+      if (!r.host || !r.sampler || prepared[static_cast<size_t>(k)]) continue;
+      const size_t row_i = static_cast<size_t>(off[static_cast<size_t>(k)]);
+      const int32_t *ci = cand_ids_.data() + row_i * cn;
+      const float *cv = cand_vals_.data() + row_i * cn;
+      Sampler::Row w;
+      const uint64_t *al = r.constraint ? r.constraint->allowed() : nullptr;
+      const bool ok = !al || masked_cands(al, m_.vocab(), ci, cv, cn, cand_T_, m_.cand_cards(), r.sampler->greedy_pick() ? 1 : r.params.top_k, fid, fval,
+                                          row_masked_[row_i] != 0);
+      if (al) cand_observe(r, ok);
+      if (!ok) {
+        empty = true;
+        break;
+      }
+      if (al) r.sampler->prepare_cands(fid.data(), fval.data(), static_cast<int>(fid.size()), w);
+      else r.sampler->prepare_cands(ci, cv, cn, w);
+      empty |= w.idx.empty() && w.pick < 0;
     }
     if (empty) {
       cn = 0;
@@ -656,6 +901,9 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     int keep = 0;
     Finish f = Finish::none;
     if (is_tree[k]) {  // from the root, the child whose token is the row's pick (greedy: the device picks)
+      std::vector<int32_t> tfid;  // a constrained row's allowed candidates (this request's thread)
+      std::vector<float> tfval;
+      Sampler::Row trow;
       const int *par = r.tree.data();
       int *path = paths.data() + off[k];
       for (int j = 0;;) {
@@ -663,7 +911,24 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
         int32_t tok = dev[row_i];
         if (r.sampler) {  // the sampler's draw at this row (prepared along the row's path)
           const float *srow = r.host && cn == 0 ? logits_.data() + row_i * V : nullptr;
-          tok = prepared[k] ? r.sampler->speculate_row(r.prep[static_cast<size_t>(j)], srow, m_.vocab(), -1) : r.sampler->speculate(srow, m_.vocab(), -1);
+          if (prepared[k]) {
+            tok = r.sampler->speculate_row(r.prep[static_cast<size_t>(j)], srow, m_.vocab(), -1);
+          } else if (cn > 0) {  // constrained, on candidates (as the chain below; the root was checked above)
+            const int32_t *ci = cand_ids_.data() + row_i * static_cast<size_t>(cn);
+            const float *cv = cand_vals_.data() + row_i * static_cast<size_t>(cn);
+            const uint64_t *al = r.constraint ? r.constraint->allowed() : nullptr;
+            if (al && !masked_cands(al, m_.vocab(), ci, cv, cn, cand_T_, m_.cand_cards(), r.sampler->greedy_pick() ? 1 : r.params.top_k, tfid, tfval,
+                                    row_masked_[row_i] != 0)) {
+          cand_observe(r, false);
+          break;
+        }
+            if (al) r.sampler->prepare_cands(tfid.data(), tfval.data(), static_cast<int>(tfid.size()), trow);
+            else r.sampler->prepare_cands(ci, cv, cn, trow);
+            if (trow.idx.empty() && trow.pick < 0) break;
+            tok = r.sampler->speculate_row(trow, nullptr, m_.vocab(), -1);
+          } else {
+            tok = r.sampler->speculate(srow, m_.vocab(), -1, r.constraint ? r.constraint->allowed() : nullptr);
+          }
         }
         TokenLogprob lp;
         if (r.params.logprobs >= 0) {  // a greedy request's logprobs: the device's, or the host's from the row (as a chain's)
@@ -689,15 +954,35 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       acc[k].path = path;
       return;
     }
+    std::vector<int32_t> cfid;  // a constrained row's allowed candidates (this request's thread)
+    std::vector<float> cfval;
+    Sampler::Row crow;
     for (int j = 0; j < rk; ++j) {
       // row j's distribution gives the token after t[j]; the draft there is t[j + 1]
       const size_t row_i = static_cast<size_t>(off[k]) + static_cast<size_t>(j);
       const float *row = r.host && cn == 0 ? logits_.data() + row_i * V : nullptr;  // candidates = prepared rows
       const int32_t draft = j + 1 < rk ? t[j + 1] : -1;
       int32_t tok = dev[row_i];
-      if (r.sampler)
-        tok = prepared[k] ? r.sampler->speculate_row(r.prep[static_cast<size_t>(j)], row, m_.vocab(), draft)
-                          : r.sampler->speculate(row, m_.vocab(), draft, r.constraint ? r.constraint->allowed() : nullptr);
+      if (r.sampler && prepared[k]) {
+        tok = r.sampler->speculate_row(r.prep[static_cast<size_t>(j)], row, m_.vocab(), draft);
+      } else if (r.sampler && r.host && cn > 0) {
+        // a constrained row on its allowed candidates (the mask of the state its earlier rows left); one they cannot
+        // decide ends the walk here: the tokens so far stand, the next step decides this row (row 0 was checked above)
+        const int32_t *ci = cand_ids_.data() + row_i * static_cast<size_t>(cn);
+        const float *cv = cand_vals_.data() + row_i * static_cast<size_t>(cn);
+        const uint64_t *al = r.constraint ? r.constraint->allowed() : nullptr;
+        if (al && !masked_cands(al, m_.vocab(), ci, cv, cn, cand_T_, m_.cand_cards(), r.sampler->greedy_pick() ? 1 : r.params.top_k, cfid, cfval,
+                                row_masked_[row_i] != 0)) {
+          cand_observe(r, false);
+          break;
+        }
+        if (al) r.sampler->prepare_cands(cfid.data(), cfval.data(), static_cast<int>(cfid.size()), crow);
+        else r.sampler->prepare_cands(ci, cv, cn, crow);
+        if (crow.idx.empty() && crow.pick < 0) break;
+        tok = r.sampler->speculate_row(crow, nullptr, m_.vocab(), draft);
+      } else if (r.sampler) {
+        tok = r.sampler->speculate(row, m_.vocab(), draft, r.constraint ? r.constraint->allowed() : nullptr);
+      }
       TokenLogprob lp;
       if (r.params.logprobs >= 0 && r.host && cn > 0) {
         lp_later[k].push_back({e.logprobs.size(), row_i, tok});  // from the model's records after the walk
@@ -749,9 +1034,9 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     if (fin[static_cast<size_t>(k)] != Finish::none) continue;  // a stop cuts the row walk short: not an acceptance
     (void)a;
     const int accepted = confirmed(k);
-    if (!active_[dec[static_cast<size_t>(k)]]->lk_used) wide_acc = std::min(accepted, rk - 1);
     Req &r = *active_[dec[static_cast<size_t>(k)]];
-    if (r.lk_used) continue;  // the lookup's drafts: the drafter's acceptance is not observed
+    if (!r.lk_used && !r.jf_used) wide_acc = std::min(accepted, rk - 1);
+    if (r.lk_used || r.jf_used) continue;  // the lookup's or the grammar's drafts: the drafter's acceptance is not observed
     depth_observe(r, rk - 1, std::min(accepted, rk - 1));
     if (cfg_.conf_rows) conf_observe(r, rk - 1, std::min(accepted, rk - 1));
     if (cfg_.lookup > 0) r.df_yield += (static_cast<float>(std::min(accepted, rk - 1) + 1) - r.df_yield) * kLkAlpha;
@@ -846,11 +1131,38 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       stats_.lookup_steps++;
       stats_.lookup_accepted_tokens += static_cast<uint64_t>(std::min(accepted, rk - 1));
     }
+    if (draft_log_ && r.rej.pos >= 0) {  // the target's token at the logged position, when the verify reached it
+      auto &x = r.rej;
+      const auto &a = acc[static_cast<size_t>(k)];
+      const int accepted = confirmed(k);
+      const bool reached = !r.jf_used && x.pos < a.n && (x.tree ? x.pos == 0 : accepted >= x.pos);
+      const int32_t tgt = reached ? a.next[x.pos] : -1;
+      int rank = -1;
+      for (int b = 0; x.have && b < 16; ++b)
+        if (x.cand[b] == tgt) { rank = b; break; }
+      int best = -1;
+      for (int b = 0; x.have && b < 16; ++b)
+        if ((x.allowed >> b) & 1) { best = b; break; }
+      std::string line = std::format("{{\"id\":{},\"pos\":{},\"tree\":{},\"draft\":{},\"target\":{},\"rank\":{},\"best_allowed\":{},\"allowed\":{},\"forced\":{},\"jf\":{},\"cands\":[",
+                                     r.id, x.pos, x.tree ? 1 : 0, x.draft, tgt, rank, best, std::popcount(x.allowed), x.forced, r.jf_used ? 1 : 0);
+      for (int b = 0; b < (x.have ? 16 : 0); ++b) line += std::format("{}{}", b ? "," : "", x.cand[b]);
+      line += "]}\n";
+      std::fwrite(line.data(), 1, line.size(), draft_log_);
+      std::fflush(draft_log_);
+      x.pos = -1;
+    }
+    if (rk > 1 && r.jf_used) {  // the forced drafts accepted (those from jf_from on; the drafter's before them are its own)
+      const int accepted = confirmed(k);
+      std::lock_guard<std::mutex> lk(stats_mu_);
+      stats_.jf_steps++;
+      stats_.jf_accepted_tokens += static_cast<uint64_t>(std::max(0, std::min(accepted, rk - 1) - r.jf_from));
+    }
     r.lk_used = lk_step && fin[static_cast<size_t>(k)] == Finish::none;
     if (r.lk_used) r.drafts = std::move(lk_props[static_cast<size_t>(k)]);
     else r.drafts = k < static_cast<int>(drafts.size()) ? std::move(drafts[static_cast<size_t>(k)]) : std::vector<int32_t>{};
     r.tree = r.lk_used ? std::vector<int>{} : m_.draft_parents(r.slot);
     r.conf = cfg_.conf_rows && !r.lk_used && r.tree.empty() && !r.drafts.empty() ? m_.draft_probs(r.slot) : std::vector<float>{};
+    r.jf_used = false;
     if (fin[static_cast<size_t>(k)] != Finish::none) {  // a finishing event at the iteration's end (the going ones went above)
       Event &e = evs[static_cast<size_t>(k)];
       e.finish = fin[static_cast<size_t>(k)];
@@ -858,6 +1170,11 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       done.push_back({i, fin[static_cast<size_t>(k)]});
     }
   }
+  // the next drafts against the grammars (jump_forward), each request on its own thread
+  parallel(static_cast<size_t>(N), [&](size_t k) {
+    Req &r = *active_[dec[k]];
+    if (fin[k] == Finish::none && r.constraint) r.jf_used = jump_forward(r);
+  });
   const bool recorded = m_.step_recorded();  // a step that recorded a graph is not timed
   if (uneq && N <= kSeqMax && rows <= kHetRows && !recorded) {  // the verify per (sequences, rows), the accept per drafts after
     const double pass = std::chrono::duration<double, std::milli>(t_acc1 - t_acc0).count();
@@ -2397,6 +2714,7 @@ void BatchEngine::loop() {
             r.drafts = m_.first_drafts(r.slot, pk[0].tok, m_.draft_depth(std::max(1, dec_n)), std::max(1, dec_n));
             r.tree = m_.draft_parents(r.slot);
             r.conf = cfg_.conf_rows && r.tree.empty() && !r.drafts.empty() ? m_.draft_probs(r.slot) : std::vector<float>{};
+            r.jf_used = jump_forward(r);
           }
           r.resumed = false;
           ++gen_add;
@@ -2701,6 +3019,23 @@ void BatchEngine::loop() {
         const auto t0 = clock::now();
         m_.step(slots, toks.data());
         const int rows = static_cast<int>(dec.size());
+        int cand_T = 0;  // the candidates' T and the rows' masks while the cards run the step
+        bool masks = false;
+        if (host) {
+          std::vector<const Req *> hr;
+          for (size_t i : dec) hr.push_back(active_[i].get());
+          cand_T = cands_for(hr);
+          if (cand_T > 0 && m_.cand_masks()) {
+            std::vector<Req *> rq;
+            std::vector<int> one(static_cast<size_t>(rows), 1), at(static_cast<size_t>(rows));
+            for (int k = 0; k < rows; ++k) {
+              Req *q = active_[dec[static_cast<size_t>(k)]].get();
+              rq.push_back(q->constraint ? q : nullptr);
+              at[static_cast<size_t>(k)] = k;
+            }
+            masks = step_masks(rq, one, at, toks.data(), std::vector<const int *>(static_cast<size_t>(rows), nullptr), rows);
+          }
+        }
         std::vector<int32_t> dev(static_cast<size_t>(rows));
         m_.picks(rows, dev.data());
         static const bool step_log = util::env_flag("XEN_PF_LOG");  // the steps beside the calls
@@ -2709,9 +3044,7 @@ void BatchEngine::loop() {
                        dsec(clock::now() - t0).count() * 1e3);
         int cn = 0;  // candidate rows (cands_for), 0 = full rows
         if (host) {
-          std::vector<const Req *> hr;
-          for (size_t i : dec) hr.push_back(active_[i].get());
-          if (const int T = cands_for(hr); T > 0) cn = m_.logits_cands(rows, T, cand_ids_, cand_vals_);
+          if (cand_T > 0) cand_T_ = cand_T, cn = cands_masked(rows, cand_T, masks);
           else m_.logits(rows, logits_);
         }
         std::vector<Pick> pk(static_cast<size_t>(rows));
@@ -2724,6 +3057,7 @@ void BatchEngine::loop() {
             p.cid = cand_ids_.data() + static_cast<size_t>(k) * cn;
             p.cval = cand_vals_.data() + static_cast<size_t>(k) * cn;
             p.cn = cn;
+            p.cmasked = row_masked_[static_cast<size_t>(k)] != 0;
           } else if (p.r->host) {
             p.row = logits_.data() + static_cast<size_t>(k) * static_cast<size_t>(m_.vocab());
           }
