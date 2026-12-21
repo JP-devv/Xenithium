@@ -221,6 +221,7 @@ bool convert_message(const Value &m, const std::string &where, bool system_turns
         err = at + ": " + err;
         return false;
       }
+      if (truthy(b.get("is_error"))) body = "The tool call failed:\n" + body;  // chat turns have no flag for it
       if (!images.arr.empty()) {
         if (!body.empty()) body += "\n";
         body += images.arr.size() == 1 ? "[the tool result's image follows in the next message]"

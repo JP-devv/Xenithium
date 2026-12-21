@@ -4262,6 +4262,15 @@ void test_messages_translation() {
     expect(gj && gj->get_object("properties") && g.is_null() && err.find("output_config.format") != std::string::npos,
            "messages: output_config.format json_schema becomes guided_json, another type is refused (" + err + ")");
   }
+  {  // a tool_result with is_error: the tool turn says the call failed
+    const json::Value e = messages_chat_of("{\"messages\":[{\"role\":\"user\",\"content\":\"x\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\","
+                                           "\"id\":\"t1\",\"name\":\"Read\",\"input\":{}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\","
+                                           "\"tool_use_id\":\"t1\",\"is_error\":true,\"content\":\"no such file\"}]}]}",
+                                           false, err);
+    const json::Value *m = e.is_object() ? e.get_array("messages") : nullptr;
+    const std::string *t = m && m->arr.size() == 3 ? m->arr[2].get_string("content") : nullptr;
+    expect(t && *t == "The tool call failed:\nno such file", "messages: a tool_result with is_error says the call failed (" + (t ? *t : err) + ")");
+  }
 }
 
 void test_messages(const std::string &tokdir) {
