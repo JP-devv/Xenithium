@@ -47,8 +47,7 @@ constexpr Choice kLmHeadChoices[] = {{"auto", "auto (int4-rescore if the dir has
     {"int4-rescore", "int4 scores + int8 rescore of the top tiles (two-stage)"}};
 constexpr Choice kLmHeadTilesChoices[] = {{"8"}, {"16"}, {"32"}};
 constexpr Choice kQsaPrefillChoices[] = {{"auto", "auto (xmx where it is built)"}, {"simd", "bf16 (widened KV)"}, {"xmx", "integer XMX on the KV codes"}};
-constexpr Choice kQsaPrefillRowsChoices[] = {
-    {"auto", "auto (256 on xmx, 2048 on xmx split by tokens, 64 on simd)"}, {"64"}, {"256"}, {"1024"}, {"2048"}, {"4096"}};
+constexpr Choice kQsaPrefillRowsChoices[] = {{"auto", "auto (256 on xmx, 64 on simd)"}, {"64"}, {"256"}, {"1024"}, {"4096"}};
 constexpr std::string_view kQsaPrefillRowsWords[] = {"auto"};
 
 constexpr Choice kPfWire16Choices[] = {{"", "auto (half on five cards, bf16 below)"}, {"half", "half (IEEE half, 11 significant bits)"},
@@ -512,8 +511,7 @@ constexpr Setting kEntries[] = {
      .needs = {Capability::qsa_prompt}, .unsupported = Unsupported::refused, .moves_memory = true, .hidden = true,
      .brief = "qwen38: how many prompt rows one launch of the prompt's attention covers, a multiple of 64. More rows per launch start fewer kernels.\n"
          "\n"
-         "`auto`  256 on `xmx` (its kernel needs many rows to fill the card), 2,048 on `xmx` with `XEN_KV_SPLIT` tokens (one kv head "
-         "per card: four and five cards), 64 on `simd`\n"
+         "`auto`  256 on `xmx` (its kernel needs many rows to fill the card), 64 on `simd`\n"
          "`64`  one launch per 64 rows\n"
          "\n"
          "Gives (more): + prompt reading speed.\n"
@@ -560,6 +558,16 @@ constexpr Setting kEntries[] = {
          "Gives: + generation speed (5 us a launch instead of 12, 13 launches a single-stream step).\n"
          "Output: a numerics setting: the norm's sum is taken in another order and its reciprocal root is the IEEE one, so the stored codes "
          "can differ in the last bit; the checks gave the same answers on and off."},
+    {.key = "XEN_QSA_XMX_WHOLE", .label = "XMX prompt attention split by tokens: one launch", .group = Group::numerics, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::qsa_prompt}, .output = Output::numerics,
+     .default_text = "1",
+     .brief = "qwen38 with `XEN_QSA_PREFILL` xmx and `XEN_KV_SPLIT` tokens (four and five cards): the integer-XMX prompt attention runs "
+         "every row of a call in one launch after the call's block selection, with the queries' codes made inside the kernel and the "
+         "int8-v4 values' weights in 16-bit codes. Empty or `1`: on; `0`: the general XMX kernel by batches of `XEN_QSA_PREFILL_ROWS` "
+         "rows.\n"
+         "\n"
+         "Gives: + prompt reading speed (five cards, 8K chunks: a chunk's attention 120.5 against 131.1 ms, about 2% of a long prompt).\n"
+         "Output: a numerics setting: the two kernels round the attention weights differently."},
 };
 
 }  // namespace

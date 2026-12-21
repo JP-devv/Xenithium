@@ -39,4 +39,13 @@ sycl::event qsa_attn_pf_xmx(sycl::queue &q, int rows, int hkv, int aq, QsaKv kv,
                             const qsa_bf16 *qrows, const int32_t *sel, const int32_t *sel_n, uint8_t *qcodes, const float *y, int ldy, qsa_bf16 *out,
                             const std::optional<QsaPfXmxSplit> &split = std::nullopt, const float *v_mean = nullptr);
 
+// The split by tokens as one launch over a call's rows (qsa_pf_xmx_whole.cpp; qsa.cpp qsa_rows' whole path, every
+// select before it): two cards per kv head, int8 K and int8 or int4 V (kv: int8 or int8-v4), 12 q heads per kv head. A
+// work-group per row over this card's half (side) of the row's selection; qrows [rows][12][256] (the pair's 6 + 6 q
+// heads); the row's final states (o, max, sum) to pend (own heads) and the partner's inbox (pair, pair_parity), as
+// attn's kWhole sends them (int8-v4: o in the rotated basis); pair_combine follows (and adds the V means). No q codes'
+// buffer (made in the work-group).
+sycl::event qsa_attn_pf_xmx_whole(sycl::queue &q, int rows, int side, QsaKv kv, const QsaCache &c, const int32_t *rec, int rstride, int seg_rows,
+                                  const qsa_bf16 *qrows, const int32_t *sel, const int32_t *sel_n, float *pend, const QsaPairMail &pair, int pair_parity);
+
 }  // namespace xenithium::kernels

@@ -1993,7 +1993,10 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   // the integer-XMX form (qsa_pf_xmx.cpp) at the prefill's tiling: a work-group per row ends the row itself or, with the
   // split, sends its states to the pair (per batch, at the batch's rows of the call)
   const bool xmx = rs.prefill_attn == QsaPrefillAttn::xmx && tpw != 1;
-  const bool split = s.kv_ways() > 1, whole = split && tpw != 1 && !xmx;
+  // the split by tokens' xmx as one launch over the call's rows (qsa_attn_pf_xmx_whole, XEN_QSA_XMX_WHOLE, on by
+  // default) or by batches (qsa_attn_pf_xmx's QsaPfXmxSplit)
+  static const bool xmx_whole = util::env_int_or("XEN_QSA_XMX_WHOLE", 1) != 0;
+  const bool split = s.kv_ways() > 1, whole = split && tpw != 1 && (!xmx || xmx_whole);
   // (attention batch: rs.part_rows rows at the 8-tile tiling without the SIMD split's whole launch, the selects of its
   // 64-row batches first)
   const int ba = tpw != 1 && !whole && (!split || xmx) && rs.part_rows > kQsaRowsBatch ? rs.part_rows / kQsaRowsBatch * kQsaRowsBatch : kQsaRowsBatch;
@@ -2031,7 +2034,11 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   if (whole) {
     QsaScratch u = batch_of(0);  // the call's rows of q / sel / sel_n
     u.pend = rs.pend, u.pair = rs.pair, u.pair_parity = rs.pair_parity;
-    e.attn = traced(QsaStage::attention, attn_kv(q, s, m, c, all, u, kQsaSplitPfTiles));
+    if (xmx)  // the integer-XMX form (qsa_pf_xmx_whole.cpp): the same states to the pair
+      e.attn = traced(QsaStage::attention, qsa_attn_pf_xmx_whole(q, m, s.kv_side(), s.kv, c, all.rec, all.stride, all.seg_rows, u.q, u.sel, u.sel_n, u.pend,
+                                                                 u.pair, u.pair_parity));
+    else
+      e.attn = traced(QsaStage::attention, attn_kv(q, s, m, c, all, u, kQsaSplitPfTiles));
   }
   // the split: one combine of the pair's states over the call's rows
   if (split) e.merge = traced(QsaStage::attention, pair_combine(q, s, m, w.qkv.n, rs.y, rs.pend, rs.pair, rs.pair_parity, w.v_mean, rs.attn));
