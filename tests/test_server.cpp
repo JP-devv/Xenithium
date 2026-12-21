@@ -31,6 +31,7 @@
 #include "xenithium/core/batch_engine.hpp"
 #include "xenithium/core/sampler.hpp"
 #include "xenithium/core/stub_engine.hpp"
+#include "xenithium/server/messages.hpp"
 #include "xenithium/server/request_timings.hpp"
 #include "xenithium/server/server.hpp"
 #include "xenithium/text/chat.hpp"
@@ -4199,6 +4200,37 @@ void test_responses_tools(const std::string &tokdir) {
 
 // POST /v1/messages (the Anthropic Messages API over the chat path) and /v1/messages/count_tokens. The block -> message
 // translation is checked on the rendered prompt (RecEngine), the content blocks and the streamed events on the stub's scripted reply.
+// The Messages -> chat translation of what Claude Code sends. chat_of: the chat request, null on a refusal (err).
+json::Value messages_chat_of(const std::string &body, bool system_turns, std::string &err) {
+  json::Value r, chat;
+  std::string param;
+  err.clear();
+  if (!json::parse(body, r, &err)) return json::Value();
+  if (!xenithium::server::messages::to_chat(r, chat, err, param, system_turns)) return json::Value();
+  return chat;
+}
+std::string messages_roles(const json::Value &chat) {
+  std::string s;
+  if (const json::Value *m = chat.is_object() ? chat.get_array("messages") : nullptr)
+    for (const auto &x : m->arr) s += (s.empty() ? "" : ",") + (x.get_string("role") ? *x.get_string("role") : std::string("?"));
+  return s;
+}
+
+void test_messages_translation() {
+  std::string err;
+  {  // system entries inside messages (Claude Code's reminders): a system turn where the template takes one there, else a
+     // marked user turn; one without text (it only carries per-turn settings) is dropped
+    const std::string body = "{\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"system\",\"content\":"
+                             "[{\"type\":\"text\",\"text\":\"Answer in French.\"}]},{\"role\":\"system\",\"content\":[]}]}";
+    const json::Value a = messages_chat_of(body, true, err), b = messages_chat_of(body, false, err);
+    const json::Value *bm = b.is_object() ? b.get_array("messages") : nullptr;
+    const std::string *text = bm && bm->arr.size() == 2 ? bm->arr[1].get_string("content") : nullptr;
+    expect(messages_roles(a) == "user,system" && messages_roles(b) == "user,user" && text && *text == "<system-reminder>\nAnswer in French.\n</system-reminder>",
+           "messages: a system entry inside messages is a system turn, or a marked user turn where the template takes none; an empty one is dropped (" +
+               messages_roles(a) + " / " + messages_roles(b) + " " + err + ")");
+  }
+}
+
 void test_messages(const std::string &tokdir) {
   text::Tokenizer tok;
   std::string err;
@@ -7456,6 +7488,7 @@ int main() {
   test_media_lane(dir);
   test_responses(dir);
   test_responses_tools(dir);
+  test_messages_translation();
   test_messages(dir);
   test_messages_tools(dir);
   test_chat_tool_recovery(dir);

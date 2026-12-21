@@ -48,6 +48,7 @@ class Glm47Chat final : public text::ChatFormat {
     return make_glm47_parser(thinking, have, have ? tools : nullptr);
   }
   bool exclude_tools_on_none() const override { return true; }
+  bool system_turns_anywhere() const override { return true; }
   void finish_content(std::string &content, bool tool_markup) const override {
     if (tool_markup) content.erase(0, skip_space(content, 0));
   }
@@ -111,6 +112,7 @@ class Qwen4Chat final : public text::ChatFormat {
  public:
   bool segmented() const override { return true; }
   bool join_tool_parts() const override { return false; }
+  bool system_turns_anywhere() const override { return true; }
   bool render_segments(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::vector<text::PromptSegment> &out,
                        std::string &err) const override {
     std::vector<Message> msgs;

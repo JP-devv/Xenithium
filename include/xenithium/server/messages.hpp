@@ -14,8 +14,9 @@
 
 namespace xenithium::server::messages {
 
-// The Messages request -> the chat completions request it means. false + err / param (a 400).
-bool to_chat(const json::Value &req, json::Value &chat, std::string &err, std::string &param);
+// The Messages request -> the chat completions request it means. false + err / param (a 400). system_turns: the chat
+// format takes a system turn after other turns (ChatFormat::system_turns_anywhere).
+bool to_chat(const json::Value &req, json::Value &chat, std::string &err, std::string &param, bool system_turns = false);
 
 // The API's error type for an HTTP status (400 invalid_request_error, 404 not_found_error, 429 rate_limit_error...).
 const char *error_type(int status);

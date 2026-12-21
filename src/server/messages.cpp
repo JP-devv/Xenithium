@@ -97,17 +97,43 @@ bool tool_result_text(const Value &content, std::string &out, std::string &err) 
   return true;
 }
 
-// One message of the request -> the chat messages it means, appended to out.
-bool convert_message(const Value &m, const std::string &where, Value &out, std::string &err) {
+// The text of a system prompt or a system entry: a string, or text blocks joined.
+bool system_text(const Value &v, std::string &out) {
+  if (v.is_string()) {
+    out = v.str;
+    return true;
+  }
+  if (!v.is_array()) return false;
+  for (const Value &b : v.arr) {
+    const std::string *t = b.is_object() ? b.get_string("text") : nullptr;
+    if (!t) return false;
+    join(out, *t);
+  }
+  return true;
+}
+
+// One message of the request -> the chat messages it means, appended to out. A system entry (Claude Code sends its
+// reminders as such) is a system turn when the template takes one there (system_turns), else a user turn that marks
+// it the way Claude Code does when an API refuses the entry; one without text only carries per-turn settings.
+bool convert_message(const Value &m, const std::string &where, bool system_turns, Value &out, std::string &err) {
   const std::string *role = m.is_object() ? m.get_string("role") : nullptr;
-  if (!role || (*role != "user" && *role != "assistant")) {
-    err = where + ": role must be \"user\" or \"assistant\"";
+  if (!role || (*role != "user" && *role != "assistant" && *role != "system")) {
+    err = where + ": role must be \"user\", \"assistant\" or \"system\"";
     return false;
   }
   const Value *content = m.get("content");
   if (!content || content->is_null()) {
     err = where + ": content is required";
     return false;
+  }
+  if (*role == "system") {
+    std::string text;
+    if (!system_text(*content, text)) {
+      err = where + ": a system entry's content must be a string or text blocks";
+      return false;
+    }
+    if (!text.empty()) out.push(system_turns ? text_message("system", text) : text_message("user", "<system-reminder>\n" + text + "\n</system-reminder>"));
+    return true;
   }
   if (content->is_string()) {
     out.push(text_message(role->c_str(), content->str));
@@ -221,29 +247,19 @@ bool convert_message(const Value &m, const std::string &where, Value &out, std::
 
 }  // namespace
 
-bool to_chat(const Value &r, Value &chat, std::string &err, std::string &param) {
+bool to_chat(const Value &r, Value &chat, std::string &err, std::string &param, bool system_turns) {
   chat = Value::object();
   Value messages = Value::array();
   if (const Value *sys = r.get("system"); sys && !sys->is_null()) {
     std::string text;
-    if (sys->is_string()) {
-      text = sys->str;
-    } else if (sys->is_array()) {
-      for (const Value &b : sys->arr) {
-        const std::string *t = b.is_object() ? b.get_string("text") : nullptr;
-        if (!t) return fail(err, param, "system blocks must be text blocks", "system");
-        join(text, *t);
-      }
-    } else {
-      return fail(err, param, "system must be a string or a list of text blocks", "system");
-    }
+    if (!system_text(*sys, text)) return fail(err, param, "system must be a string or a list of text blocks", "system");
     if (!text.empty()) messages.push(text_message("system", text));
   }
   const Value *msgs = r.get("messages");
   if (!msgs || !msgs->is_array()) return fail(err, param, "messages is required and must be a list", "messages");
   for (size_t i = 0; i < msgs->arr.size(); ++i) {
     std::string e;
-    if (!convert_message(msgs->arr[i], "messages[" + std::to_string(i) + "]", messages, e)) return fail(err, param, e, "messages");
+    if (!convert_message(msgs->arr[i], "messages[" + std::to_string(i) + "]", system_turns, messages, e)) return fail(err, param, e, "messages");
   }
   chat.set("messages", std::move(messages));
 

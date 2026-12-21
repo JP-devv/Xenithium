@@ -2246,7 +2246,7 @@ struct Server::Impl final : core::EventSink {
     if (p.anthropic) {  // the chat request the Messages request means
       Value chat_req;
       std::string rerr, rparam;
-      if (!messages::to_chat(r, chat_req, rerr, rparam)) return send_error({400, rerr, "BadRequestError", rparam});
+      if (!messages::to_chat(r, chat_req, rerr, rparam, chat_fmt && chat_fmt->system_turns_anywhere())) return send_error({400, rerr, "BadRequestError", rparam});
       r = std::move(chat_req);
     }
 
