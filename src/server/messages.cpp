@@ -337,6 +337,14 @@ bool to_chat(const Value &r, Value &chat, std::string &err, std::string &param, 
       chat.set("chat_template_kwargs", std::move(kw));
     }
   }
+  if (const Value *oc = r.get_object("output_config"))  // effort is left to the model's own default
+    if (const Value *f = oc->get("format"); f && !f->is_null()) {
+      const std::string *type = f->is_object() ? f->get_string("type") : nullptr;
+      const Value *schema = f->is_object() ? f->get_object("schema") : nullptr;
+      if (!type || *type != "json_schema" || !schema)
+        return fail(err, param, "output_config.format must be {\"type\": \"json_schema\", \"schema\": {...}}", "output_config");
+      chat.set("guided_json", *schema);  // the structured-output grammar, after the reasoning when thinking is on
+    }
   if (const Value *ss = r.get("stop_sequences"); ss && !ss->is_null()) chat.set("stop", *ss);
   // A client names a Claude model (Claude Code's background calls do) whatever the server serves: those run on the
   // served model. Any other name has to be the served one (the chat path answers 404 otherwise).

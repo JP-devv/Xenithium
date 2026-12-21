@@ -4254,6 +4254,14 @@ void test_messages_translation() {
                                            false, err);
     expect(d.is_null() && err.find("tool search") != std::string::npos, "messages: a deferred tool is refused, naming tool search (" + err + ")");
   }
+  {  // structured output: output_config.format's schema guides the answer like guided_json; another format type is refused
+    const std::string head = "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"output_config\":{\"effort\":\"low\",\"format\":";
+    const json::Value f = messages_chat_of(head + "{\"type\":\"json_schema\",\"schema\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"}}}}}}", false, err);
+    const json::Value *gj = f.is_object() ? f.get_object("guided_json") : nullptr;
+    const json::Value g = messages_chat_of(head + "{\"type\":\"text\"}}}", false, err);
+    expect(gj && gj->get_object("properties") && g.is_null() && err.find("output_config.format") != std::string::npos,
+           "messages: output_config.format json_schema becomes guided_json, another type is refused (" + err + ")");
+  }
 }
 
 void test_messages(const std::string &tokdir) {
