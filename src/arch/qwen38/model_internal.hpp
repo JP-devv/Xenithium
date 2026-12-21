@@ -317,13 +317,12 @@ struct Model::PfRun {
   uint32_t pend_seq = 0;
   int pend_rec = -1;  // its split_ev record (profile), or -1
   // XEN_PF_PROFILE=3: word indices into Model:pf_stamps_[card]. smarks: card 0's phase
-  // stamps (phase, word); cal: each card's first and last stamp (events, words) for cycles -> ns;
+  // stamps (phase, word); clock: each card's two clock stamps (the call's start and end) for cycles -> ns;
   // split_span: per split sum the 4 wait-span words per card; pend_span: the deferred sum's.
   std::vector<std::pair<int, int>> smarks;
   std::vector<sycl::event> smark_ev;  // card 0's stamp launches, by smarks (their event times: one clock for every core)
   int stamp_n[kMaxCards] = {};
-  sycl::event cal[kMaxCards][2];
-  int cal_at[kMaxCards][2] = {};
+  sycl::event clock[kMaxCards][2];
   struct SplitSpan {
     int kind = 0;
     int at[kMaxCards] = {};

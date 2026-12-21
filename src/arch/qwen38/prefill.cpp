@@ -151,8 +151,8 @@ const char *pf_prof_env() {
 // device time between consecutive barriers summed per phase (what the chunk costs the card).
 // XEN_PF_PROFILE=3: as 2, but a one-item stamp kernel per phase writes card 0's
 // GT-clock counter instead of a barrier, and the split sums' wait kernels write their own spans; no
-// barriers and no per-kernel events, so the side queue's copies keep their overlap. Cycles -> ms by a
-// calibration over the call (the first and last stamps' events on each card).
+// barriers and no per-kernel events, so the side queue's copies keep their overlap. The counter ticks at the live GT
+// clock, which falls under load and the power cap: cycles -> ms by the clock measured over the call (StampClock).
 bool pf_mode(const char *v) { return pf_prof_env() != nullptr && std::string(pf_prof_env()) == v; }
 bool pf_prof() { return pf_prof_env() != nullptr && !pf_mode("2") && !pf_mode("3"); }
 bool pf_dprof() { return pf_mode("2"); }
@@ -165,13 +165,30 @@ Trace *stage_trace(const Fabric &fab, int c, Trace &trace) {
   return pf_eprof() && fab.profiling() && c == 0 ? &trace : nullptr;
 }
 constexpr int kPfStampWords = 32768;  // per card per call (mode 3)
+constexpr int kPfClockWord = kPfStampWords - 2;  // the call's two clock stamps (StampClock), past every other word
 constexpr int kPfSpanShared = 3;      // PfRun::SplitSpan::kind of a shared rows' wait (0 - 2: the GDN / QSA / MoE sums)
+
+// A card's stamp clock over a call, from the call's two clock stamps (their event times and counter words). The rate is
+// refused outside these shares of the nominal clock: the two stamps may run on cores whose counters disagree.
+constexpr double kClockShareMin = 0.1, kClockShareMax = 1.05;
+struct StampClock {
+  double ns_per_tick = 0;
+  double share = 1;       // of the nominal clock
+  bool measured = false;  // false: the nominal clock, a lower bound of every time under load
+};
+StampClock stamp_clock(double event_ns, uint64_t tick0, uint64_t tick1, double nominal_ns_per_tick) {
+  if (event_ns > 0 && tick1 > tick0) {
+    const double ns = event_ns / static_cast<double>(tick1 - tick0), share = nominal_ns_per_tick / ns;
+    if (share >= kClockShareMin && share <= kClockShareMax) return {ns, share, true};
+  }
+  return {.ns_per_tick = nominal_ns_per_tick};
+}
 }  // namespace
 
 void Model::pf_mark(int i) {
   PfRun &R = *pf_run_;
   if (pf_dprof()) R.dmarks.push_back({i, fab_.compute(0).ext_oneapi_submit_barrier()});
-  if (pf_sprof() && R.stamp_n[0] < kPfStampWords) {
+  if (pf_sprof() && R.stamp_n[0] < kPfClockWord) {
     R.smark_ev.push_back(k::stamp(fab_.compute(0), pf_stamps_[0] + R.stamp_n[0]));
     R.smarks.push_back({i, R.stamp_n[0]++});
     {  // host submit time per phase (no waits; a phase whose host time exceeds its device time starves the cards)
@@ -326,12 +343,14 @@ void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::func
   if (pf_sprof()) {
     for (int c = 0; c < nc_; ++c) {
       if (!pf_stamps_[c]) pf_stamps_[c] = static_cast<uint64_t *>(fab_.alloc(static_cast<size_t>(c), kPfStampWords * 8));
-      fab_.compute(c).memset(pf_stamps_[c], 0, kPfStampWords * 8);  // a wait that never ran reads 0
-      R.cal[c][0] = k::stamp(fab_.compute(c), pf_stamps_[c] + R.stamp_n[c]);
-      R.cal_at[c][0] = R.stamp_n[c]++;
+      if (!pf_clock_q_[c]) pf_clock_q_[c].emplace(fab_.card_context(static_cast<size_t>(c)), fab_.device(static_cast<size_t>(c)), Fabric::queue_props(true));
+      const sycl::event zeroed = fab_.compute(c).memset(pf_stamps_[c], 0, kPfStampWords * 8);  // a wait that never ran reads 0
+      pf_clock_q_[c]->ext_oneapi_submit_barrier({zeroed});
+      R.clock[c][0] = k::stamp(*pf_clock_q_[c], pf_stamps_[c] + kPfClockWord);
     }
-    R.smarks.push_back({-1, R.cal_at[0][0]});
-    R.smark_ev.push_back(R.cal[0][0]);
+    const sycl::event first = k::stamp(fab_.compute(0), pf_stamps_[0] + R.stamp_n[0]);
+    R.smarks.push_back({-1, R.stamp_n[0]++});
+    R.smark_ev.push_back(first);
   }
   R.t_sub0 = std::chrono::steady_clock::now();
   R.tick = R.t_sub0;
@@ -366,7 +385,7 @@ void Model::pf_split_sum(PartOf part_of, OutOf out_of, bool add, int kind, const
   if (pf_eprof())
     for (int c = 0; c < nc_; ++c) prev[c] = q[c]->ext_oneapi_submit_barrier();
   PfRun &R = *pf_run_;
-  const bool spans = pf_sprof() && R.stamp_n[0] + 4 <= kPfStampWords && R.stamp_n[nc_ - 1] + 4 <= kPfStampWords;
+  const bool spans = pf_sprof() && R.stamp_n[0] + 4 <= kPfClockWord && R.stamp_n[nc_ - 1] + 4 <= kPfClockWord;
   if (spans) {
     PfRun::SplitSpan s;
     s.kind = kind;
@@ -559,7 +578,7 @@ void Model::pf_lane_share(int lane, std::span<const PfShared> sets, std::span<co
 void Model::pf_lane_wait(int lane) {
   PfRun &R = *pf_run_;
   const PfRun::Lane &ln = R.lanes[static_cast<size_t>(lane)];
-  const bool spans = pf_sprof() && R.stamp_n[0] + 4 <= kPfStampWords && R.stamp_n[nc_ - 1] + 4 <= kPfStampWords;
+  const bool spans = pf_sprof() && R.stamp_n[0] + 4 <= kPfClockWord && R.stamp_n[nc_ - 1] + 4 <= kPfClockWord;
   PfRun::SplitSpan span;
   span.kind = kPfSpanShared;
   for (int c = 0; c < nc_; ++c) {
@@ -585,7 +604,7 @@ bool Model::pf_lane_sum(int lane, k::QuadOwnerSum *into) {
   bf16 *out[kMaxCards];
   k::PairSplit sp[kMaxCards];
   k::PairSplitAdd add[kMaxCards];
-  const bool spans = pf_sprof() && R.stamp_n[0] + 4 <= kPfStampWords && R.stamp_n[nc_ - 1] + 4 <= kPfStampWords;
+  const bool spans = pf_sprof() && R.stamp_n[0] + 4 <= kPfClockWord && R.stamp_n[nc_ - 1] + 4 <= kPfClockWord;
   PfRun::SplitSpan span;
   span.kind = ln.pend_kind;
   for (int c = 0; c < nc_; ++c) {
@@ -1588,35 +1607,19 @@ void Model::pf_finish() {
       }
   }
   if (pf_sprof() && R.smarks.size() > 1) {
-    for (int c = 0; c < nc_; ++c) {
-      R.cal[c][1] = k::stamp(fab_.compute(c), pf_stamps_[c] + R.stamp_n[c]);
-      R.cal_at[c][1] = R.stamp_n[c]++;
-    }
     std::vector<uint64_t> st[kMaxCards];
-    double ns_per[kMaxCards] = {};
+    StampClock clock[kMaxCards];
     for (int c = 0; c < nc_; ++c) {
       fab_.compute(c).wait();
-      st[c].resize(static_cast<size_t>(R.stamp_n[c]));
+      R.clock[c][1] = k::stamp(*pf_clock_q_[c], pf_stamps_[c] + kPfClockWord + 1);
+      R.clock[c][1].wait();
+      st[c].resize(kPfStampWords);
       fab_.compute(c).memcpy(st[c].data(), pf_stamps_[c], st[c].size() * 8).wait();
-      const double ticks = static_cast<double>(st[c][static_cast<size_t>(R.cal_at[c][1])] - st[c][static_cast<size_t>(R.cal_at[c][0])]);
-      if (fab_.profiling()) {
-        // the counter's rate within one hardware thread (stamp_rate): the stamps of different launches may run on
-        // cores whose counters disagree, so only a wait kernel's own [entry, exit] is converted with it
-        uint64_t *rt = pf_stamps_[c] + kPfStampWords - 2;
-        sycl::event re = k::stamp_rate(fab_.compute(c), rt, 1ull << 21);
-        re.wait();
-        uint64_t rv[2] = {};
-        fab_.compute(c).memcpy(rv, rt, sizeof rv).wait();
-        const double rns = static_cast<double>(re.get_profiling_info<sycl::info::event_profiling::command_end>() -
-                                               re.get_profiling_info<sycl::info::event_profiling::command_start>());
-        ns_per[c] = rv[1] > rv[0] ? rns / static_cast<double>(rv[1] - rv[0]) : 0;
-        (void)ticks;
-      } else {
-        // queues without event profiling (the server's): the card's nominal timestamp clock (its launch profile)
-        ns_per[c] = rt::launch_profile(fab_.device(static_cast<size_t>(c))).ns_per_timestamp();
-      }
+      auto end_of = [](const sycl::event &e) { return static_cast<int64_t>(e.get_profiling_info<sycl::info::event_profiling::command_end>()); };
+      clock[c] = stamp_clock(static_cast<double>(end_of(R.clock[c][1]) - end_of(R.clock[c][0])), st[c][kPfClockWord], st[c][kPfClockWord + 1],
+                             rt::launch_profile(fab_.device(static_cast<size_t>(c))).ns_per_timestamp());
     }
-    auto ms0 = [&](uint64_t a, uint64_t b) { return static_cast<double>(static_cast<int64_t>(b - a)) * ns_per[0] / 1e6; };
+    auto ms0 = [&](uint64_t a, uint64_t b) { return static_cast<double>(static_cast<int64_t>(b - a)) * clock[0].ns_per_tick / 1e6; };
     double d[7] = {};
     double span = 0;
     if (fab_.profiling() && R.smark_ev.size() == R.smarks.size()) {  // the stamp launches' own event times (one clock)
@@ -1631,10 +1634,13 @@ void Model::pf_finish() {
         d[R.smarks[i].first] += ms0(st[0][static_cast<size_t>(R.smarks[i - 1].second)], st[0][static_cast<size_t>(R.smarks[i].second)]);
       span = ms0(st[0][static_cast<size_t>(R.smarks.front().second)], st[0][static_cast<size_t>(R.smarks.back().second)]);
     }
-    std::printf("prefill chunk %d rows at %lld, card 0 device time (stamps, GT %.2f / %.2f GHz): hc %.2f, ple %.2f, qsa %.2f, gdn %.2f, moe %.2f, head %.2f, drafter %.2f = "
+    std::printf("prefill chunk %d rows at %lld, card 0 device time (stamps): hc %.2f, ple %.2f, qsa %.2f, gdn %.2f, moe %.2f, head %.2f, drafter %.2f = "
                 "%.2f ms; host submit of the layers %.2f ms\n",
-                m, static_cast<long long>(pos0), ns_per[0] > 0 ? 1.0 / ns_per[0] : 0.0, ns_per[1] > 0 ? 1.0 / ns_per[1] : 0.0, d[0], d[1], d[2], d[5], d[3], d[4], d[6],
+                m, static_cast<long long>(pos0), d[0], d[1], d[2], d[5], d[3], d[4], d[6],
                 span, R.sub_ms);
+    for (int c = 0; c < nc_; ++c)
+      std::printf("  stamp clock card %d: %.2f GHz, %.3f of the nominal%s\n", c, 1.0 / clock[c].ns_per_tick, clock[c].share,
+                  clock[c].measured ? " (measured over the call)" : ": NOT measured, the times above and below read short under load");
     std::printf("prefill chunk %d rows, host submit per phase: hc %.2f, ple %.2f, qsa %.2f, gdn %.2f, moe %.2f, head (to the end) %.2f ms\n", m, R.ph[0], R.ph[1],
                 R.ph[2], R.ph[5], R.ph[3], R.ph[4]);
     // The split sums' waits, each measured by the wait kernel itself (entry -> the flag seen): recv =
@@ -1647,7 +1653,7 @@ void Model::pf_finish() {
         for (const auto &s : R.split_span) {
           if (s.kind != kind) continue;
           const uint64_t *w = st[c].data() + s.at[c];
-          const double a = static_cast<double>(w[1] - w[0]) * ns_per[c] / 1e6, b = static_cast<double>(w[3] - w[2]) * ns_per[c] / 1e6;
+          const double a = static_cast<double>(w[1] - w[0]) * clock[c].ns_per_tick / 1e6, b = static_cast<double>(w[3] - w[2]) * clock[c].ns_per_tick / 1e6;
           recv += a;
           rows += b;
           spun += (a > 0.002) + (b > 0.002);

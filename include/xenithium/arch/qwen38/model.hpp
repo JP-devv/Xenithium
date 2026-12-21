@@ -1485,6 +1485,9 @@ class Model {
   kernels::QsaScratch qsa_pair_region(const kernels::QsaScratch &sc, int region) const;
   uint32_t pf_split_seq_ = 0;  // the last sequence number on the split sums' flag lines
   uint64_t *pf_stamps_[kMaxCards] = {};  // XEN_PF_PROFILE=3 stamp words per card, allocated on first use
+  // XEN_PF_PROFILE=3: a queue per card with event times for the two stamps that measure the call's clock; the compute
+  // queues stay as served (without event profiling)
+  std::optional<sycl::queue> pf_clock_q_[kMaxCards];
   // XEN_DEC_PROFILE: decode stamp words per card, the marks of the step being recorded (part, word), totals
   static constexpr int kDecStampWords = 1024;
   // Marks below 0 (dec_marks_; -1 = the step's start) stamp inside a module: the MoE layer's router | route | experts

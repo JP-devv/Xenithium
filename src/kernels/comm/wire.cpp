@@ -240,19 +240,6 @@ sycl::event stamp(sycl::queue &q, uint64_t *at) {
   });
 }
 
-class StampRateK;
-sycl::event stamp_rate(sycl::queue &q, uint64_t *at, uint64_t ticks) {
-  return q.parallel_for<StampRateK>(sycl::range<1>(1), [=](sycl::id<1>) SYCL_ESIMD_KERNEL {
-    const uint64_t t0 = esimd::rdtsc();
-    uint64_t t1 = t0;
-    while (t1 - t0 < ticks) t1 = esimd::rdtsc();
-    esimd::simd<uint64_t, 2> v;
-    v[0] = t0;
-    v[1] = t1;
-    v.copy_to(at);
-  });
-}
-
 namespace {
 // The most rows of a two-card split sum of up to rows_max rows that `card` owns. The halves hold the larger half on
 // either card (an odd call's last row is card 1's), as these buffers always did.
