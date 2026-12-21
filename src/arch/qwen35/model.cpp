@@ -935,7 +935,7 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
       qsa_covered_.assign(opt_.slots,-1);
       qsa_delta_dev_.assign(opt_.slots,0);
     }
-    kv_alloc(pool);
+    kv_alloc(pool, opt.kv_pool_tokens < 0 ? KvBlocks::large : KvBlocks::per_buffer);
   }
   rec_host_ = static_cast<int32_t *>(fab.alloc_host((1 + kMtpPasses) * kRecInts * 4));
   std::memset(rec_host_, 0, (1 + kMtpPasses) * kRecInts * 4);
@@ -1448,9 +1448,45 @@ void Model::kv_release() {
   std::fill(kv_bytes_.begin(), kv_bytes_.end(), size_t{0});
 }
 
+namespace {
+// The buffers of a pool, asked for one by one and allocated together (Model::KvBlocks): each on its own, or neighbours
+// cut from one block. A block ends at a buffer once it holds 1 GiB and at least as much is still to come.
+class PoolBuffers {
+ public:
+  template <class T>
+  void want(T *&buffer, size_t bytes) {
+    wanted_.push_back({(bytes + kAlign - 1) / kAlign * kAlign, [&buffer](char *p) { buffer = reinterpret_cast<T *>(p); }});
+    left_ += wanted_.back().bytes;
+  }
+  template <class Alloc>
+  void allocate(bool large, Alloc &&alloc) {
+    for (size_t first = 0; first < wanted_.size();) {
+      size_t end = first, bytes = 0;
+      do {
+        bytes += wanted_[end].bytes;
+        left_ -= wanted_[end].bytes;
+        ++end;
+      } while (end < wanted_.size() && large && (bytes < kBlock || left_ < kBlock));
+      char *p = static_cast<char *>(alloc(bytes));
+      for (; first < end; p += wanted_[first].bytes, ++first) wanted_[first].set(p);
+    }
+  }
+
+ private:
+  static constexpr size_t kAlign = 4096;  // as an allocation of its own (l0::Context::alloc)
+  static constexpr size_t kBlock = size_t{1} << 30;
+  struct Wanted {
+    size_t bytes;
+    std::function<void(char *)> set;
+  };
+  std::vector<Wanted> wanted_;
+  size_t left_ = 0;
+};
+}  // namespace
+
 // (Re)allocates the K / V (+ scales) of every attention layer and the drafter for `pool` physical pages per card; the
 // page table (slots x capacity / 64 ints per card) once. Every slot holds no page afterwards (or every page: fixed).
-void Model::kv_alloc(int64_t pool) {
+void Model::kv_alloc(int64_t pool, KvBlocks blocks) {
   for(auto &r:snaps_) r.qsa_owner=-1;
   const int C = static_cast<int>(cards_.size()), slot_pages = static_cast<int>(cap_ / k::kQsaPage);
   pool = std::min<int64_t>(pool, static_cast<int64_t>(slot_pages) * opt_.slots);  // more could never be used
@@ -1465,14 +1501,14 @@ void Model::kv_alloc(int64_t pool) {
   kv_mem_.resize(static_cast<size_t>(C));
   for (int c = 0; c < C; ++c) {
     Card &cd = *cards_[static_cast<size_t>(c)];
-    auto dev = [&](size_t bytes, bool kv) {
-      bytes = card_alloc_bytes(bytes);
-      void *p = fab_.alloc(static_cast<size_t>(c), bytes);
-      (kv ? kv_mem_[static_cast<size_t>(c)] : cd.mem).push_back(p);
+    PoolBuffers pool_buffers;
+    auto dev = [&](size_t bytes) {
+      void *p = fab_.alloc(static_cast<size_t>(c), card_alloc_bytes(bytes));
+      cd.mem.push_back(p);
       return p;
     };
     const auto as = attn_.shape_of(c);
-    if (kv_table_.size() <= static_cast<size_t>(c)) kv_table_.push_back(static_cast<int32_t *>(dev(kv_table_bytes(opt_), false)));
+    if (kv_table_.size() <= static_cast<size_t>(c)) kv_table_.push_back(static_cast<int32_t *>(dev(kv_table_bytes(opt_))));
     int32_t *pg = kv_table_[static_cast<size_t>(c)];
     size_t ring_bytes = 0;
     for (int l : attn_.layers) {
@@ -1484,16 +1520,16 @@ void Model::kv_alloc(int64_t pool) {
         const size_t RP = static_cast<size_t>(rp) * static_cast<size_t>(opt_.slots);
         if (cd.ring_table == nullptr) {
           const size_t table_bytes = *ring_table_bytes(attn_, ring_rows_, opt_.slots);
-          cd.ring_table = static_cast<int32_t *>(dev(table_bytes, false));
+          cd.ring_table = static_cast<int32_t *>(dev(table_bytes));
           std::vector<int32_t> id(table_bytes / sizeof(int32_t));
           for (size_t i = 0; i < id.size(); ++i) id[i] = static_cast<int32_t>(i);
           fab_.compute(static_cast<size_t>(c)).memcpy(cd.ring_table, id.data(), table_bytes).wait();
         }
-        kc.k = static_cast<uint8_t *>(dev(RP * k::gqa_page_kv_bytes(as), true));
-        kc.v = static_cast<uint8_t *>(dev(RP * k::gqa_page_v_bytes(as), true));
+        pool_buffers.want(kc.k, card_alloc_bytes(RP * k::gqa_page_kv_bytes(as)));
+        pool_buffers.want(kc.v, card_alloc_bytes(RP * k::gqa_page_v_bytes(as)));
         if (k::qsa_kv_scaled(as.kv)) {
-          kc.ks = static_cast<float *>(dev(RP * k::gqa_page_scale_floats(as) * 4, true));
-          kc.vs = static_cast<float *>(dev(RP * k::gqa_page_vscale_floats(as) * 4, true));
+          pool_buffers.want(kc.ks, card_alloc_bytes(RP * k::gqa_page_scale_floats(as) * 4));
+          pool_buffers.want(kc.vs, card_alloc_bytes(RP * k::gqa_page_vscale_floats(as) * 4));
         }
         kc.pages = cd.ring_table;
         kc.max_tokens = static_cast<int>(cap_);
@@ -1502,20 +1538,24 @@ void Model::kv_alloc(int64_t pool) {
         ring_bytes += RP * k::gqa_page_total_bytes(as);
         continue;
       }
-      kc.k = static_cast<uint8_t *>(dev(P * k::gqa_page_kv_bytes(as), true));
-      kc.v = static_cast<uint8_t *>(dev(P * k::gqa_page_v_bytes(as), true));
+      pool_buffers.want(kc.k, card_alloc_bytes(P * k::gqa_page_kv_bytes(as)));
+      pool_buffers.want(kc.v, card_alloc_bytes(P * k::gqa_page_v_bytes(as)));
       if (k::qsa_kv_scaled(as.kv)) {
-        kc.ks = static_cast<float *>(dev(P * k::gqa_page_scale_floats(as) * 4, true));
-        kc.vs = static_cast<float *>(dev(P * k::gqa_page_vscale_floats(as) * 4, true));
+        pool_buffers.want(kc.ks, card_alloc_bytes(P * k::gqa_page_scale_floats(as) * 4));
+        pool_buffers.want(kc.vs, card_alloc_bytes(P * k::gqa_page_vscale_floats(as) * 4));
       }
       if (opt_.page_bounds()) {  // every page's key bounds
-        kc.kmin = static_cast<bf16 *>(dev(P * k::gqa_page_bound_bytes(as) / 2, true));
-        kc.kmax = static_cast<bf16 *>(dev(P * k::gqa_page_bound_bytes(as) / 2, true));
+        pool_buffers.want(kc.kmin, card_alloc_bytes(P * k::gqa_page_bound_bytes(as) / 2));
+        pool_buffers.want(kc.kmax, card_alloc_bytes(P * k::gqa_page_bound_bytes(as) / 2));
       }
       kc.pages = pg;
       kc.max_tokens = static_cast<int>(cap_);
       kc.slot_pages = slot_pages;
     }
+    pool_buffers.allocate(blocks == KvBlocks::large, [&](size_t bytes) {
+      kv_mem_[static_cast<size_t>(c)].push_back(fab_.alloc(static_cast<size_t>(c), bytes));
+      return kv_mem_[static_cast<size_t>(c)].back();
+    });
     kv_bytes_[static_cast<size_t>(c)] = P * kv_page_bytes(c) + ring_bytes;
   }
   if (mtp_) {
@@ -1532,11 +1572,9 @@ int64_t Model::kv_fit(double reserve_gib) {
   if (pf_.active) throw std::logic_error("qwen35 model: kv_fit with a prefill call pending");
   for (int s = 0; s < slots(); ++s)
     if (kvp_.held_pages(s) > 0) throw std::logic_error("qwen35 model: kv_fit with sequences holding pages (reset every slot first)");
-  // Free the load's pool first and size from the free VRAM read then. The pool counts as used only as far as it is
-  // resident (pages never written are not), so the free reading already counted its unwritten part as free, and its
-  // bytes + the free reading counted that part twice: freeing a 4.32 GiB pool of the 27B TP1 gave 1.63 GiB back, and
-  // the pool sized from the sum (11.33 GiB on ~8.8 free) overcommitted the card or ran out of device memory at the next
-  // submit.
+  // Free the load's pool first and size from the free VRAM read then (KvBlocks::large: it goes back at once). Its bytes
+  // are not added to an earlier reading instead: that reading may have counted some of them as free, and a pool sized
+  // from such a sum overcommitted the card or ran out of device memory at the next submit.
   kv_release();
   const double free = vram_free_gib();
   if (free < 0) throw std::runtime_error("qwen35 model: sysman free VRAM unavailable; pass kv_pool_tokens");
@@ -1548,10 +1586,10 @@ int64_t Model::kv_fit(double reserve_gib) {
   }
   const int64_t slot_pages = cap_ / k::kQsaPage;
   if (fit < slot_pages) {
-    kv_alloc(slot_pages);  // the load's one context again, so the model stays whole
+    kv_alloc(slot_pages, KvBlocks::large);  // the load's one context again, so the model stays whole
     throw std::runtime_error("qwen35 model: the VRAM left (" + std::to_string(free) + " GiB free) holds less than one context of KV");
   }
-  kv_alloc(fit);
+  kv_alloc(fit, KvBlocks::per_buffer);
   for (int s = 0; s < slots(); ++s) seqs_[static_cast<size_t>(s)] = Seq{}, self_reset(s);
   std::fill(qsa_covered_.begin(), qsa_covered_.end(), -1);  // the trained history described the freed KV
   load_seq();

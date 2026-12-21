@@ -1046,7 +1046,11 @@ class Model {
   void kv_copy_pairs(const std::vector<int32_t> &pairs);
   void kv_cow(int slot, int64_t pos);
   uint64_t kv_cow_pages_ = 0;  // copy-on-write events (checks)
-  void kv_alloc(int64_t pool_pages);       // (re)allocate the pool's K / V for every attention layer + the drafter
+  // How a pool's buffers are allocated: each on its own, or cut from large blocks. The driver keeps freed buffers of up
+  // to 256 MiB for reuse (up to 8 % of the card, about 10 s), so a pool that kv_fit frees to measure the free VRAM is
+  // cut from blocks past that size, which go back at once.
+  enum class KvBlocks { per_buffer, large };
+  void kv_alloc(int64_t pool_pages, KvBlocks blocks);  // (re)allocate the pool's K / V for every attention layer + the drafter
   void kv_release();                       // free them (and what points into them: graphs, lent layouts)
   size_t kv_page_bytes(int c) const;
   size_t ring_bytes_of(int c) const;
