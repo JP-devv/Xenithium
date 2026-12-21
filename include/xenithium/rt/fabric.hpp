@@ -49,7 +49,10 @@ class Fabric {
   sycl::queue &compute(size_t r) { return compute_.at(r); }
   l0::Queue &copy(size_t r) { return copy_.at(r); }
 
-  void *alloc(size_t r, size_t bytes) { return ctx_.alloc(bytes, l0::MemKind::Device, devs_.at(r)); }
+  // Device memory on rank r, resident at once: the free-VRAM query (l0::vram_state) counts a buffer only once it is
+  // resident, and the driver may leave that to the first kernel or copy that reads it. A load that sized the hot
+  // experts or a KV pool by the free VRAM would hand out the memory of the buffers no kernel had touched yet.
+  void *alloc(size_t r, size_t bytes);
   void *alloc_host(size_t bytes, l0::MemKind kind = l0::MemKind::Host) { return ctx_.alloc(bytes, kind, nullptr); }
   // Device memory on rank r that kernels on the other ranks may also store to / load
   // from: made resident on every rank, then exported (an IPC handle, kept until release). Without the residency a

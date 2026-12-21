@@ -65,6 +65,13 @@ Fabric::Fabric(const l0::Loader &loader, std::vector<size_t> ranks, bool profili
   }
 }
 
+void *Fabric::alloc(size_t r, size_t bytes) {
+  void *p = ctx_.alloc(bytes, l0::MemKind::Device, devs_.at(r));
+  // a refusal is no error here: the buffer then becomes resident at its first use, as it would without the call
+  (void)zeContextMakeMemoryResident(ctx_.handle(), devs_[r], p, bytes);
+  return p;
+}
+
 void *Fabric::alloc_mailbox(size_t r, size_t bytes) {
   void *p = alloc(r, bytes);
   for (size_t o = 0; o < devs_.size(); ++o) {
