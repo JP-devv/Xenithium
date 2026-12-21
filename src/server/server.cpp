@@ -50,6 +50,7 @@
 #include "xenithium/util/failure_backoff.hpp"
 #include "xenithium/util/host_mem.hpp"
 #include "xenithium/util/json.hpp"
+#include "xenithium/util/random_hex.hpp"
 #include "xenithium/util/sha256.hpp"
 
 namespace xenithium::server {
@@ -160,21 +161,7 @@ std::optional<long long> query_int(std::string_view query, std::string_view key,
   return std::nullopt;
 }
 
-// `n` random hex digits from the kernel (getrandom). The ids name requests and tool calls; a seeded mt19937_64 can be
-// reconstructed from 312 of its outputs, so ids drawn from one would let a client predict the next ones.
-std::string random_hex(size_t n) {
-  static constexpr std::string_view kHex = "0123456789abcdef";
-  std::string bytes((n + 1) / 2, '\0');
-  for (size_t got = 0; got < bytes.size();) {
-    const ssize_t r = ::getrandom(bytes.data() + got, bytes.size() - got, 0);
-    if (r < 0 && errno == EINTR) continue;
-    if (r < 0) throw std::runtime_error(std::string("getrandom failed: ") + std::strerror(errno));
-    got += static_cast<size_t>(r);
-  }
-  std::string s(n, '0');
-  for (size_t i = 0; i < n; ++i) s[i] = kHex[(static_cast<unsigned char>(bytes[i / 2]) >> (i % 2 ? 4 : 0)) & 15];
-  return s;
-}
+using util::random_hex;
 
 void append_int(std::string& out, long long v) {
   char b[24];

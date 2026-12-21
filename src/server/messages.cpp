@@ -2,26 +2,14 @@
 // streaming state machine.
 #include "xenithium/server/messages.hpp"
 
-#include <random>
+#include "xenithium/util/random_hex.hpp"
+
 
 namespace xenithium::server::messages {
 
 namespace {
 
 using json::Value;
-
-std::string uuid_hex(size_t n) {
-  thread_local std::mt19937_64 rng{std::random_device{}()};
-  static const char *hex = "0123456789abcdef";
-  std::string s(n, '0');
-  uint64_t bits = 0;
-  for (size_t i = 0; i < s.size(); ++i) {
-    if (i % 16 == 0) bits = rng();
-    s[i] = hex[bits & 15];
-    bits >>= 4;
-  }
-  return s;
-}
 
 bool fail(std::string &err, std::string &param, std::string m, std::string p) {
   err = std::move(m);
@@ -409,7 +397,7 @@ json::Value content_blocks(const std::string &reasoning, const std::string &cont
     if (!json::parse(c.arguments, input) || !input.is_object()) input = Value::object();
     Value b = Value::object();
     b.set("type", Value::string("tool_use"));
-    b.set("id", Value::string("toolu_" + uuid_hex(24)));
+    b.set("id", Value::string("toolu_" + util::random_hex(24)));
     b.set("name", Value::string(c.name));
     b.set("input", std::move(input));
     out.push(std::move(b));
@@ -478,7 +466,7 @@ void Stream::open(State s, std::string_view name, std::string &sse) {
     block.set("signature", Value::string(""));
   } else {
     block.set("type", Value::string("tool_use"));
-    block.set("id", Value::string("toolu_" + uuid_hex(24)));
+    block.set("id", Value::string("toolu_" + util::random_hex(24)));
     block.set("name", Value::string(name));
     block.set("input", Value::object());
   }

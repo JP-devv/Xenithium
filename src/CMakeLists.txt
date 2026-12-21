@@ -23,7 +23,7 @@ endforeach()
 
 # ---- host libraries --------------------------------------------------------------------------------------------------
 add_library(xenithium_util STATIC util/json.cpp util/http.cpp util/image.cpp util/image_png.cpp util/image_jpeg.cpp
-            util/fetch.cpp util/tls.cpp util/video.cpp util/cards.cpp util/sha256.cpp  # media URLs (https by the system's OpenSSL, loaded with dlopen)
+            util/fetch.cpp util/tls.cpp util/video.cpp util/cards.cpp util/sha256.cpp util/random_hex.cpp  # media URLs (https by the system's OpenSSL, loaded with dlopen)
             util/workers.cpp)  # host threads for the media path's rows
 xenithium_host(xenithium_util)
 target_link_libraries(xenithium_util PUBLIC ${CMAKE_DL_LIBS} Threads::Threads)

@@ -34,6 +34,7 @@
 #include "xenithium/server/messages.hpp"
 #include "xenithium/server/request_timings.hpp"
 #include "xenithium/server/server.hpp"
+#include "xenithium/util/random_hex.hpp"
 #include "xenithium/text/chat.hpp"
 #include "xenithium/text/json_constraint.hpp"
 #include "xenithium/text/tokenizer.hpp"
@@ -4218,6 +4219,11 @@ std::string messages_roles(const json::Value &chat) {
 
 void test_messages_translation() {
   std::string err;
+  {  // the ids of requests, items and tool calls: n random hex digits from the kernel
+    const std::string a = xenithium::util::random_hex(24), b = xenithium::util::random_hex(24), odd = xenithium::util::random_hex(7);
+    const bool hex = std::all_of(a.begin(), a.end(), [](char c) { return std::isxdigit(static_cast<unsigned char>(c)) && !std::isupper(static_cast<unsigned char>(c)); });
+    expect(a.size() == 24 && odd.size() == 7 && hex && a != b, "util: random_hex gives n lower-case hex digits, a new draw each time (" + a + ", " + odd + ")");
+  }
   {  // system entries inside messages (Claude Code's reminders): a system turn where the template takes one there, else a
      // marked user turn; one without text (it only carries per-turn settings) is dropped
     const std::string body = "{\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"system\",\"content\":"
