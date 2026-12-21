@@ -4322,6 +4322,23 @@ void test_messages(const std::string &tokdir) {
     const std::string *sr = v.get_string("stop_reason");
     expect(st == 200 && sr && *sr == "max_tokens", "server: /v1/messages: max_tokens reached -> stop_reason max_tokens");
   }
+  {  // a stop sequence: stop_reason stop_sequence and the string that matched, in the answer and in the stream
+    int st = 0;
+    const std::string body = "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":64,\"stop_sequences\":[\"zzz\",\"answer\"]";
+    const auto v = post(r.base + "/v1/messages", body + "}", &st);
+    const auto s = xenithium::http::request("POST", r.base + "/v1/messages", body + ",\"stream\":true}", 30);
+    std::string why, seq;
+    for (const auto &[type, e] : sse_events(s.body))
+      if (type == "message_delta")
+        if (const json::Value *d = e.get_object("delta")) {
+          if (d->get_string("stop_reason")) why = *d->get_string("stop_reason");
+          if (d->get_string("stop_sequence")) seq = *d->get_string("stop_sequence");
+        }
+    const std::string *sr = v.get_string("stop_reason"), *ss = v.get_string("stop_sequence");
+    expect(st == 200 && sr && *sr == "stop_sequence" && ss && *ss == "answer" && why == "stop_sequence" && seq == "answer",
+           "server: /v1/messages: a stop sequence ends with stop_reason stop_sequence and names it (" + (sr ? *sr : std::string("none")) + " " +
+               (ss ? *ss : std::string("null")) + " / " + why + " " + seq + ")");
+  }
   {  // a limit past the context's room (a client sends its own model's output limit) is cut to the room
     int st = 0, over = 0;
     const auto v = post(r.base + "/v1/messages", "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":128000}", &st);

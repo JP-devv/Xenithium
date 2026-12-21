@@ -406,8 +406,9 @@ json::Value content_blocks(const std::string &reasoning, const std::string &cont
   return out;
 }
 
-const char *stop_reason(const char *finish, bool has_calls) {
+const char *stop_reason(const char *finish, bool has_calls, bool stop_sequence) {
   if (std::string_view(finish) == "length") return "max_tokens";  // before the calls: the last one may be cut short
+  if (stop_sequence) return "stop_sequence";
   return has_calls ? "tool_use" : "end_turn";
 }
 
@@ -420,7 +421,8 @@ json::Value usage(long long input, long long cached, long long output) {
   return u;
 }
 
-std::string message_json(std::string_view id, std::string_view model, const json::Value *content, const char *stop, const json::Value *usage_v) {
+std::string message_json(std::string_view id, std::string_view model, const json::Value *content, const char *stop, const json::Value *usage_v,
+                         const std::string *stop_sequence) {
   Value o = Value::object();
   o.set("id", Value::string(id));
   o.set("type", Value::string("message"));
@@ -428,7 +430,7 @@ std::string message_json(std::string_view id, std::string_view model, const json
   o.set("model", Value::string(model));
   o.set("content", content ? *content : Value::array());
   o.set("stop_reason", stop ? Value::string(stop) : Value());
-  o.set("stop_sequence", Value());
+  o.set("stop_sequence", stop_sequence ? Value::string(*stop_sequence) : Value());
   o.set("usage", usage_v ? *usage_v : Value());
   return json::dump(o);
 }
@@ -523,11 +525,11 @@ void Stream::tool_args(std::string_view args, std::string &sse) {
   delta("input_json_delta", "partial_json", args, sse);
 }
 
-void Stream::finish(const char *stop, const json::Value &usage_v, std::string &sse) {
+void Stream::finish(const char *stop, const std::string *stop_sequence, const json::Value &usage_v, std::string &sse) {
   close(sse);
   Value d = Value::object();
   d.set("stop_reason", Value::string(stop));
-  d.set("stop_sequence", Value());
+  d.set("stop_sequence", stop_sequence ? Value::string(*stop_sequence) : Value());
   Value ev = Value::object();
   ev.set("delta", std::move(d));
   ev.set("usage", usage_v);

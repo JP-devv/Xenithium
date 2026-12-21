@@ -3201,14 +3201,15 @@ struct Server::Impl final : core::EventSink {
     return std::strcmp(ch.finish, "length") == 0 ? "incomplete" : "completed";
   }
 
-  // A finished Messages request's content blocks, usage and stop reason (one choice).
-  const char* messages_result(const Gen& g, json::Value& content, json::Value& use) const {
+  // A finished Messages request's content blocks, usage, stop reason and the stop sequence that ended it (one choice).
+  const char* messages_result(const Gen& g, json::Value& content, json::Value& use, const std::string*& stop_sequence) const {
     const Choice& ch = *g.choices[0];
     std::vector<messages::Call> calls;
     for (const auto& k : ch.calls) calls.push_back({k.name, k.arguments});
     content = messages::content_blocks(ch.reasoning, ch.content, calls);
     use = messages::usage(g.prompt_tokens, cached_tokens(g), ch.completion_tokens);
-    return messages::stop_reason(ch.finish, !calls.empty());
+    stop_sequence = ch.stop.stopped() ? &ch.stop.matched() : nullptr;
+    return messages::stop_reason(ch.finish, !calls.empty(), stop_sequence != nullptr);
   }
 
   // The engine's event for one choice: the progress the console's views read, then its chunks / text. A traced chat
@@ -3511,8 +3512,9 @@ struct Server::Impl final : core::EventSink {
           g.mstream.error(status, emsg, sse);
         } else {
           json::Value content, use;
-          const char* stop = messages_result(g, content, use);
-          g.mstream.finish(stop, use, sse);
+          const std::string* seq = nullptr;
+          const char* stop = messages_result(g, content, use, seq);
+          g.mstream.finish(stop, seq, use, sse);
         }
         http::write_chunk(c->out, sse);
         http::write_last_chunk(c->out);
@@ -3523,8 +3525,9 @@ struct Server::Impl final : core::EventSink {
         send_error(c, e, g.keep_alive);
       } else {
         json::Value content, use;
-        const char* stop = messages_result(g, content, use);
-        send_json(c, 200, messages::message_json(g.rid, engine.model().name, &content, stop, &use), g.keep_alive);
+        const std::string* seq = nullptr;
+        const char* stop = messages_result(g, content, use, seq);
+        send_json(c, 200, messages::message_json(g.rid, engine.model().name, &content, stop, &use, seq), g.keep_alive);
       }
       c->gen = nullptr;
     } else if (c && g.responses) {

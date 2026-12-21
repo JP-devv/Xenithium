@@ -30,15 +30,16 @@ struct Call {
 // The content blocks of a finished message: thinking (when not empty), text (when there is content), one tool_use per call.
 json::Value content_blocks(const std::string &reasoning, const std::string &content, const std::vector<Call> &calls);
 
-// The chat finish reason as the API's stop_reason: tool_use when the model called a tool, max_tokens for "length",
-// end_turn otherwise.
-const char *stop_reason(const char *finish, bool has_calls);
+// The chat finish reason as the API's stop_reason: max_tokens for "length", stop_sequence when a stop sequence ended
+// it, tool_use when the model called a tool, end_turn otherwise.
+const char *stop_reason(const char *finish, bool has_calls, bool stop_sequence);
 
 // cached: the input tokens the prefix cache served (cache_read_input_tokens)
 json::Value usage(long long input, long long cached, long long output);
 
-// A message object. stop / usage: null when absent (a stream's message_start).
-std::string message_json(std::string_view id, std::string_view model, const json::Value *content, const char *stop, const json::Value *usage);
+// A message object. stop / stop_sequence / usage: null when absent (a stream's message_start; no stop sequence).
+std::string message_json(std::string_view id, std::string_view model, const json::Value *content, const char *stop, const json::Value *usage,
+                         const std::string *stop_sequence = nullptr);
 
 // The streaming output: a state machine (one content block open at a time; a change of kind or of tool call closes
 // the open block). Each call appends SSE events ("event: <type>\ndata: {...}\n\n") to sse.
@@ -51,7 +52,7 @@ class Stream {
   void tool_args(std::string_view args, std::string &sse);
   void close(std::string &sse);  // closes the open block, if any
   // message_delta (stop_reason and the final usage) + message_stop
-  void finish(const char *stop, const json::Value &usage, std::string &sse);
+  void finish(const char *stop, const std::string *stop_sequence, const json::Value &usage, std::string &sse);
   void error(int status, std::string_view message, std::string &sse);
 
  private:
