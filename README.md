@@ -392,8 +392,16 @@ Xenithium serves as an immediate drop-in replacement for OpenAI API clients.
 | `/v1/chat/completions` | `POST` | Multi-turn chat, SSE streaming, reasoning output (`reasoning`), tool calling |
 | `/v1/completions` | `POST` | Raw text completions |
 | `/v1/responses` | `POST` | Stateless structured responses, instructions, and function execution |
+| `/v1/messages` | `POST` | The Anthropic Messages API: system, text, image, tool_use, tool_result and thinking blocks, tools, SSE streaming |
+| `/v1/messages/count_tokens` | `POST` | The token count of a Messages request's prompt |
 | `/v1/models` | `GET` | List currently loaded active model |
 | `/health`, `/version`, `/metrics` | `GET` | Health status probe, the version (`v0.2.0` for a release, `v0.2.0-5-gabc1234` five commits past it), real-time Level Zero metrics |
+
+`/v1/messages` runs on the chat path, so Anthropic clients (Claude Code with `ANTHROPIC_BASE_URL` set to the server) work without a translating
+proxy. Stateless. `x-api-key` is accepted wherever `Authorization: Bearer` is. A model name starting with `claude-` runs on the served model, any
+other name has to be the served one (404 otherwise). Errors use the API's envelope (`{"type":"error","error":{"type":...,"message":...}}`).
+`usage.input_tokens` leaves out the prefix cache's share, which is `cache_read_input_tokens`. Not supported (400): server tools (web search, code
+execution), document and redacted_thinking blocks, images inside a tool_result; `cache_control` is accepted and ignored.
 
 ### Example: Tool Calling & Reasoning
 

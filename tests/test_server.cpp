@@ -4197,6 +4197,188 @@ void test_responses_tools(const std::string &tokdir) {
          "server: /v1/responses stream: function_call item added, argument deltas, arguments done, completed");
 }
 
+// POST /v1/messages (the Anthropic Messages API over the chat path) and /v1/messages/count_tokens. The block -> message
+// translation is checked on the rendered prompt (RecEngine), the content blocks and the streamed events on the stub's scripted reply.
+void test_messages(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  const std::string script = "Let me think.</think>The answer is 4.";
+  core::StubConfig sc;
+  sc.model.name = "test-model";
+  sc.model.max_model_len = 4096;
+  sc.script = tok.encode(script);
+  sc.script.push_back(tok.token_id("<|im_end|>"));
+  sc.eos_ids = {tok.token_id("<|im_end|>")};
+  sc.step_ms = 1;
+  sc.tokens_per_step = 2;
+  sc.slots = 2;
+  core::StubEngine stub(sc);
+  RecEngine rec(stub);
+  Running r;
+  start_server(r, rec, tok, chat.get());
+  const int n_script = static_cast<int>(tok.encode(script).size());
+  auto last_prompt = [&] {
+    std::lock_guard<std::mutex> lk(rec.mu);
+    std::string s;
+    if (!rec.got.empty())
+      for (int32_t t : rec.got.back().first) tok.decode_piece(t, s, false);
+    return s;
+  };
+  auto type_of = [](const json::Value &v) { return v.get_string("type") ? *v.get_string("type") : std::string("?"); };
+  long long input_total = 0;
+  {  // system + a user string, non-streaming; a Claude model name runs on the served model
+    int st = 0;
+    const auto v = post(r.base + "/v1/messages",
+                        "{\"model\":\"claude-sonnet-x\",\"system\":\"Be brief.\",\"messages\":[{\"role\":\"user\",\"content\":\"2+2?\"}],\"max_tokens\":64,\"temperature\":0}", &st);
+    const std::string prompt = last_prompt();
+    const json::Value *content = v.get_array("content");
+    std::string types, thinking, text;
+    if (content)
+      for (const auto &b : content->arr) {
+        types += (types.empty() ? "" : ",") + type_of(b);
+        if (type_of(b) == "thinking" && b.get_string("thinking")) thinking = *b.get_string("thinking");
+        if (type_of(b) == "text" && b.get_string("text")) text = *b.get_string("text");
+      }
+    const json::Value *u = v.get_object("usage");
+    const std::string *id = v.get_string("id"), *sr = v.get_string("stop_reason"), *role = v.get_string("role"), *model = v.get_string("model");
+    expect(st == 200 && id && id->rfind("msg_", 0) == 0 && type_of(v) == "message" && role && *role == "assistant" && model && *model == "test-model" &&
+               types == "thinking,text" && thinking == "Let me think." && text == "The answer is 4." && sr && *sr == "end_turn" && u &&
+               u->get("output_tokens") && u->get("output_tokens")->num == n_script + 1 && u->get("input_tokens") && u->get("cache_read_input_tokens"),
+           "server: /v1/messages: thinking + text blocks, end_turn, usage (" + std::to_string(st) + ", " + types + ", \"" + thinking + "\" / \"" + text + "\")");
+    expect(prompt.rfind("<|im_start|>system\n", 0) == 0 && prompt.find("Be brief.<|im_end|>\n<|im_start|>user\n2+2?<|im_end|>\n<|im_start|>assistant\n") != std::string::npos,
+           "server: /v1/messages: system -> system message, user string -> user message (" + prompt + ")");
+    if (u) input_total = static_cast<long long>(u->get("input_tokens")->num + u->get("cache_read_input_tokens")->num);
+  }
+  {  // the token limit
+    int st = 0;
+    const auto v = post(r.base + "/v1/messages", "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":3}", &st);
+    const std::string *sr = v.get_string("stop_reason");
+    expect(st == 200 && sr && *sr == "max_tokens", "server: /v1/messages: max_tokens reached -> stop_reason max_tokens");
+  }
+  {  // blocks: text parts, tool_use / tool_result, thinking, tools with input_schema
+    int st = 0;
+    const std::string body =
+        "{\"max_tokens\":4,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Weather in Paris?\"}]},"
+        "{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"need the tool\",\"signature\":\"s\"},"
+        "{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"get_weather\",\"input\":{\"city\":\"Paris\"}}]},"
+        "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"content\":\"sunny, 21 C\"},"
+        "{\"type\":\"text\",\"text\":\"thanks\"}]}],"
+        "\"tools\":[{\"name\":\"get_weather\",\"description\":\"weather\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}}]}";
+    post(r.base + "/v1/messages", body, &st);
+    const std::string prompt = last_prompt();
+    const bool tools = prompt.find("\"name\": \"get_weather\"") != std::string::npos;
+    const bool call = prompt.find("<function=get_weather>") != std::string::npos && prompt.find("Paris") != std::string::npos;
+    const bool result = prompt.find("<tool_response>\nsunny, 21 C\n</tool_response>") != std::string::npos;
+    const bool order = prompt.find("Weather in Paris?") < prompt.find("<function=get_weather>") && prompt.find("sunny, 21 C") < prompt.find("thanks");
+    expect(st == 200 && tools && call && result && order,
+           "server: /v1/messages: tool_use / tool_result blocks render as the chat turns, input_schema tools as chat tools (" + std::to_string(st) +
+               std::string(tools ? "" : " no-tools") + (call ? "" : " no-call") + (result ? "" : " no-result") + (order ? "" : " order") + ")");
+  }
+  {  // refusals, in the API's error envelope
+    int s1 = 0, s2 = 0, s3 = 0, s4 = 0;
+    const auto e1 = post(r.base + "/v1/messages", "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"tools\":[{\"type\":\"web_search_20250305\",\"name\":\"web_search\"}]}", &s1);
+    post(r.base + "/v1/messages", "{\"max_tokens\":4}", &s2);
+    const auto e3 = post(r.base + "/v1/messages", "{\"model\":\"gpt-x\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":4}", &s3);
+    const auto g = xenithium::http::request("GET", r.base + "/v1/messages", "", 10);
+    s4 = g.status;
+    const json::Value *i1 = e1.get_object("error"), *i3 = e3.get_object("error");
+    expect(s1 == 400 && s2 == 400 && s3 == 404 && s4 == 405 && type_of(e1) == "error" && i1 && i1->get_string("type") && *i1->get_string("type") == "invalid_request_error" &&
+               i3 && i3->get_string("type") && *i3->get_string("type") == "not_found_error",
+           "server: /v1/messages refuses server tools, a missing messages (400), another model name (404) and GET (405), in the API's error envelope (" + std::to_string(s1) + " " +
+               std::to_string(s2) + " " + std::to_string(s3) + " " + std::to_string(s4) + ")");
+  }
+  {  // count_tokens: the prompt's size, the same the message reported
+    int st = 0;
+    const auto v = post(r.base + "/v1/messages/count_tokens",
+                        "{\"model\":\"claude-sonnet-x\",\"system\":\"Be brief.\",\"messages\":[{\"role\":\"user\",\"content\":\"2+2?\"}]}", &st);
+    const json::Value *n = v.get("input_tokens");
+    expect(st == 200 && n && n->num > 0 && static_cast<long long>(n->num) == input_total,
+           "server: /v1/messages/count_tokens: input_tokens is the prompt's size (" + std::to_string(st) + ", " + (n ? std::to_string(static_cast<long long>(n->num)) : "none") +
+               " vs " + std::to_string(input_total) + ")");
+  }
+  {  // streaming: the event sequence
+    const auto res = xenithium::http::request("POST", r.base + "/v1/messages",
+                                              "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stream\":true,\"max_tokens\":64}", 30);
+    const auto ev = sse_events(res.body);
+    std::string seq, thinking, text, stop;
+    long long out_tokens = 0;
+    bool typed = true;
+    for (const auto &[type, v] : ev) {
+      typed = typed && v.get_string("type") && *v.get_string("type") == type;
+      std::string name = type;
+      if (type == "content_block_delta")
+        if (const json::Value *d = v.get_object("delta")) {
+          name = type_of(*d);
+          if (name == "thinking_delta" && d->get_string("thinking")) thinking += *d->get_string("thinking");
+          if (name == "text_delta" && d->get_string("text")) text += *d->get_string("text");
+        }
+      if (type == "message_delta") {
+        if (const json::Value *d = v.get_object("delta"); d && d->get_string("stop_reason")) stop = *d->get_string("stop_reason");
+        if (const json::Value *u = v.get_object("usage"); u && u->get("output_tokens")) out_tokens = static_cast<long long>(u->get("output_tokens")->num);
+      }
+      if (seq.size() < name.size() + 1 || seq.substr(seq.size() - name.size() - 1) != name + ",") seq += name + ",";
+    }
+    const std::string want = "message_start,content_block_start,thinking_delta,signature_delta,content_block_stop,content_block_start,text_delta,"
+                             "content_block_stop,message_delta,message_stop,";
+    expect(res.status == 200 && typed && seq == want && thinking == "Let me think." && text == "The answer is 4." && stop == "end_turn" && out_tokens == n_script + 1 &&
+               res.body.find("[DONE]") == std::string::npos,
+           "server: /v1/messages stream: the reference's events in order, deltas == the content, stop_reason and output tokens in message_delta (" + seq + " \"" + thinking +
+               "\" / \"" + text + "\" / " + stop + ")");
+  }
+  std::printf("  messages: %d script tokens\n", n_script);
+}
+
+void test_messages_tools(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  const std::string script = "ok</think><tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+  core::StubConfig sc;
+  sc.model.name = "test-model";
+  sc.model.max_model_len = 4096;
+  sc.script = tok.encode(script);
+  sc.script.push_back(tok.token_id("<|im_end|>"));
+  sc.eos_ids = {tok.token_id("<|im_end|>")};
+  sc.step_ms = 1;
+  sc.tokens_per_step = 3;
+  sc.slots = 2;
+  core::StubEngine stub(sc);
+  Running r;
+  start_server(r, stub, tok, chat.get());
+  const std::string tools = "\"tools\":[{\"name\":\"get_weather\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}}]";
+  int st = 0;
+  const auto v = post(r.base + "/v1/messages", "{\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":\"Weather in Paris?\"}]," + tools + "}", &st);
+  const json::Value *content = v.get_array("content");
+  const json::Value *tu = nullptr;
+  if (content)
+    for (const auto &b : content->arr)
+      if (b.get_string("type") && *b.get_string("type") == "tool_use") tu = &b;
+  const json::Value *input = tu ? tu->get_object("input") : nullptr;
+  const std::string *sr = v.get_string("stop_reason");
+  expect(st == 200 && tu && tu->get_string("name") && *tu->get_string("name") == "get_weather" && tu->get_string("id") && tu->get_string("id")->rfind("toolu_", 0) == 0 &&
+             input && input->get_string("city") && *input->get_string("city") == "Paris" && sr && *sr == "tool_use",
+         "server: /v1/messages: a tool call becomes a tool_use block (id, name, input object), stop_reason tool_use");
+  const auto res = xenithium::http::request("POST", r.base + "/v1/messages",
+                                            "{\"max_tokens\":64,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Weather in Paris?\"}]," + tools + "}", 30);
+  const auto ev = sse_events(res.body);
+  std::string streamed, started_name, stop;
+  for (const auto &[type, e] : ev) {
+    if (type == "content_block_delta")
+      if (const json::Value *d = e.get_object("delta"); d && d->get_string("type") && *d->get_string("type") == "input_json_delta" && d->get_string("partial_json"))
+        streamed += *d->get_string("partial_json");
+    if (type == "content_block_start")
+      if (const json::Value *b = e.get_object("content_block"); b && b->get_string("type") && *b->get_string("type") == "tool_use" && b->get_string("name"))
+        started_name = *b->get_string("name");
+    if (type == "message_delta")
+      if (const json::Value *d = e.get_object("delta"); d && d->get_string("stop_reason")) stop = *d->get_string("stop_reason");
+  }
+  expect(res.status == 200 && started_name == "get_weather" && streamed == "{\"city\": \"Paris\"}" && stop == "tool_use" && !ev.empty() && ev.back().first == "message_stop",
+         "server: /v1/messages stream: tool_use block started, input_json deltas, stop_reason tool_use, message_stop");
+}
+
 // A checkpoint whose think / tool_call tags are special tokens: the chat split still happens (the detokenizer keeps the parser's
 // markup), a call inside the thinking block is returned when the request has tools and stays reasoning when it has none, and
 // reasoning_effort "off" renders the empty think block and answers in content.
@@ -7250,6 +7432,8 @@ int main() {
   test_media_lane(dir);
   test_responses(dir);
   test_responses_tools(dir);
+  test_messages(dir);
+  test_messages_tools(dir);
   test_chat_tool_recovery(dir);
   test_chat_special_markup();
   test_thinking_default();

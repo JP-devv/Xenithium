@@ -47,7 +47,7 @@ xenithium_host(xenithium_text)
 target_link_libraries(xenithium_text PUBLIC xenithium_util)
 
 add_library(xenithium_serve STATIC core/engine.cpp core/sampler.cpp core/stub_engine.cpp core/batch_engine.cpp server/http.cpp server/server.cpp
-            server/placeholder_literals.cpp server/responses.cpp  # /v1/responses
+            server/placeholder_literals.cpp server/responses.cpp server/messages.cpp  # /v1/responses, /v1/messages
             server/api_keys.cpp server/request_log.cpp server/alerts.cpp server/engine_api.cpp  # the console's /xenithium/v1 endpoints
             server/request_timings.cpp  # per-request times: the requests log and the answers' `timings`
             server/local_caller.cpp)  # who on loopback is this machine's own program
