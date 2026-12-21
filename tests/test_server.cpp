@@ -4981,14 +4981,9 @@ void test_prefix_mark(const std::string &tokdir, const char *format = "qwen38") 
     got = rec.got;
     heads = rec.heads;
   }
-  {  // the head mark: the second <|im_start|> when the prompt starts with a system block (the request's own, or the one the
-     // template renders when the request has none); none on a completion
+  {  // the head mark: where the leading system turns end (the request's own, or the one the template renders when the
+     // request has none); none on a completion
     const int32_t ims0 = tok.token_id("<|im_start|>");
-    auto second = [&](const std::vector<int32_t> &pr) {
-      for (size_t i = 1; i < pr.size(); ++i)
-        if (pr[i] == ims0) return static_cast<int32_t>(i);
-      return int32_t{-1};
-    };
     // the first header that is not a system turn (the template may render more than one system turn first)
     auto first_other = [&](const std::vector<int32_t> &pr) {
       for (size_t i = 1; i < pr.size(); ++i)
@@ -4999,7 +4994,6 @@ void test_prefix_mark(const std::string &tokdir, const char *format = "qwen38") 
         }
       return int32_t{-1};
     };
-    (void)second;
     const int32_t want_h = got.size() == 3 ? first_other(got[0].first) : -2, want_d = got.size() == 3 ? first_other(got[2].first) : -2;
     expect(st3 == 200 && heads.size() == 3 && want_h > 0 && heads[0] == want_h && heads[1] == -1 && want_d > 0 && heads[2] == want_d,
            "server: a chat request's head mark is where its system block ends (" + std::to_string(heads.empty() ? -2 : heads[0]) + " of " +
@@ -5573,6 +5567,73 @@ void test_prefix_head() {
                                        " tokens), from nothing without it (" + std::to_string(h_off) + ")");
   expect(on.size() == 2 && off.size() == 2 && on == off && on[0] == alone_a[0] && on[1] == alone_b[0],
          "prefix head: outputs are the same with and without the mark and as each prompt alone");
+}
+
+// Two chats with one system prompt take turns. Continuing from the shared head's snapshot must not cost the other chat
+// the snapshots its own next turn continues from: with a second slot every later turn continues where it does without the
+// head mark; on one slot the chats have to share it. The replies are the same in every case.
+void test_prefix_head_two_chats() {
+  constexpr int kHead = 200, kTurn = 40, kTurns = 5;
+  struct Run {
+    std::vector<uint64_t> hits;  // continued tokens per request, the chats in turn
+    std::vector<std::vector<int32_t>> replies;
+    bool ok = true;
+  };
+  auto run = [&](bool mark_head, int slots) {
+    FakeModel fm(slots, 4096, 4096, kVocab);
+    fm.snap_cap = 32;
+    fm.align = 8;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.prefix_min_tokens = 16;
+    bc.prefix_mark_min = 16;
+    bc.prefix_mark_last = true;
+    bc.prefix_slot_reserve = true;
+    bc.prefix_mark_head = mark_head;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    Run out;
+    const auto head = prompt_of(5, kHead), generation_prompt = prompt_of(9, 3);
+    std::vector<std::vector<int32_t>> chats = {head, head};
+    uint64_t id = 0, before = 0;
+    for (int t = 0; t < kTurns; ++t)
+      for (size_t k = 0; k < chats.size(); ++k) {
+        const auto user = prompt_of(100 + 10 * t + static_cast<int>(k), kTurn);
+        chats[k].insert(chats[k].end(), user.begin(), user.end());
+        auto prompt = chats[k];
+        prompt.insert(prompt.end(), generation_prompt.begin(), generation_prompt.end());
+        core::SamplingParams p;
+        p.temperature = 0.0f;
+        p.ignore_eos = true;
+        p.max_tokens = 4;
+        p.prefix_mark = static_cast<int32_t>(chats[k].size());
+        p.prefix_head = kHead;
+        e.submit(++id, prompt, p);
+        out.ok &= c.wait(static_cast<size_t>(id), 30);
+        const uint64_t hits = e.stats().prefix_hits;
+        out.hits.push_back(hits - before);
+        before = hits;
+      }
+    e.stop();
+    out.ok &= fm.errors == 0;
+    for (uint64_t i = 1; i <= id; ++i) out.replies.push_back(c.toks[i]);
+    return out;
+  };
+  auto list = [](const std::vector<uint64_t> &v) {
+    std::string l;
+    for (uint64_t x : v) l += (l.empty() ? "" : " ") + std::to_string(x);
+    return l;
+  };
+  const Run off = run(false, 4), on = run(true, 4), one_slot = run(true, 1);
+  expect(off.ok && on.ok && one_slot.ok && on.replies == off.replies && one_slot.replies == off.replies,
+         "prefix head, two chats: every reply is the same with and without the mark, no model misuse");
+  expect(on.hits[1] == kHead && std::equal(on.hits.begin() + 2, on.hits.end(), off.hits.begin() + 2),
+         "prefix head, two chats: the second starts at the shared head, every later turn continues its own chat (" + list(on.hits) +
+             "; without the mark " + list(off.hits) + ")");
+  expect(std::all_of(one_slot.hits.begin() + 1, one_slot.hits.end(), [](uint64_t h) { return h == kHead; }),
+         "prefix head, two chats on one slot: each turn continues from the shared head (" + list(one_slot.hits) + ")");
 }
 
 // a KV pool shared by the slots (FakeModel pages of 8 tokens). A pool too small for every running
@@ -7777,6 +7838,7 @@ int main() {
   test_prefix_cache();
   test_prefix_policy();
   test_prefix_head();
+  test_prefix_head_two_chats();
   test_prefill_fit();
   test_part_follows_step();
   test_prefill_inputs();

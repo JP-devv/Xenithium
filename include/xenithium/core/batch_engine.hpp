@@ -694,10 +694,13 @@ class BatchEngine final : public Engine {
     std::chrono::steady_clock::time_point parked{};  // when it was parked (lend_park_s / lend_grace_s)
     int tier = -1;  // the YaRN tier of its sequence (a prefix is reused in that tier only)
     int64_t pend = -1;  // parked: its last prompt's length (prefix_slot_reserve; -1: none)
+    int64_t head = -1;  // parked: where its last prompt's shared head ends (pc_head; -1: none)
   };
   const Req *busy(int slot) const;  // the active request on the slot (null: free)
   bool is_free(int slot) const;
   int64_t pc_tip(int slot) const;   // the furthest position the slot's cache continues from (-1: nothing)
+  size_t pc_next_snaps(int slot) const;  // how many of its snapshots, oldest first, its next turn can continue from
+  bool pc_other_chat(int slot, int64_t R) const;  // a prompt continuing slot's parked sequence from R is another chat's
   void pc_park(Req &r, Finish f);   // a retired request's slot keeps its sequence
   void pc_evict(int slot);          // a free slot's cache and pages dropped
   void pc_drop(int slot, int64_t above);  // snapshots past a position dropped (the slot writes there next)
