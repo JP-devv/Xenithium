@@ -64,8 +64,8 @@ The five-card columns are two runs of one build. Two runs of one configuration d
 With the DFlash 2 drafter and int8-v4 KV on the same five cards (2026-12-21, commit `139e5b0`) single stream reads 405
 (+45% over the baseline, +14% over MTP), 1,231 at 16 streams, and the KV pool holds 3,768,512 tokens (+50%). Prompts
 are 2-3% slower than MTP's (14% at 2K). See "DFlash 2 and int8-v4 KV on five cards" below. After the merge with
-upstream `dev/rc` (commit `e431fdd`) the same setup reads 411 single stream, 1,231 at 16 streams, prompts 14.1-14.3K
-from 8K to 128K, and a KV pool of 3,762,496 tokens ("After the merge with upstream" below).
+upstream `dev/rc` (commit `c32ddbd`) the same setup reads 413 single stream, 1,218 at 16 streams, prompts 14.4-14.6K
+from 8K to 128K, and a KV pool of 3,767,744 tokens ("After the merge with upstream" below).
 
 The four-card build's KV is below the baseline's because the baseline ran 4K prefill chunks and this profile 8K
 (larger prompt scratch); the five-card profile pays the same and still ends 21% above.
@@ -204,11 +204,13 @@ a verify: +0.7% at best, inside the noise; not wired for Flash-Next.
 
 **int8-v4 KV.** K int8, V in 4 bits per 32-dim block after a Hadamard rotation, a bf16 scale per (token, block): 22%
 more tokens in the same VRAM, at the same speed as int8 within run-to-run noise in every row above. The XMX prompt
-attention takes it (`XEN_QSA_PREFILL` auto or xmx). Since the merge with upstream `dev/rc` (below) that kernel is
-upstream's `qsa_attn_pf_xmx`, whose split by tokens covers the attention cards' shape here (one kv head and its 12 q
-heads per card): its P.V reads the 4-bit V as s4 DPAS operands against P in 24-bit codes, and the pair combine rotates
-V back. The branch's own split kernel (P in 16-bit codes) is gone. Upstream's kernel wants many rows per launch here:
-`XEN_QSA_PREFILL_ROWS` auto takes 2,048 with the KV split by tokens (the table under "After the merge"). Upstream also
+attention takes it (`XEN_QSA_PREFILL` auto or xmx). With the KV split by tokens (the attention cards' shape here, one
+kv head and its 12 q heads per card) it is the branch's one-launch kernel (`qsa_pf_xmx_whole.cpp`): every row of a
+prompt call in one launch after the call's block selection, q's codes made in the work-group, and P in 16-bit codes
+against the 4-bit V's s4 DPAS operands (four DPAS per 16-dim tile where int8 V takes six); the pair combine rotates V
+back. Other shapes take upstream's `qsa_attn_pf_xmx` (since the merge with upstream `dev/rc`, below), by batches of
+`XEN_QSA_PREFILL_ROWS` rows with P in 24-bit codes; `XEN_QSA_XMX_WHOLE=0` takes it here too, about 2% slower on long
+prompts (the tables under "After the merge"). Upstream also
 centres int8-v4's V (`XEN_KV_V4_CENTRE`, on by default): a mean per kv head, measured on a fixed text at load (975
 tokens, about 0.25 s), comes off V before its 4-bit codes and back on at the end; it costs no prompt speed at five
 cards (32K prompts 13,763 tokens/s off, 13,777 on). Why int8-v4 is not faster than int8: no five-card stage is bound
@@ -240,9 +242,10 @@ it both overflow. How the engine behaves at the edge is a next action ("KV").
 
 `tp5` took upstream `dev/rc` at `a6d05d0` on 2026-12-21 (merge `f3532b2`). What it brought to five cards:
 
-- **The integer-XMX prompt attention** is upstream's `qsa_attn_pf_xmx` now, with its split by tokens at one kv head
-  and its 12 q heads per card: the branch's own split kernel is gone. `XEN_QSA_PREFILL` auto takes it where it is
-  built (int8 or int8-v4 KV).
+- **The integer-XMX prompt attention** is upstream's `qsa_attn_pf_xmx`, whose split by tokens covers one kv head and
+  its 12 q heads per card. With the KV split by tokens the branch's one-launch kernel stays the default (`c32ddbd`,
+  `qsa_pf_xmx_whole.cpp`, below); `XEN_QSA_XMX_WHOLE=0` takes upstream's by batches. `XEN_QSA_PREFILL` auto takes
+  the XMX form where it is built (int8 or int8-v4 KV).
 - **int8-v4 V centring** (`XEN_KV_V4_CENTRE`, on by default): upstream's four-card measurement, KV split by tokens on
   xmx, KL against the bf16 KV 0.02399 -> 0.01964 (4-row decode) and 0.02828 -> 0.02436 (prompt rows). The means are
   calibrated on the four attention cards only (the fifth holds no QSA layer). The register prep of the KV writes
@@ -256,20 +259,20 @@ it both overflow. How the engine behaves at the edge is a next action ("KV").
 
 Same five cards, same settings (the bench profile with DFlash 2 and int8-v4), the standard suite, tokens per second:
 
-| | Before (`e24e0f2`) | Merged, 256 attention rows | Merged, 2,048 rows (`e431fdd`) |
-|---|---|---|---|
-| Single stream (decode mix) | 405 | 403 | 411 |
-| 1 / 2 / 4 / 8 / 16 streams (total) | 341 / 481 / 724 / 921 / 1,231 | 353 / 487 / 747 / 912 / 1,225 | 353 / 487 / 724 / 917 / 1,231 |
-| Prefill 8K / 32K / 64K / 128K | 14,207 / 14,113 / 14,183 / 14,112 | 13,785 / 13,767 / 13,731 / 13,704 | 14,331 / 14,147 / 14,152 / 14,101 |
-| Decode at a 32K / 109K context | 263 / 268 | 278 / 264 | 265 / 267 |
-| KV pool | 3,768,512 | 3,767,744 | 3,762,496 |
-| Quality | 100% | 100% | 100% |
+| | Before (`e24e0f2`) | Merged: upstream's kernel, 256 rows | Merged, 2,048 rows (`e431fdd`) | Merged, one launch (`c32ddbd`) |
+|---|---|---|---|---|
+| Single stream (decode mix) | 405 | 403 | 411 | 413 |
+| 1 / 2 / 4 / 8 / 16 streams (total) | 341 / 481 / 724 / 921 / 1,231 | 353 / 487 / 747 / 912 / 1,225 | 353 / 487 / 724 / 917 / 1,231 | 347 / 476 / 741 / 911 / 1,218 |
+| Prefill 8K / 32K / 64K / 128K | 14,207 / 14,113 / 14,183 / 14,112 | 13,785 / 13,767 / 13,731 / 13,704 | 14,331 / 14,147 / 14,152 / 14,101 | 14,607 / 14,411 / 14,409 / 14,366 |
+| Decode at a 32K / 109K context | 263 / 268 | 278 / 264 | 265 / 267 | 267 / 257 |
+| KV pool | 3,768,512 | 3,767,744 | 3,762,496 | 3,767,744 |
+| Quality | 100% | 100% | 100% | 100% |
 
-Upstream's kernel wants more rows per launch at this shape than `XEN_QSA_PREFILL_ROWS` auto gave it (256): with the
-KV split by tokens a card holds one kv head, and the kernel's work-groups are one per row and kv head. The prefill
-scenario alone, one server each, the same hour (32K / 64K / 128K / 250K):
+Upstream's kernel takes the split by tokens by batches of `XEN_QSA_PREFILL_ROWS` rows, and here it wants many: a card
+holds one kv head, and the kernel's work-groups are one per row and kv head. The prefill scenario alone, one server
+each, the same hour (32K / 64K / 128K / 250K):
 
-| Rows per launch | Prefill | KV pool |
+| Rows per launch, upstream's kernel | Prefill | KV pool |
 |---|---|---|
 | The branch's kernel before the merge, 64 | 14,207 / 14,154 / 14,110 / 13,789 | 3,768,512 |
 | 64 | 12,347 / 12,277 / 12,220 / 11,944 | 3,768,256 |
@@ -278,13 +281,34 @@ scenario alone, one server each, the same hour (32K / 64K / 128K / 250K):
 | 2,048 | 14,157 / 14,153 / 14,124 / 13,787 | 3,762,496 |
 | 4,096 | 14,199 / 14,176 / 14,117 / 13,767 | 3,756,544 |
 
-So auto takes 2,048 rows with the KV split by tokens now (`e431fdd`; an explicit value, as the four-card preset's 256,
-stays), and 256 elsewhere. The output is the same at any row count (`server-checks.py --against`: 144 of 144 hashes
-equal between 256 and 2,048 rows). V centring off reads 13,763 at 32K against 13,777 on. What the merge costs: 6,016
-tokens of KV pool (0.16%, the larger attention batch and the V means) and about 0.25 s at load for the calibration.
-The single-stream and stream rows move within run-to-run noise (sampled tokens; the DFlash probe, greedy, reads 405.8
-against 405.1 at 4K, and 394.9 / 396.8 / 414.9 / 391.1 against 393.1 / 398.2 / 415.6 / 392.0 at 1K / 16K / 64K /
-128K).
+At 2,048 rows (`e431fdd`) DFlash's runs read as before the merge, but the MTP drafter's did not: its prompt pass reads
+every row's hidden state, so its calls keep the old share at the call's end and nothing gives the attention's loss
+back. The MTP profile as the model's env files give it (MTP, int8-v4), the prefill scenario, tokens per second at 32K /
+64K / 128K / 250K, one server each, two sittings:
+
+| | Prefill | KV pool |
+|---|---|---|
+| Before the merge | 14,526 / 14,545 / 14,464 / 14,127 | 3,994,432 |
+| Merged, upstream's kernel, 2,048 rows | 14,261 / 14,234 / 14,206 / 13,856 | 3,988,928 |
+| the same, V centring off | 14,273 / 14,234 / 14,198 / 13,855 | |
+| the same, 4,096 rows | 14,246 / 14,249 / 14,209 / 13,844 | |
+| Before the merge (second sitting) | 14,456 / 14,488 / 14,455 / 14,109 | 3,994,432 |
+| Merged, one launch (`c32ddbd`, second sitting) | 14,531 / 14,524 / 14,448 / 14,123 | 3,993,728 |
+
+The prompt phases' GPU stamps (`XEN_PF_PHASES`, 8,192-row chunks) placed the loss: every phase equal but the
+attention's, 120.5 against 131.1 ms a chunk on the attention cards (card 4 waits as long in its mixer), and with the
+SIMD prompt attention both builds read the same (32K: 13,824 against 13,809). In the kernel test (1,000 rows at 3,000
+tokens, four cards) the branch's kernel takes 7.05 ms where upstream's takes 7.23 at one batch of every row and 10.0 at
+64-row batches. So with the KV split by tokens the branch's kernel is back (`c32ddbd`, `qsa_pf_xmx_whole.cpp`): one
+launch over a call's rows after every selection, as before the merge, its states to the pair as the SIMD form sends
+them, and the pair combine adds upstream's V means. `XEN_QSA_PREFILL_ROWS` auto is upstream's 256 again (rows per
+launch do not reach the one-launch path). The output is the same at any row count (`server-checks.py --against`: 144
+of 144 hashes equal between 256 and 2,048 rows, on upstream's kernel). V centring off reads 13,763 at 32K against
+13,777 on (upstream's kernel). What the merge costs now: 768 tokens of KV pool (0.02%, the V means) and about 0.25 s at
+load for the calibration. The single-stream and stream rows move within run-to-run noise (sampled tokens; the DFlash
+probe, greedy, reads 405.3 and 405.4 at 4K, 405.9 with `XEN_QSA_XMX_WHOLE=0`, 405.8 on the merge before the fix and
+405.1 before the merge, the same 4.152 tokens per verify step; 391.8 at 128K; at 1K / 16K / 64K / 128K the merge
+before the fix read 394.9 / 396.8 / 414.9 / 391.1 against 393.1 / 398.2 / 415.6 / 392.0).
 
 ## What was built
 
@@ -752,6 +776,11 @@ What ran on this branch's head (oneAPI DPC++ 2026.2.0, compute runtime 26.35.397
   (24 checks) with DFlash and int8-v4 and with MTP and int8; `server-checks.py` needles 18/18, needles-long 64/64,
   cache 6/6, share, sampling 8/8, paths, logprobs 0 of 32, at 256 and at 2,048 attention rows with the same 144
   hashes; two standard runs, quality 100%, no failed request, no mailbox error.
+- **The one-launch kernel back** (`c32ddbd`): host 43/43; `qsa` 400 checks, its split cases (`xmx-cards`,
+  `vmean-cards`: int8 and centred int8-v4, 300 and 600 rows at contexts 0 to 3,000) on this kernel; the DFlash probe
+  at 4K and 128K, every prompt == plain greedy; the prefix probe, 24 of 24 with DFlash and int8-v4;
+  `server-checks.py` the same seven checks, every one passing; a DFlash and an MTP standard run, quality 100%, no
+  failed request, no mailbox error, no draft outside the vocabulary.
 
 The half conversion in the `wire` gate's host reference is written out (ties to even, subnormals): this host library's
 `sycl::half(float)` is off by one step for about 3 values in 100,000, and the cards' kernels match IEEE.
