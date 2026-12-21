@@ -40,6 +40,7 @@
 #include "xenithium/server/api_keys.hpp"
 #include "xenithium/server/engine_api.hpp"
 #include "xenithium/server/local_caller.hpp"
+#include "xenithium/server/messages.hpp"
 #include "xenithium/server/placeholder_literals.hpp"
 #include "xenithium/server/request_log.hpp"
 #include "xenithium/server/request_timings.hpp"
@@ -49,6 +50,7 @@
 #include "xenithium/util/failure_backoff.hpp"
 #include "xenithium/util/host_mem.hpp"
 #include "xenithium/util/json.hpp"
+#include "xenithium/util/random_hex.hpp"
 #include "xenithium/util/sha256.hpp"
 
 namespace xenithium::server {
@@ -119,10 +121,14 @@ Peer peer_of(const sockaddr_storage &ss) {
   return {};
 }
 
-// The token of `Authorization: Bearer TOKEN`; empty without one.
+// The Anthropic Messages routes (their answers use the API's error envelope).
+bool messages_route(std::string_view path) { return path == "/v1/messages" || path == "/v1/messages/count_tokens"; }
+
+// The token of `Authorization: Bearer TOKEN` (or the Anthropic clients' `x-api-key: TOKEN`); empty without one.
 std::string_view bearer_of(const http::Request &req) {
   const std::string *h = req.header("authorization");
-  if (!h || !std::string_view(*h).starts_with(kBearer)) return {};
+  if (!h) return req.header("x-api-key") ? std::string_view(*req.header("x-api-key")) : std::string_view{};
+  if (!std::string_view(*h).starts_with(kBearer)) return {};
   return std::string_view(*h).substr(kBearer.size());
 }
 
@@ -155,21 +161,7 @@ std::optional<long long> query_int(std::string_view query, std::string_view key,
   return std::nullopt;
 }
 
-// `n` random hex digits from the kernel (getrandom). The ids name requests and tool calls; a seeded mt19937_64 can be
-// reconstructed from 312 of its outputs, so ids drawn from one would let a client predict the next ones.
-std::string random_hex(size_t n) {
-  static constexpr std::string_view kHex = "0123456789abcdef";
-  std::string bytes((n + 1) / 2, '\0');
-  for (size_t got = 0; got < bytes.size();) {
-    const ssize_t r = ::getrandom(bytes.data() + got, bytes.size() - got, 0);
-    if (r < 0 && errno == EINTR) continue;
-    if (r < 0) throw std::runtime_error(std::string("getrandom failed: ") + std::strerror(errno));
-    got += static_cast<size_t>(r);
-  }
-  std::string s(n, '0');
-  for (size_t i = 0; i < n; ++i) s[i] = kHex[(static_cast<unsigned char>(bytes[i / 2]) >> (i % 2 ? 4 : 0)) & 15];
-  return s;
-}
+using util::random_hex;
 
 void append_int(std::string& out, long long v) {
   char b[24];
@@ -184,11 +176,13 @@ struct ApiError {
   std::string type;
   std::string param;
   std::optional<long long> retry_after_s{};  // sent as Retry-After (a 429 or 503 that says when to come back)
+  bool anthropic = false;  // the answer to a /v1/messages request: the API's own error envelope
   ApiError(int s = 400, std::string m = {}, std::string t = "BadRequestError", std::string p = {})
       : status(s), message(std::move(m)), type(std::move(t)), param(std::move(p)) {}
 };
 
 std::string error_body(const ApiError& e) {
+  if (e.anthropic) return messages::error_body(e.status, e.message);
   std::string s = "{\"error\":{\"message\":";
   json::write_string(e.message, s);
   s += ",\"type\":";
@@ -529,7 +523,11 @@ struct Server::Impl final : core::EventSink {
     bool responses = false;
     responses::Meta meta;
     responses::Stream rstream;
-    std::string pending_lp;  // streaming: logprob entries not yet attached to an output_text delta
+    // A /v1/messages request (served as chat, written back as Anthropic content blocks / events)
+    bool anthropic = false;
+    messages::Stream mstream;
+    bool mstarted = false;  // message_start sent: on the first event, which brings the prompt's cache share
+    std::string pending_lp; // streaming: logprob entries not yet attached to an output_text delta
     // The console's views: who sent it (requests log), when (submit), the most context it may use, and whether its
     // streamed chunks say how each token was made ("xenithium": {"trace": true}).
     std::string client;
@@ -564,6 +562,8 @@ struct Server::Impl final : core::EventSink {
     std::vector<std::shared_ptr<void>> media;  // image leases (MediaHook), moved into the Gen
     bool responses = false;  // POST /v1/responses
     Value resp_request;  // its original request (echoed in the response object)
+    bool anthropic = false;   // POST /v1/messages (or /v1/messages/count_tokens)
+    bool count_only = false;  // /v1/messages/count_tokens: the prompt's token count, no generation
     std::string client;  // who sent it (Impl::client_of)
     bool trace = false;  // "xenithium": {"trace": true}
     // The body names an image or video part (mentions_media): the job takes a media lane (prepare_loop).
@@ -888,14 +888,17 @@ struct Server::Impl final : core::EventSink {
     return body.find("image_url") != std::string_view::npos || body.find("video_url") != std::string_view::npos;
   }
 
-  void start_generation(Conn* c, http::Request& req, bool chat, bool responses = false) {
+  void start_generation(Conn* c, http::Request& req, bool chat, bool responses = false, bool anthropic = false, bool count_only = false) {
     auto p = std::make_unique<Prepared>();
     p->conn = c;
     p->chat = chat;
     p->responses = responses;
+    p->anthropic = anthropic;
+    p->count_only = count_only;
     p->ka = req.keep_alive;
     p->client = client_of(*c, req);
-    p->media_lane = mentions_media(req.body);
+    // Anthropic image blocks carry no image_url key: the block's own "image" type names them
+    p->media_lane = mentions_media(req.body) || (anthropic && req.body.find("\"image\"") != std::string::npos);
     p->body = std::move(req.body);
     if (prep_threads.empty()) {  // prepare_threads 0 (or before run): inline on the loop thread
       p->ok = prepare(*p);
@@ -1108,7 +1111,8 @@ struct Server::Impl final : core::EventSink {
       if (st == http::RequestParser::Status::need_more) {
         if (c->parser.head_done() && !c->head_checked) {
           c->head_checked = true;
-          if (const std::optional<ApiError> refusal = refused_from_head(*c, c->parser.request())) {
+          if (std::optional<ApiError> refusal = refused_from_head(*c, c->parser.request())) {
+            refusal->anthropic = messages_route(c->parser.request().path);
             send_error(c, *refusal, false);  // the body is never read: the connection closes after the answer
             c->close_after_flush = true;
             return;
@@ -1123,6 +1127,7 @@ struct Server::Impl final : core::EventSink {
       }
       if (st == http::RequestParser::Status::error) {
         ApiError e{c->parser.error_status(), c->parser.error_message()};
+        e.anthropic = c->parser.head_done() && messages_route(c->parser.request().path);
         send_json(c, e.status, error_body(e), false);
         c->close_after_flush = true;
         return;
@@ -1246,7 +1251,7 @@ struct Server::Impl final : core::EventSink {
     if (cfg.cors_origin.empty()) return {};
     return "Access-Control-Allow-Origin: " + cfg.cors_origin +
            "\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-           "Access-Control-Allow-Headers: Authorization, Content-Type, OpenAI-Beta\r\n"
+           "Access-Control-Allow-Headers: Authorization, Content-Type, OpenAI-Beta, x-api-key, anthropic-version\r\n"
            "Access-Control-Max-Age: 86400\r\n";
   }
 
@@ -1277,14 +1282,32 @@ struct Server::Impl final : core::EventSink {
       mark_dirty(c);
       return;
     }
+    const bool anthropic = messages_route(p);  // the Messages routes answer in the API's own error envelope
     if (!c->bearer_judged)
-      if (std::optional<ApiError> refused = bearer_backoff(*c, req)) return send_error(c, *refused, ka);
-    if (!keys_admit(*c, req)) return send_error(c, key_refusal(), ka);
+      if (std::optional<ApiError> refused = bearer_backoff(*c, req)) {
+        refused->anthropic = anthropic;
+        return send_error(c, *refused, ka);
+      }
+    if (!keys_admit(*c, req)) {
+      ApiError e = key_refusal();
+      e.anthropic = anthropic;
+      return send_error(c, e, ka);
+    }
     if (p.starts_with(kConsolePrefix)) return handle_console(c, req);
     if (p == "/v1/chat/completions" || p == "/v1/completions") {
       if (!post) return send_error(c, {405, "Method Not Allowed", "MethodNotAllowed"}, ka);
       if (refused_while_draining(c, ka)) return;
       return start_generation(c, req, p == "/v1/chat/completions");
+    }
+    if (anthropic) {  // the Anthropic Messages API over the chat path
+      const bool count = p != "/v1/messages";
+      if (!post) {
+        ApiError e{405, "Method Not Allowed", "MethodNotAllowed"};
+        e.anthropic = true;
+        return send_error(c, e, ka);
+      }
+      if (!count && refused_while_draining(c, ka, true)) return;
+      return start_generation(c, req, true, false, true, count);
     }
     if (p == "/v1/responses") {  // stateless Responses API over the chat path
       if (!post) return send_error(c, {405, "Method Not Allowed", "MethodNotAllowed"}, ka);
@@ -1502,10 +1525,12 @@ struct Server::Impl final : core::EventSink {
   }
 
   // A generation request while draining: 503 with Retry-After (the seconds left of the drain, at least 1).
-  bool refused_while_draining(Conn* c, bool ka) {
+  bool refused_while_draining(Conn* c, bool ka, bool anthropic = false) {
     if (state != api::ServerState::draining) return false;
     const long long left_s = std::max<long long>(1, (drain_deadline_ms - api::unix_ms() + 999) / 1000);
-    const std::string body = error_body({503, "The server is draining for a restart and takes no new requests; retry after it is back.", "ServiceUnavailableError"});
+    ApiError e{503, "The server is draining for a restart and takes no new requests; retry after it is back.", "ServiceUnavailableError"};
+    e.anthropic = anthropic;
+    const std::string body = error_body(e);
     http::write_head(c->out, 503, "application/json", body.size(), ka, cors() + "Retry-After: " + std::to_string(left_s) + "\r\n");
     c->out += body;
     mark_dirty(c);
@@ -1869,6 +1894,10 @@ struct Server::Impl final : core::EventSink {
            static_cast<double>(st.lookup_steps));
     metric("xenithium:lookup_accepted_tokens_total", "counter", "Accepted lookup draft tokens.",
            static_cast<double>(st.lookup_accepted_tokens));
+    metric("xenithium:lookup_image_stops_total", "counter", "Lookup proposals that stopped before a prompt's image.",
+           static_cast<double>(st.lookup_image_stops));
+    metric("xenithium:drafts_out_of_vocab_total", "counter", "Drafts outside the vocabulary dropped before a step (a drafter's bug; logged).",
+           static_cast<double>(st.drafts_out_of_vocab));
     {  // per draft position: [i] / [i - 1] is position i's conditional acceptance
       const char* name = "vllm:spec_decode_num_accepted_tokens_per_pos_total";
       s += "# HELP ";
@@ -2201,6 +2230,7 @@ struct Server::Impl final : core::EventSink {
     const bool chat = p.chat;
     auto send_error = [&p](const ApiError& e) {
       p.err = e;
+      p.err.anthropic = p.anthropic;
       return false;
     };
     Value r;
@@ -2214,6 +2244,14 @@ struct Server::Impl final : core::EventSink {
       std::string rerr, rparam;
       if (!responses::to_chat(r, chat_req, rerr, rparam)) return send_error({400, rerr, "BadRequestError", rparam});
       p.resp_request = std::move(r);
+      r = std::move(chat_req);
+    }
+    const char* anthropic_effort = nullptr;  // output_config.effort as a reasoning level
+    if (p.anthropic) {  // the chat request the Messages request means
+      anthropic_effort = messages::effort_level(r);
+      Value chat_req;
+      std::string rerr, rparam;
+      if (!messages::to_chat(r, chat_req, rerr, rparam, chat_fmt && chat_fmt->system_turns_anywhere())) return send_error({400, rerr, "BadRequestError", rparam});
       r = std::move(chat_req);
     }
 
@@ -2266,6 +2304,12 @@ struct Server::Impl final : core::EventSink {
         if (!et) et = off ? &kFalse : &kTrue;
       }
       if (const Value* d = thinking_default(et, opt.reasoning_effort)) et = d;
+      // A Messages effort sets the level of a format that has levels, only where thinking stays on: Claude Code sends one
+      // with every request, and it must not turn on thinking that the request or the server left off.
+      static const Value kLevels[] = {Value::string("low"), Value::string("high"), Value::string("xhigh")};
+      if (anthropic_effort && !opt.reasoning_effort && chat_fmt->effort_levels() && chat_fmt->thinking_with_effort(et, nullptr))
+        for (const Value& l : kLevels)
+          if (l.str == anthropic_effort) opt.reasoning_effort = &l;
       opt.enable_thinking = text::flag_of(et);
       opt.preserve_thinking = text::flag_of(kw ? kw->get("preserve_thinking") : nullptr);
       opt.kwargs = kw;
@@ -2531,6 +2575,11 @@ struct Server::Impl final : core::EventSink {
     }
     if (prompt.empty()) return send_error({400, "the prompt is empty", "BadRequestError", "prompt"});
 
+    if (p.anthropic)  // Messages clients send their own model's output limit (Claude Code: 128000): cut to the room left
+      if (const Value* mt = r.get("max_tokens"); mt && mt->is_int())
+        if (const long long room = static_cast<long long>(model.max_model_len) - static_cast<long long>(prompt.size()); room > 0 && mt->num > room)
+          r.set("max_tokens", Value::integer(room));
+
     core::SamplingParams& sp = p.sp;
     std::vector<std::string>& stops = p.stops;
     if (!parse_sampling(r, chat, prompt.size(), sp, stops, err)) return send_error(err);
@@ -2578,15 +2627,20 @@ struct Server::Impl final : core::EventSink {
     const auto& prompt = p.prompt;
     const auto& model = engine.model();
     const core::SamplingParams& sp = p.sp;
+    if (p.count_only) {  // /v1/messages/count_tokens: the prompt's size, nothing generated
+      send_json(c, 200, "{\"input_tokens\":" + std::to_string(prompt.size()) + "}", ka);
+      return;
+    }
     if (cfg.max_queue > 0) {  // the request would have to queue behind more than the cap
       const core::Stats st = engine.stats();
       const long wait_after = static_cast<long>(st.waiting) + st.running + n - st.slots;
       if (st.slots > 0 && wait_after > cfg.max_queue) {
         rejected.fetch_add(1, std::memory_order_relaxed);
-        const std::string body =
-            error_body({429, "The queue is full (" + std::to_string(st.waiting) + " waiting, limit " +
-                                 std::to_string(cfg.max_queue) + "); retry later.",
-                        "TooManyRequestsError"});
+        ApiError full{429, "The queue is full (" + std::to_string(st.waiting) + " waiting, limit " + std::to_string(cfg.max_queue) +
+                               "); retry later.",
+                      "TooManyRequestsError"};
+        full.anthropic = p.anthropic;
+        const std::string body = error_body(full);
         http::write_head(c->out, 429, "application/json", body.size(), ka, cors() + "Retry-After: 1\r\n");
         c->out += body;
         mark_dirty(c);
@@ -2621,7 +2675,16 @@ struct Server::Impl final : core::EventSink {
     g->client = std::move(p.client);
     g->t_submit = clock::now();
     g->context_limit_tokens = std::min<int64_t>(model.max_model_len, static_cast<int64_t>(prompt.size()) + sp.max_tokens);
-    g->trace = p.trace && chat && stream && !p.responses;  // the trace rides on chat chunks
+    g->trace = p.trace && chat && stream && !p.responses && !p.anthropic;  // the trace rides on chat chunks
+    if (p.anthropic) {
+      g->anthropic = true;
+      g->rid = "msg_" + random_hex(24);
+      if (stream) {
+        http::write_chunked_head(c->out, 200, "text/event-stream", ka, (cors() + "Cache-Control: no-cache\r\n").c_str());
+        g->last_write = std::chrono::steady_clock::now();  // message_start waits for the first event; keep-alives fill the wait
+        mark_dirty(c);
+      }
+    }
     if (p.responses) {
       g->responses = true;
       g->rid = "resp_" + random_hex(32);
@@ -2643,7 +2706,7 @@ struct Server::Impl final : core::EventSink {
       }
     }
 
-    if (stream && !g->responses) {
+    if (stream && !g->responses && !g->anthropic) {
       std::string& h = g->chunk_head;
       h = "data: {\"id\":";
       json::write_string(g->rid, h);
@@ -3146,6 +3209,17 @@ struct Server::Impl final : core::EventSink {
     return std::strcmp(ch.finish, "length") == 0 ? "incomplete" : "completed";
   }
 
+  // A finished Messages request's content blocks, usage, stop reason and the stop sequence that ended it (one choice).
+  const char* messages_result(const Gen& g, json::Value& content, json::Value& use, const std::string*& stop_sequence) const {
+    const Choice& ch = *g.choices[0];
+    std::vector<messages::Call> calls;
+    for (const auto& k : ch.calls) calls.push_back({k.name, k.arguments});
+    content = messages::content_blocks(ch.reasoning, ch.content, calls);
+    use = messages::usage(g.prompt_tokens, cached_tokens(g), ch.completion_tokens);
+    stop_sequence = ch.stop.stopped() ? &ch.stop.matched() : nullptr;
+    return messages::stop_reason(ch.finish, !calls.empty(), stop_sequence != nullptr);
+  }
+
   // The engine's event for one choice: the progress the console's views read, then its chunks / text. A traced chat
   // stream writes the step's accepted drafts and the model's own tokens as chunks of their own.
   void on_engine_event(const core::Event& ev) {
@@ -3329,9 +3403,13 @@ struct Server::Impl final : core::EventSink {
         finishing && !stopped && (ev.finish == core::Finish::error || ev.finish == core::Finish::expired);
 
     Conn* c = g.conn;
-    if (c && g.responses) {  // Responses events / items
+    if (c && (g.responses || g.anthropic)) {  // Responses / Messages events / items
       if (g.stream) {
         std::string sse;
+        if (g.anthropic && !g.mstarted) {  // the first event: the cache share is known now
+          g.mstream.start(g.rid, engine.model().name, g.prompt_tokens, cached_tokens(g), sse);
+          g.mstarted = true;
+        }
         if (g.top_n >= 0 && ch.lp_content.size() != c0) {
           std::string_view v(ch.lp_content);
           v.remove_prefix(c0);
@@ -3341,6 +3419,15 @@ struct Server::Impl final : core::EventSink {
         }
         for (const text::Delta& x : deltas) {
           if (!g.parallel_calls && (x.kind == text::Delta::tool_start || x.kind == text::Delta::tool_args) && x.index > 0) continue;
+          if (g.anthropic) {
+            switch (x.kind) {
+              case text::Delta::reasoning: g.mstream.reasoning(x.text, sse); break;
+              case text::Delta::content: g.mstream.content(x.text, sse); break;
+              case text::Delta::tool_start: g.mstream.tool_start(x.text, sse); break;
+              case text::Delta::tool_args: g.mstream.tool_args(x.text, sse); break;
+            }
+            continue;
+          }
           switch (x.kind) {
             case text::Delta::reasoning: g.rstream.reasoning(x.text, sse); break;
             case text::Delta::content:
@@ -3426,7 +3513,36 @@ struct Server::Impl final : core::EventSink {
     if (--g.remaining > 0) return;
 
     // Last choice: finish the response.
-    if (c && g.responses) {
+    if (c && g.anthropic) {
+      const bool err = g.expired || std::strcmp(ch.finish, "error") == 0;
+      const int status = g.expired ? 503 : 500;
+      const std::string emsg = g.expired ? "The request waited longer than the queue deadline; retry later."
+                                         : ev.error.empty() ? std::string("engine error") : ev.error;
+      if (g.stream) {
+        std::string sse;
+        if (err) {
+          g.mstream.error(status, emsg, sse);
+        } else {
+          json::Value content, use;
+          const std::string* seq = nullptr;
+          const char* stop = messages_result(g, content, use, seq);
+          g.mstream.finish(stop, seq, use, sse);
+        }
+        http::write_chunk(c->out, sse);
+        http::write_last_chunk(c->out);
+        mark_dirty(c);
+      } else if (err) {
+        ApiError e{status, emsg, g.expired ? "ServiceUnavailableError" : "InternalServerError"};
+        e.anthropic = true;
+        send_error(c, e, g.keep_alive);
+      } else {
+        json::Value content, use;
+        const std::string* seq = nullptr;
+        const char* stop = messages_result(g, content, use, seq);
+        send_json(c, 200, messages::message_json(g.rid, engine.model().name, &content, stop, &use, seq), g.keep_alive);
+      }
+      c->gen = nullptr;
+    } else if (c && g.responses) {
       const bool err = g.expired || std::strcmp(ch.finish, "error") == 0;
       const std::string emsg = g.expired ? "The request waited longer than the queue deadline; retry later."
                                          : ev.error.empty() ? std::string("engine error") : ev.error;

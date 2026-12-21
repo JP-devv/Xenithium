@@ -1036,7 +1036,8 @@ bool StopMatcher::feed(std::string_view piece, std::string &out) {
   // The earliest match wins (every stop string is searched; with streaming that is the one that
   // completes first, except when two complete within one piece).
   size_t best = std::string::npos;
-  for (const std::string &s : stops_) best = std::min(best, held_.find(s));
+  for (const std::string &s : stops_)
+    if (const size_t at = held_.find(s); at < best) best = at, matched_ = s;
   if (best != std::string::npos) {
     out.append(held_, 0, best);
     held_.clear();

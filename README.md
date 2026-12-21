@@ -394,8 +394,21 @@ Xenithium serves as an immediate drop-in replacement for OpenAI API clients.
 | `/v1/chat/completions` | `POST` | Multi-turn chat, SSE streaming, reasoning output (`reasoning`), tool calling |
 | `/v1/completions` | `POST` | Raw text completions |
 | `/v1/responses` | `POST` | Stateless structured responses, instructions, and function execution |
+| `/v1/messages` | `POST` | The Anthropic Messages API: system, text, image, tool_use, tool_result and thinking blocks, tools, SSE streaming |
+| `/v1/messages/count_tokens` | `POST` | The token count of a Messages request's prompt |
 | `/v1/models` | `GET` | List currently loaded active model |
 | `/health`, `/version`, `/metrics` | `GET` | Health status probe, the version (`v0.2.0` for a release, `v0.2.0-5-gabc1234` five commits past it), real-time Level Zero metrics |
+
+`/v1/messages` runs on the chat path, so Anthropic clients (Claude Code with `ANTHROPIC_BASE_URL` set to the server) work without a translating
+proxy. Stateless. `x-api-key` is accepted wherever `Authorization: Bearer` is. A model name starting with `claude-` runs on the served model, any
+other name has to be the served one (404 otherwise). Errors use the API's envelope (`{"type":"error","error":{"type":...,"message":...}}`).
+`usage.input_tokens` leaves out the prefix cache's share, which is `cache_read_input_tokens`. A `role: "system"` entry inside `messages` is a
+system turn on qwen4 and flint, and a user turn marked `<system-reminder>` on the other formats. An image inside a `tool_result` follows the
+tool turns in a user turn. `output_config.format` (a JSON schema) guides the answer as `guided_json` does; `output_config.effort` sets qwen4's reasoning level (low; medium and high: high;
+xhigh and max: xhigh) where thinking is on, and never turns thinking on.
+`max_tokens` past the context's room is cut to the room. Not supported (400): server tools (web search, code execution), tool search
+(`defer_loading`, `tool_reference`), document and redacted_thinking blocks; `cache_control` is accepted and ignored. Claude Code works around
+the tool search refusal by itself; set its context window to the server's (`/v1/models` shows `max_model_len`), as it assumes 1M tokens.
 
 ### Example: Tool Calling & Reasoning
 
