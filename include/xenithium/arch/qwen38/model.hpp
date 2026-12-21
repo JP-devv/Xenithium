@@ -1106,7 +1106,8 @@ class Model {
   int64_t ple_token(int32_t token) const;        // the token a position's PLE n-grams see (an image position: its pad)
   // the n-gram table row ids [n][heads] of n tokens after ctx (advanced past them)
   std::vector<int64_t> ple_row_ids(const int32_t *tokens, int n, kernels::PleContext &ctx) const;
-  void pf_owner_state();                         // every card gets every row of the chunk's state (the call's end)
+  void pf_owner_state();                         // every card gets the rows of the chunk's state that are read at the call's end
+  bool pf_reads_every_row() const;               // the call's end reads every row (logprobs, on_rows, the MTP pass), not the last slice
   void pf_lane_mixers(int layer, PfMixer which); // per lane: its pending sum, the mixer on each card's own rows, the output shared
   void pf_lane_attention(int lane, int layer);   // GDN or QSA over the lane's rows; its sum stays pending
   void pf_lanes_moe(int lane0, int count, int layer);  // one MoE call over `count` lanes' rows; each lane's sum stays pending

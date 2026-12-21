@@ -54,6 +54,7 @@ void Model::prefill(const int32_t *tokens, int n, const std::function<void(int, 
   for (int r0 = 0; r0 < n; r0 += opt_.prefill_chunk) {
     const int m = std::min(opt_.prefill_chunk, n - r0);
     pf_start(tokens + r0, m, r0, on_rows, r0 + m < n ? tokens[r0 + m] : next_after);
+    pf_run_->last_slice_only = !pf_reads_every_row();
     // the next chunk's rows while this one runs (as the engine's hint; queued after this call's own: a take drops the
     // reads queued before the one it takes)
     if (r0 + m < n) prefill_ahead(slot_, tokens + r0, m, tokens + r0 + m, std::min(opt_.prefill_chunk, n - r0 - m));
@@ -96,6 +97,7 @@ void Model::prefill_begin(const int32_t *tokens, int n, int32_t next_after) {
   if (n < 1 || n > opt_.prefill_chunk) throw std::invalid_argument("qwen38 model: prefill_begin takes 1..prefill_chunk tokens");
   if (sq.pos + n > cap_) throw std::runtime_error("qwen38 model: the prompt outgrew the KV capacity");
   pf_start(tokens, n, 0, {}, next_after);
+  pf_run_->last_slice_only = !pf_reads_every_row();
 }
 
 bool Model::prefill_advance(int layers) {
@@ -466,9 +468,9 @@ void Model::pf_mix_rows(int c, const bf16 *block, const k::HcWeights &w, bf16 *o
 // (res, lora) and runs its mixers, instead of every card holding every row's streams and running every mixer on every
 // row. A mixer's output is a module's input, which every card needs for its partial, so the owner copies it to the
 // other cards (pf_lane_share); a module's sum is read by the owner's next mixer only, so the partials go to the owner
-// and nothing comes back (SplitRows::owner). After the last layer the owners share the chunk's state (pf_owner_state)
-// and the head and the drafters find every row on every card. Each row runs the same kernels on the same values: the
-// same bits.
+// and nothing comes back (SplitRows::owner). After the last layer the owners share the chunk's state (pf_owner_state):
+// the last slice's rows for the head, or every row where a reader takes them all (pf_reads_every_row). Each row runs
+// the same kernels on the same values: the same bits.
 //
 // Lanes: the copies take as long as they take on the cards' links, so they must not stand between two kernels. The
 // call's rows therefore go through each mixer and each GDN / QSA as several calls, the lanes (a lane's rows continue
@@ -949,8 +951,13 @@ void Model::pf_owner_ple(int layer) {
   pf_mark(1);
 }
 
-// Every card gets every row of the chunk's state: the lanes' pending sums, then the owners' rows of the residual
-// streams, the injection logits and that sum to the other cards.
+// Whether the call's end reads the final state of every row: a logprob record per row, a head per slice, the MTP pass.
+bool Model::pf_reads_every_row() const { return pf_lp_ != nullptr || pf_run_->on_rows || (mtp_ && mtp_pf_ != MtpPrefill::off); }
+
+// Every card gets the chunk's final state: the lanes' pending sums, then the owners' rows of the residual streams, the
+// injection logits and that sum to the other cards. The head of a call whose other rows nobody reads takes the last
+// slice only: each owner's last kDecodeRows rows of the lanes that reach into the slice hold all of it, however the
+// lanes and the owners cut it.
 void Model::pf_owner_state() {
   PfRun &R = *pf_run_;
   const k::HcState &st = R.cs[0];  // the cards' indices and strides agree (each mixer flips every card alike)
@@ -960,11 +967,15 @@ void Model::pf_owner_state() {
       pf_shared([&](Card &K) { return K.pf.lora[lcur]; }, static_cast<size_t>(st.lora_ld) * sizeof(float)),
       pf_shared([](Card &K) { return K.pf.ym; }, static_cast<size_t>(cfg_.hidden) * sizeof(bf16)),  // the last layer's pending sum
   };
-  for (int j = 0; j < static_cast<int>(R.lanes.size()); ++j) {
+  const int lanes = static_cast<int>(R.lanes.size());
+  const int first = R.last_slice_only ? k::kDecodeRows * (R.slices - 1) : 0, tail = R.last_slice_only ? k::kDecodeRows : 0;
+  auto read = [&](int j) { return R.lanes[static_cast<size_t>(j)].r0 + R.lanes[static_cast<size_t>(j)].m > first; };
+  for (int j = 0; j < lanes; ++j) {
     pf_lane_sum(j);
-    pf_lane_share(j, sets);
+    if (read(j)) pf_lane_share(j, sets, {}, tail);
   }
-  for (int j = 0; j < static_cast<int>(R.lanes.size()); ++j) pf_lane_wait(j, PfReader::state);
+  for (int j = 0; j < lanes; ++j)
+    if (read(j)) pf_lane_wait(j, PfReader::state);
 }
 
 void Model::pf_layers_owner(int count) {

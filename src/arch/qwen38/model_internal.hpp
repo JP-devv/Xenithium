@@ -260,6 +260,7 @@ struct Model::PfRun {
   int m = 0, row_base = 0, slices = 0;
   int32_t next_after = -1;
   std::function<void(int, int)> on_rows;
+  bool last_slice_only = false;  // nobody reads the final state of the rows before the last slice (pf_owner_state)
   int slot = 0;
   int64_t pos0 = 0;
   int gp0 = 0;
