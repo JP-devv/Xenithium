@@ -43,6 +43,7 @@
 #include "xenithium/arch/qwen38/moe.hpp"
 #include "xenithium/model/ocast.hpp"
 #include "xenithium/model/route_counts.hpp"
+#include "xenithium/model/vision.hpp"
 #include "xenithium/model/route_record.hpp"
 #include "xenithium/arch/qwen38/ple.hpp"
 #include "xenithium/arch/qwen38/ple_table.hpp"
@@ -182,6 +183,9 @@ struct ModelOptions {
   // MoE's scratch are laid out by it.
   int step_rows_cap = 0;
   kernels::QsaKv kv = kernels::QsaKv::i8;  // target KV (int8 + one scale per token and kv head)
+  // int8-v4 only: V centred on a fixed mean per QSA layer and kv head (kernels::QsaWeights::v_mean). The means come from
+  // Model::calibrate_v_means (a fixed text's prompt) before any other request; until then the layers run uncentred.
+  bool kv_v_mean = false;
   // How the two cards of a kv head (four cards: 2 kv heads) store its KV (kernels/attention/qsa.hpp): heads = both all of
   // its tokens; tokens = each every other token (a quarter of the K / V per card; the partner's q heads replicated, one
   // pair exchange per attention layer, a numerics change). The MTP layer's KV follows. Four cards only.
@@ -258,6 +262,11 @@ struct ModelOptions {
   // layout: per-card half blobs; the default). false = EP2, each card owns half the
   // experts (needed for moe_down_bf16).
   bool moe_tp = true;
+  // Under moe_tp: every card's span of the routed experts' intermediate columns, in the fabric's card order. Whoever
+  // builds a load's options resolves the table once (expert_spans, moe.hpp: the serving backend's model_options, a
+  // tool beside its own options); every shape, blob layout and size of the load and of its memory plan reads this
+  // table, and a load under moe_tp without one is refused (moe_shape).
+  util::CardSpans expert_spans{};
   // MTP drafter: the drafter checkpoint directory (runtime/mtp-int4-g32); empty = none.
   // Loaded before the hot-expert placement (its 512 experts sit in VRAM, TP-split like the target's).
   std::string mtp_dir;
@@ -431,11 +440,11 @@ struct ModelOptions {
   double snap_gib = 0;
 };
 
-// Why `opt` on `cards` cards cannot run `cfg`'s routed experts; nullopt when it can. FP8 experts (Config::ExpertFormat::fp8)
+// Why `opt` (its cards' expert spans among it) cannot run `cfg`'s routed experts; nullopt when it can. FP8 experts (Config::ExpertFormat::fp8)
 // run the W8A16 kernels (kernels/moe/moe_fp8.hpp) only: tensor-parallel blobs with whole 128-column scale blocks per
 // card, no W4A8 or w4_bias form, no rotated basis, no step past 32 rows. The serving backend refuses such options
 // before the load (serve.cpp), the model's constructor refuses them for every other caller (probes, the bake).
-std::optional<std::string> experts_option_conflict(const Config &cfg, const ModelOptions &opt, int cards);
+std::optional<std::string> experts_option_conflict(const Config &cfg, const ModelOptions &opt);
 
 // The decode's reads per (layer, expert) on card 0, the reads histogram: the exchange, the expert cache and the read
 // counters steer by it while serving, and the recorded ranking saves it. A ranking file that fails to open drops the
@@ -539,12 +548,12 @@ struct ModelVram {
 [[nodiscard]] ModelVram model_vram(const Config &cfg, const ModelOptions &opt, int cards);
 
 // What a load with these options sets aside per card out of the hot experts' VRAM when cold_total experts stay cold
-// before the set-aside (runtime_vram.hpp ColdBytes): `blobs` expert blobs of blob_bytes each (the prompt reads'
-// cold-expert stage, the live exchange's spares, the layer-ahead fetch's buffers: an auto fetch sizes itself from
+// before the set-aside (runtime_vram.hpp ColdBytes): `blobs` expert blobs of the card's blob_bytes each (the prompt
+// reads' cold-expert stage, the live exchange's spares, the layer-ahead fetch's buffers: an auto fetch sizes itself from
 // cold_total, prefill_fetch_blobs) and table_bytes of their tables, the cold flags (when only the cold experts bring
 // them: model_vram counts them with the MoE CPU path) and the CPU path's state.
 struct ColdVram {
-  size_t blob_bytes{};
+  std::vector<size_t> blob_bytes{};  // [card]: one expert blob on the card (ColdBytes::blob)
   int64_t blobs{};
   size_t table_bytes{};
 };
@@ -656,6 +665,14 @@ class Model {
   // and the graphs recorded ahead hold theirs (the server calls it then), filled with the cold experts read most so far;
   // returns its state line ("off (why)" or its size).
   std::string expert_cache_start();
+  // With verify_experts, between calls: every copy of a cold expert's blob outside the expert store (the lent KV
+  // slots in use, the expert cache's filled slots, the prompt stage and the fetch buffers as the last prompt call left
+  // them) read back and hashed over its card's stride against the store's pack-time hash. Counts are per card (card
+  // 0's); mismatches over all cards. Waits for every queue.
+  struct RelocatedBlobs {
+    int64_t lent = 0, cached = 0, staged = 0, fetched = 0, mismatches = 0;
+  };
+  [[nodiscard]] RelocatedBlobs verify_relocated_blobs();
   struct CacheStats {
     bool on = false;
     int slots = 0, used = 0;
@@ -890,6 +907,15 @@ class Model {
   // runs after the step ends: calibration only.
   using GdnCapture = std::function<bool(int layer, int rows, const uint16_t *x, const uint16_t *core)>;
   void set_gdn_capture(GdnCapture fn) { gdn_cap_ = std::move(fn); }
+  // int8-v4 V centring (ModelOptions::kv_v_mean): runs `tokens` (a fixed text, at most the context) as slot 0's prompt
+  // with graphs off, sums every QSA layer's V rows per kv head as the prompt reads them, and points each layer's weights
+  // at its means (kernels::QsaWeights::v_mean; the cards of a kv head take the lowest card's sums, so they hold the
+  // same bits). From then on every writer centres V and every finish adds the mean back. Slot 0 is left empty. Call
+  // once, before any other request (a KV written before it is uncentred) and before any graph is recorded (a graph
+  // keeps the uncentred kernels). Returns the rows the means were taken over.
+  int calibrate_v_means(std::span<const int32_t> tokens);
+  bool centres_v() const { return opt_.kv_v_mean; }  // ModelOptions::kv_v_mean
+  bool v_means_set() const { return v_means_set_; }
   // ModelOptions::gdn_scan from the next prefill call on (a probe switch for gates that cut prompts
   // at positions that are not multiples of 64).
   void set_gdn_scan(bool on) { opt_.gdn_scan = on; }
@@ -1117,7 +1143,8 @@ class Model {
   int64_t ple_token(int32_t token) const;        // the token a position's PLE n-grams see (an image position: its pad)
   // the n-gram table row ids [n][heads] of n tokens after ctx (advanced past them)
   std::vector<int64_t> ple_row_ids(const int32_t *tokens, int n, kernels::PleContext &ctx) const;
-  void pf_owner_state();                         // every card gets every row of the chunk's state (the call's end)
+  void pf_owner_state();                         // every card gets the rows of the chunk's state that are read at the call's end
+  bool pf_reads_every_row() const;               // the call's end reads every row (logprobs, on_rows, the MTP pass), not the last slice
   bool pf_state_light() const;                   // ... or only what the drafter's pass by owner shares (pf_mtp_owner_front)
   void pf_mtp_owner_front();                     // the drafter's front + attention mixer by owner and its shares (pf_finish)
   // rows [a, b) of the drafter's front and attention mixer on card c (st: the chunk's state as the layers left it; the
@@ -1143,7 +1170,9 @@ class Model {
   // each card's own rows of the lane to the other cards; written: per card the event of its last kernel that writes them
   // (empty = the copies follow everything on the card's queue so far)
   void pf_lane_share(int lane, std::span<const PfShared> sets, std::span<const sycl::event> written = {}, int tail = 0);
-  void pf_lane_wait(int lane);                   // each card waits for the other owners' rows of the lane's last share
+  // What reads a lane's shared rows (the profile's split of their waits); qsa_select = the top-512 selection's rows.
+  enum class PfReader { gdn, qsa, qsa_select, moe, ple, state, kCount };
+  void pf_lane_wait(int lane, PfReader reader);  // each card waits for the other owners' rows of the lane's last share
   // Four / five cards: each card's launches of a prompt call's phase from its own host thread (XEN_PF_THREADS, on by
   // default): pf_par() when the call runs no diagnostic that reads the cards' order on the host.
   std::unique_ptr<util::CardPool> pf_pool_;
@@ -1159,7 +1188,8 @@ class Model {
   void pf_lane_share_prep(int lane, std::span<const PfShared> sets, int tail, PfLaneShareHost &out);
   void pf_lane_share_card(int lane, const PfLaneShareHost &sh, int c, const sycl::event *after);
   void pf_lane_wait_card(int lane, int c);
-  void pf_lane_attention_card(int lane, int layer, int c, bool sel_owner, uint32_t sel_seq);
+  void pf_lane_attention_card(int lane, int layer, int c, bool sel_owner, uint32_t sel_seq, uint64_t *sel_span);  // sel_span: null, or the
+  // selection wait's stamp words (XEN_PF_PROFILE=3)
   void pf_lanes_attention(int layer);  // every lane's attention, each card's launches on its thread
   void pf_moe_card(int lane0, int count, int layer, int c, int parity);
   void pf_lanes_moe_all(int layer);    // every lane's MoE, each card's launches on its thread
@@ -1245,6 +1275,11 @@ class Model {
   std::unique_ptr<ExpertStore> experts_;
   std::unique_ptr<Head> head_;
   GdnCapture gdn_cap_;  // (set_gdn_capture)
+  bool v_calibrating_ = false;  // calibrate_v_means: the prompt calls sum the QSA layers' V rows (v_calib_sum)
+  bool v_means_set_ = false;    // calibrate_v_means ran: the QSA layers' weights point at their means
+  // calibrate_v_means: card c's sum buffer of QSA layer `layer` while it runs, else null (QsaRowsScratch::v_sum)
+  float *v_calib_sum(int c, int layer) const;
+  void set_v_means(int rows);  // the means from the sums of `rows` rows, into every card and layer (calibrate_v_means)
   // The capture's pinned staging, per layer [x rows][card 0's core rows][card 1's]..., kGdnCapRowsMax rows each: a
   // wait inside the submission would hold the cards at the step's PLE wait, which the host releases only after it.
   static constexpr int kGdnCapRowsMax = kernels::kStepRows64;
@@ -1290,10 +1325,10 @@ class Model {
   // The pool's buffers (model.cpp), allocated once, after everything but the routed experts so an auto pool can be sized
   // from the VRAM they leave. kv_page_bytes: one 64-token page of every QSA layer (+ the MTP drafter's) on card c.
   // kv_pool_pages_for: the pool's size in pages and whether it keeps the step graphs' room (ModelOptions::kv_pool_fill
-  // sizes it; vram_free = free VRAM per card, empty = unknown; expert_bytes = every routed expert blob of a card).
+  // sizes it; vram_free = free VRAM per card, empty = unknown; expert_bytes = every routed expert blob of each card).
   // kv_pool_alloc: sized pages, table uploaded.
-  size_t kv_page_bytes(int c) const;
-  memory::PoolAfterExpertsPages kv_pool_pages_for(const std::vector<double> &vram_free, double expert_bytes) const;
+  [[nodiscard]] size_t kv_page_bytes(int c) const;
+  memory::PoolAfterExpertsPages kv_pool_pages_for(const std::vector<double> &vram_free, std::span<const double> expert_bytes) const;
   void kv_pool_alloc(int pool_pages);
   // KV lending (model.cpp). lend_cand_[k] = (layer, blob index) lent in slot k of lend_ (k < lend_n_); tab_host_ /
   // cold_host_ mirror each card's blob table and cold flags.
@@ -1350,7 +1385,7 @@ class Model {
   void cache_round_begin();   // stage 1 (a round every expert_cache_period steps)
   void cache_round_finish();  // stage 2
   [[nodiscard]] std::optional<std::string> cache_refusal() const;  // why the cache cannot run on this load
-  [[nodiscard]] int64_t cache_room_blobs(double free_bytes) const;  // blobs the free VRAM holds beyond the keep
+  [[nodiscard]] int64_t cache_room_blobs(std::span<const double> vram_free) const;  // blobs every card's free VRAM holds beyond the keep
   void cache_alloc(int slots);                                      // the slots' buffers and pinned entries
   size_t cache_first_fill(const std::vector<uint8_t> &elig);        // fills every slot at once; the blobs filled
   [[nodiscard]] std::vector<uint8_t> cache_eligible() const;        // [layer][blob]: may enter (cold, nowhere else in VRAM)
@@ -1395,11 +1430,29 @@ class Model {
   // waits for it). Kept across prompt calls, so a call's first copies follow the previous call's last reads even when
   // that call ended without a host wait (an exception, an abort between parts).
   sycl::event pf_freed_[kMaxCards][kPfFetchBufs];
+  // A slot's M-RoPE positions after image input (set_vision with the interleaved sections). A text row at position P
+  // ropes at P + delta on every axis (delta <= 0: an image of gh x gw tokens advances the positions by max(gh, gw)), so
+  // its records' kSegRope = Seq::rope_delta + delta. thw keeps the (t, h, w) of the kQsaCompress positions before end
+  // (the last prompt call's end), by position % kQsaCompress: a block's compressed key ropes at its first row, which may
+  // sit in the call before.
+  struct MropeState {
+    using Thw = std::array<int64_t, 3>;
+    int64_t delta = 0;
+    int64_t end = 0;
+    std::array<Thw, kernels::kQsaCompress> thw{};
+    // the (t, h, w) of a position before the next call: a kept row's own (an image row keeps its axes), else text
+    [[nodiscard]] Thw before(int64_t P) const {
+      if (P < end && P >= end - kernels::kQsaCompress) return thw[static_cast<size_t>(P % kernels::kQsaCompress)];
+      return {P + delta, P + delta, P + delta};
+    }
+    void keep(int64_t P, const Thw &v) { thw[static_cast<size_t>(P % kernels::kQsaCompress)] = v; }
+  };
   // The snapshot store (host buffers allocated on first use and kept), a device staging buffer per card, the fork's
   // page pairs per card.
   struct SnapRec {
     int64_t pos = 0;
     int64_t rope_delta = 0;  // the sequence's YaRN tier (Seq::rope_delta)
+    MropeState mrope;        // Seq::mrope at the snapshot
     int gdn_par = 0;
     kernels::PleContext ple;
     bool used = false;
@@ -1436,6 +1489,7 @@ class Model {
   struct Seq {
     int64_t pos = 0;
     int64_t rope_delta = 0;           // its YaRN tier's first rope table row (records' kSegRope; 0 = the last tier)
+    MropeState mrope;                 // its M-RoPE positions (image input)
     int last_rows = 0;                // rows committed by its previous step (the GDN accept count)
     int gdn_par = 0;                  // its GDN parity (window / pending log); flips per step and chunk
     kernels::PleContext ple_ctx;      // its n-gram context (advances at commit)
@@ -1460,6 +1514,17 @@ class Model {
   // (mtp_prefill_rows), the slice drafter's; each is rewritten only after the copies from it ran (pf_finish waits)
   VisionStore *vis_ = nullptr;
   std::vector<int32_t> vis_ids_, vis_next_, vis_tmp_;
+  // M-RoPE (image input with the config's interleaved sections): the rope table on the host (the rows composed from),
+  // the prompt call's composed rows (kMrLead + rows, uploaded to Card::Pf::mrope_rows). kMrLead: room before the call's
+  // first row for the rows before it that open its first compressed block (pos0 % kQsaCompress of them).
+  static constexpr int kMrLead = kernels::kQsaCompress;
+  bool mrope_on_ = false;
+  model::Mrope mrope_;
+  std::vector<uint16_t> rope_host_, mr_rows_host_;
+  int64_t rope_rows_ = 0;  // the device table's rows
+  int pf_rows_ = 0;        // a prompt call's most rows
+  bool pf_mrope_rows(PfRun &R, const Seq &sq);  // prefill.cpp: R's per-row deltas, and its composed rows when it needs them
+  static int32_t seg_rope(const Seq &sq) { return static_cast<int32_t>(sq.rope_delta + sq.mrope.delta); }  // kSegRope
   const int32_t *vis_map(const int32_t *tokens, int m, std::vector<int32_t> &buf);  // tokens, or buf with image ids mapped
   void embed_rows(sycl::queue &q, int c, const int32_t *ids, int rows, int streams, sycl::ext::oneapi::bfloat16 *out);  // embed_gather (+ image rows)
   CalibCapture *calib_cap_ = nullptr;        // pf_layers: capture the MoE's inputs
@@ -1516,6 +1581,9 @@ class Model {
   int pf_ph_region(int kind);    // a region's index (its two stamp words per card), -1 when off
   void pf_ph_stamp(int c, int region, int end);
   void pf_ph_report();
+  // XEN_PF_PROFILE=3: a queue per card with event times for the two stamps that measure the call's clock; the compute
+  // queues stay as served (without event profiling)
+  std::optional<sycl::queue> pf_clock_q_[kMaxCards];
   // XEN_DEC_PROFILE: decode stamp words per card, the marks of the step being recorded (part, word), totals
   static constexpr int kDecStampWords = 2048;
   // Marks below 0 (dec_marks_; -1 = the step's start) stamp inside a module: the MoE layer's router | route | experts

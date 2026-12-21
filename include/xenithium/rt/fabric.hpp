@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "xenithium/rt/l0.hpp"
+#include "xenithium/rt/pair_rows.hpp"
 
 namespace xenithium {
 
@@ -36,6 +37,10 @@ class Fabric {
   static sycl::property_list queue_props(bool profiling);
 
   size_t size() const { return ranks_.size(); }
+  // Two cards: how a call's rows divide between them (rt/pair_rows.hpp: the halves for cards that are alike, by
+  // compute weight for unlike ones, or the form XEN_LAUNCH_FORMS forces); the halves for any other card count. A model
+  // whose row split moves no bit copies it into its split sums (kernels::PairSplit::rows).
+  const rt::PairRows &pair_rows() const { return pair_rows_; }
   size_t rank_index(size_t r) const { return ranks_.at(r); }
   ze_device_handle_t ze_device(size_t r) const { return devs_.at(r); }
   ze_context_handle_t ze_context() const { return ctx_.handle(); }
@@ -53,10 +58,11 @@ class Fabric {
   sycl::queue &compute(size_t r) { return compute_.at(r); }
   l0::Queue &copy(size_t r) { return copy_.at(r); }
 
-  void *alloc(size_t r, size_t bytes) {
-    if (r < kAllocTally) alloc_bytes_[r].fetch_add(bytes, std::memory_order_relaxed);  // (diagnostic: XEN_VRAM_TRACE's per-card totals)
-    return ctx_.alloc(bytes, l0::MemKind::Device, devs_.at(r));
-  }
+  // Device memory on rank r, resident at once: the free-VRAM query (l0::vram_state) counts a buffer only once it is
+  // resident, and the driver may leave that to the first kernel or copy that reads it. A load that sized the hot
+  // experts or a KV pool by the free VRAM would hand out the memory of the buffers no kernel had touched yet.
+  // (Diagnostic: each rank's total so far, allocated(); XEN_VRAM_TRACE's per-card totals.)
+  void *alloc(size_t r, size_t bytes);
   static constexpr size_t kAllocTally = 8;
   size_t allocated(size_t r) const { return r < kAllocTally ? alloc_bytes_[r].load(std::memory_order_relaxed) : 0; }
   void *alloc_host(size_t bytes, l0::MemKind kind = l0::MemKind::Host) { return ctx_.alloc(bytes, kind, nullptr); }
@@ -90,6 +96,7 @@ class Fabric {
   std::atomic<size_t> alloc_bytes_[kAllocTally] = {};
   std::vector<size_t> ranks_;
   bool profiling_ = true;
+  rt::PairRows pair_rows_;
   std::vector<ze_device_handle_t> devs_;
   std::vector<sycl::device> sdevs_;
   std::unique_ptr<sycl::context> sctx_;

@@ -246,7 +246,8 @@ card 1: Arc Pro B70 (BMG-G31, by pci id): 32 Xe cores, 30.3 GiB, 608 GB/s, 2,800
 profile: b70 derived, from the card: 32 Xe cores, 2,048 thread slots at 128 GRF, GPU timestamps 2,800 MHz, read floor 604 GB/s
 ```
 
-A set of unlike cards adds the line `the fabric's cards differ: every card runs the launch profile of its smallest`;
+A set of unlike cards adds the line `the fabric's cards differ: every card runs the launch profile of its smallest`
+(a per-card `XEN_EMU_CARD` such as `off,b60` makes one of two B70s);
 an emulated or profile card larger than the cards shows the server's refusal instead ("Cards: detection and
 emulation" in `docs/server-env.md`).
 

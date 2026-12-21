@@ -203,8 +203,9 @@ int cmd_pack_native(const Args &a) {
   const q38::Config cfg = q38::Config::parse(m::ModelConfig::load(dir));
   const q38::ExpertLayout lay = q38::ExpertLayout::of(cfg);
   const k::MoeBlobLayout fl = q38::moe_blob_layout(lay);
-  size_t st = lay.stride;
-  const k::MoeBlobLayout tl = k::moe_tp_layout(cfg.hidden, cfg.moe_inter, 2, &st);
+  const xenithium::util::CardSpans halves = k::moe_even_spans(cfg.moe_inter, 2);  // the prepacked file: two cards' equal halves
+  const size_t st = k::moe_tp_stride(cfg.hidden, cfg.moe_inter, halves[0]);
+  const k::MoeBlobLayout tl[2] = {k::moe_tp_layout(cfg.hidden, cfg.moe_inter, halves[0], nullptr), k::moe_tp_layout(cfg.hidden, cfg.moe_inter, halves[1], nullptr)};
   const int E = cfg.experts;
   const auto t0 = std::chrono::steady_clock::now();
   std::vector<uint8_t> regions(st * static_cast<size_t>(E) * 2);
@@ -223,7 +224,7 @@ int cmd_pack_native(const Args &a) {
           std::fill(full.begin(), full.end(), 0);
           q38::pack_expert(lay, ck, buf, l, e, full.data());
           for (int c = 0; c < 2; ++c)
-            k::moe_split_tp(fl, cfg.hidden, cfg.moe_inter, 2, c, full.data(), tl, regions.data() + (static_cast<size_t>(c) * E + e) * st);
+            k::moe_split_tp(fl, cfg.hidden, cfg.moe_inter, halves[c], full.data(), tl[c], regions.data() + (static_cast<size_t>(c) * E + e) * st);
         }
       });
     for (auto &t : pool) t.join();

@@ -227,8 +227,9 @@ constexpr Setting kEntries[] = {
          "here is only its initial state."},
     {.key = "XEN_LAUNCH_FORMS", .label = "Forced launch forms", .group = Group::diagnostics, .kind = Kind::text, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .hidden = true,
-     .brief = "Measurement switch: forces a launch rule's form on every card instead of the form the rule picks from the card's Xe cores, as "
-         "`rule=form` entries separated by commas. The load log's `profile:` line names what is forced.\n"
+     .brief = "Measurement switch: forces a launch rule's form on every card instead of the form the rule picks from the cards (their Xe cores; "
+         "for `pair-rows`, whether the two cards differ), as `rule=form` entries separated by commas. The load log's `profile:` line names what is "
+         "forced.\n"
          "\n"
          "`empty`  every rule decides (the default)\n"
          "`gdn-scan-stage=slm80`  the prompt GDN scan stages 80 KB of shared memory, one work-group an Xe core\n"
@@ -239,6 +240,8 @@ constexpr Setting kEntries[] = {
          "`gdn-core16=rows8x2`  the same step as two calls of the 8-row GDN core, two work-groups an Xe core\n"
          "`gdn-tree8-save=slm`  an 8-row draft tree's only saved GDN state in shared memory, one work-group an Xe core\n"
          "`gdn-tree8-save=tree-s`  that state in device memory like the others, two work-groups an Xe core\n"
+         "`pair-rows=even`  qwen38 on two cards: each card owns half of a prompt call's rows, as cards that are alike do\n"
+         "`pair-rows=by-card`  each card owns the share of its compute weight (Xe cores x clock), the pick for two unlike cards\n"
          "\n"
          "Output: identical (every form gives the same bits)."},
     {.key = "XEN_STEP_TRACE", .label = "Decode step trace", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},

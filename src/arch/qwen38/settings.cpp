@@ -52,8 +52,10 @@ std::vector<st::Rule> option_rules() {
        .why = "only with TP2 (four cards always run by owner rows)", .unsupported = st::Unsupported::refused},
       {.id = "prefill-owner-rows.two-cards", .keys = {"XEN_PREFILL_OWNER_ROWS"}, .when = st::is("XEN_Q38_TP", "2"),
        .why = "only with TP2 (four cards always run by owner rows)"},
-      {.id = "qsa-prefill.xmx-needs-int8-v4", .keys = {"XEN_QSA_PREFILL"}, .when = st::any_of({st::is("XEN_KV", "int8-v4"), st::all_of({st::is("XEN_KV", "int8"), st::is("XEN_KV_SPLIT", "tokens")})}),
-       .why = "xmx needs the int8-v4 KV (XEN_KV), or int8 with the split by tokens (the split takes both); simd is the only kernel here", .unsupported = st::Unsupported::refused},
+      {.id = "qsa-prefill.xmx-needs-int8-kv", .keys = {"XEN_QSA_PREFILL"}, .when = st::one_of("XEN_KV", {"int8", "int8-v4"}),
+       .why = "xmx needs the int8 or int8-v4 KV (XEN_KV); with bf16 simd is the only kernel", .unsupported = st::Unsupported::refused},
+      {.id = "kv-v4-centre.needs-int8-v4", .keys = {"XEN_KV_V4_CENTRE"}, .when = st::is("XEN_KV", "int8-v4"),
+       .why = "centres the int8-v4 KV's values: needs XEN_KV int8-v4"},
       {.id = "five-card-decode.five-cards", .keys = {"XEN_DEC_WIRE16", "XEN_PF_WIRE16", "XEN_PENTA1_ROWS", "XEN_C4_ROUTE", "XEN_DEC_SILENT4", "XEN_MOE_DOWN_PAIR5"},
        .when = st::is("XEN_Q38_TP", "5"), .why = "only with five cards (XEN_Q38_TP 5)"},
       {.id = "draft-trees.need-block-drafter", .keys = {"XEN_DRAFTER_TREE", "XEN_DRAFTER_TREE_SEQS"},
@@ -97,6 +99,11 @@ std::vector<st::Rule> option_rules() {
       {.id = "steering.one-card", .kind = st::RuleKind::refuses, .keys = {"XEN_Q38_TP", "XEN_STEERING"},
        .when = st::all_of({st::set("XEN_STEERING"), st::is_not("XEN_Q38_TP", "1")}), .why = "activation steering runs on one card",
        .fix = "XEN_Q38_TP 1, or XEN_STEERING empty"},
+      // an uneven split is two cards' (one card holds every expert whole; four cards' sums and owner rows take equal parts)
+      {.id = "tp-split.two-cards", .kind = st::RuleKind::refuses, .keys = {"XEN_TP_SPLIT", "XEN_Q38_TP"},
+       .when = st::all_of({st::is_not("XEN_TP_SPLIT", "even"), st::is_not("XEN_Q38_TP", "2")}),
+       .why = "a split other than even is built for two cards (one card holds every expert whole, four cards take equal parts): set XEN_TP_SPLIT even, "
+              "or XEN_Q38_TP 2"},
   };
 }
 
@@ -113,6 +120,8 @@ std::vector<st::Rule> backend_rules() {
       declared("drafter-model.this-target", {"XEN_DRAFTER_MODEL"}, "a drafter for another model (hidden size or layers)", st::Stage::model),
       declared("experts.cards", {"XEN_HOT", "XEN_Q38_TP"}, "the expert options do not fit these cards", st::Stage::plan),
       declared("mtp-depth.adapter", {"XEN_MTP_DEPTH"}, "past the depth the adapter drafts", st::Stage::load),
+      declared("tp-split.uneven-experts", {"XEN_TP_SPLIT"}, "an uneven split of the routed experts does not run with this checkpoint or these options",
+               st::Stage::plan),
   };
 }
 
@@ -129,7 +138,7 @@ st::Profile settings_profile(const model::ModelConfig *cfg) {
   using C = st::Capability;
   p.has = {C::moe_runtime_cards, C::expert_tiering, C::moe_numerics, C::lm_head_formats, C::qsa_prompt, C::layer_pipeline, C::block_drafter, C::two_drafters,
            C::draft_trees, C::draft_scheduling, C::onednn_prefill, C::vision, C::kv_lend, C::yarn, C::step_graphs, C::int4_prefill_numerics};
-  p.reads = {"XEN_MTP", "XEN_DRAFTER_FEATURE", "XEN_CONF_ROWS", "XEN_STEERING"};
+  p.reads = {"XEN_MTP", "XEN_DRAFTER_FEATURE", "XEN_CONF_ROWS", "XEN_STEERING", "XEN_TP_SPLIT", "XEN_KV_V4_CENTRE"};
   p.setup_key = "XEN_Q38_TP";
   p.max_context = kernels::kQsaMaxTokens;  // the attention kernels' limit
   p.narrow = {

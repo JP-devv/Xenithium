@@ -120,6 +120,8 @@ Decode and throughput rates are in tokens/s; prefill and long-context values are
 
 The 5-card rows ran five B70 at 275 W caps with a 262,144-token context, KV split by tokens and 8K prefill chunks: attention on four cards, the experts in fifths on all five ([how it is built, what it measures against four cards, and its switches](docs/qwen38-flash-next/five-cards.md)). The MTP row ran the MTP drafter at depth 3 on int8 KV (KV pool 3,028,736 tokens); the DFlash 2 row ran the block drafter on the four attention cards with int8-v4 KV (KV pool 3,768,512 tokens; [DFlash 2 and int8-v4 on five cards](docs/qwen38-flash-next/five-cards.md#dflash-2-and-int8-v4-kv-on-five-cards)). The long-context column is one prose question per depth and moves by about 10% from run to run. The 4-card row ran a 1,048,576-token context with int8-v4 KV split by tokens (KV pool 3,196,992 tokens). The 2-card row ran a 131,072-token context on a 400,000-token pool, so it has no 128K prompt; its run did not record the drafter or the slot count.
 
+Both rows predate the integer-XMX prompt attention, now the default (`XEN_QSA_PREFILL=auto`, 256 rows per launch; a numerics change, `XEN_QSA_PREFILL=simd` turns it off). On the build that made it the default, a 32K agent prompt (`xenithium-probe`, prompt reading alone, median of three, two loads per arm) read at 4,472 / 4,442 -> 4,865 / 4,850 tok/s on 2 cards (int8-v4 KV, +9.0 %) and 9,587 / 9,567 -> 9,806 / 9,766 tok/s on 4 cards (KV split by tokens, +2.1 %). Its KL against the bf16 attention stayed within the null (prompt rows against 4-row decode) on an 8K agent text and a 16K prose text, on both setups.
+
 </details>
 
 <details>
@@ -130,7 +132,7 @@ The 5-card rows ran five B70 at 275 W caps with a 262,144-token context, KV spli
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **2 Cards** | `DFlash 2` | 16 | **446** | 373 / 835 / 993 / **1,254** | 13,241 / 14,023 / 13,604 | 316 / 305 | 0.6 | 97% |
 
-The W4A16 AutoRound checkpoint with every expert in VRAM, a 524,288-token context on a 4,161,472-token KV pool, the DFlash 2 drafter reading the attention's input, 32-row steps, prompt rows split between the cards, and the integer-XMX prompt attention (`XEN_QSA_PREFILL=xmx`, a numerics change). The shipped two-card preset sets the same drafter, step and prompt settings, with 262,144 tokens per request on a 655,360-token pool.
+The W4A16 AutoRound checkpoint with every expert in VRAM, a 524,288-token context on a 4,161,472-token KV pool, the DFlash 2 drafter reading the attention's input, 32-row steps, prompt rows split between the cards, and the integer-XMX prompt attention (`XEN_QSA_PREFILL=xmx`, now the default; a numerics change). The shipped two-card preset sets the same drafter, step and prompt settings, with 262,144 tokens per request on a 655,360-token pool.
 
 </details>
 

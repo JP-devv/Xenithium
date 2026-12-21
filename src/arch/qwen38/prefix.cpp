@@ -95,6 +95,7 @@ int Model::snap_save(int slot) {
     if (!r.host[c]) r.host[c] = fab_.alloc_host(std::max<size_t>(snap_bytes(c), 4096));
   r.pos = sq.pos;
   r.rope_delta = sq.rope_delta;
+  r.mrope = sq.mrope;
   r.gdn_par = sq.gdn_par;
   r.ple = sq.ple_ctx;
   r.used = true;
@@ -212,6 +213,7 @@ void Model::snap_restore(int slot, int id) {
   sq = Seq{};
   sq.pos = r.pos;
   sq.rope_delta = r.rope_delta;  // the snapshot's YaRN tier (the engine restores a tier's snapshots in that tier only)
+  sq.mrope = r.mrope;
   sq.gdn_par = r.gdn_par;
   sq.last_rows = 0;  // as after a prefill call: committed, nothing to replay
   sq.ple_ctx = r.ple;
