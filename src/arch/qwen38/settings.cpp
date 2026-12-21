@@ -55,7 +55,7 @@ std::vector<st::Rule> option_rules() {
       {.id = "qsa-prefill.xmx-needs-int8-kv", .keys = {"XEN_QSA_PREFILL"}, .when = st::one_of("XEN_KV", {"int8", "int8-v4"}),
        .why = "xmx needs the int8 or int8-v4 KV (XEN_KV); with bf16 simd is the only kernel", .unsupported = st::Unsupported::refused},
       {.id = "kv-v4-centre.needs-int8-v4", .keys = {"XEN_KV_V4_CENTRE"}, .when = st::is("XEN_KV", "int8-v4"),
-       .why = "centres the int8-v4 KV's values: needs XEN_KV int8-v4", .unsupported = st::Unsupported::refused},
+       .why = "centres the int8-v4 KV's values: needs XEN_KV int8-v4"},
       {.id = "draft-trees.need-block-drafter", .keys = {"XEN_DRAFTER_TREE", "XEN_DRAFTER_TREE_SEQS"},
        .when = st::all_of({st::is("XEN_DRAFTER", "1"), dflash}), .why = "needs the DFlash drafter"},
       {.id = "draft-trees.chains-beside-mtp", .keys = {"XEN_DRAFTER_TREE", "XEN_DRAFTER_TREE_SEQS"},

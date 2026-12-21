@@ -24,7 +24,7 @@
 {"key":"XEN_Q38_CARD","flag":"--card","group":"capacity","kind":"integer","default":"0","bounds":{"lo":0,"hi":7,"choices":["0","1"]},"delivery":"flag","needs":["moe_runtime_cards"],"output":"same","hidden":false},
 {"key":"XEN_KV_POOL_TOKENS","flag":"--kv-pool-tokens","group":"capacity","kind":"integer","default":"auto","bounds":{"lo":64,"choices":["auto"],"words":["auto"]},"delivery":"flag","needs":[],"output":"same","moves_memory":true,"hidden":false},
 {"key":"XEN_KV","flag":"--kv","group":"capacity","kind":"choice","default":"int8","bounds":{"choices":["int8","bf16","int8-v4"]},"delivery":"flag","needs":[],"output":"numerics","moves_memory":true,"hidden":false},
-{"key":"XEN_KV_V4_CENTRE","flag":"--kv-v4-centre","group":"capacity","kind":"toggle","default":"0","bounds":{},"delivery":"flag","needs":["arch_listed"],"output":"numerics","hidden":false},
+{"key":"XEN_KV_V4_CENTRE","flag":"--kv-v4-centre","group":"capacity","kind":"toggle","default":"1","bounds":{},"delivery":"flag","needs":["arch_listed"],"output":"numerics","hidden":false},
 {"key":"XEN_KV_SPLIT","flag":"--kv-split","group":"capacity","kind":"choice","default":"heads","bounds":{"choices":["heads","tokens"]},"delivery":"flag","needs":["moe_runtime_cards"],"output":"numerics","moves_memory":true,"hidden":false},
 {"key":"XEN_HOT","flag":"--hot","group":"capacity","kind":"integer","default":"","bounds":{"lo":0,"empty_ok":true},"delivery":"flag","needs":["expert_tiering"],"output":"same","moves_memory":true,"hidden":false},
 {"key":"XEN_RESERVE","flag":"--reserve","group":"capacity","kind":"real","default":"0.25","bounds":{"lo":0,"hi":30,"choices":["0.25","0.5","1","2"]},"delivery":"flag","needs":[],"output":"same","moves_memory":true,"hidden":false},

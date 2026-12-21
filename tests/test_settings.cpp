@@ -295,13 +295,17 @@ void test_unsupported() {
       expect(!finding(check_on("qwen38", {{"XEN_QSA_PREFILL", kernel}, {"XEN_KV", kv}}), "unused.qsa-prefill.xmx-needs-int8-kv"),
              "the prompt attention's kernel is a choice on both int8 KV formats");
   for (const char *kv : {"int8", "bf16"}) {
-    const st::Finding *c = finding(check_on("qwen38", {{"XEN_KV_V4_CENTRE", "1"}, {"XEN_KV", kv}}), "unused.kv-v4-centre.needs-int8-v4");
-    expect(c && c->severity == st::Severity::error, "the int8-v4 V centring is refused with another KV");
+    constexpr std::string_view kRule = "unused.kv-v4-centre.needs-int8-v4";
+    expect(!finding(check_on("qwen38", {{"XEN_KV", kv}}), kRule), "the int8-v4 V centring's default is quiet with another KV");
+    const st::Report off = check_on("qwen38", {{"XEN_KV_V4_CENTRE", "0"}, {"XEN_KV", kv}});
+    const st::Finding *c = finding(off, kRule);
+    expect(c && c->severity == st::Severity::unused, "the int8-v4 V centring switched off is not used with another KV, never refused");
   }
-  expect(!finding(check_on("qwen38", {{"XEN_KV_V4_CENTRE", "1"}, {"XEN_KV", "int8-v4"}}), "unused.kv-v4-centre.needs-int8-v4"),
+  expect(!finding(check_on("qwen38", {{"XEN_KV_V4_CENTRE", "0"}, {"XEN_KV", "int8-v4"}}), "unused.kv-v4-centre.needs-int8-v4"),
          "the int8-v4 V centring is read with the int8-v4 KV");
-  expect(finding(check_on("qwen35", {{"XEN_KV_V4_CENTRE", "1"}, {"XEN_KV", "int8-v4"}}), "unused.qwen35") != nullptr,
-         "the int8-v4 V centring is qwen38's: the dense 27B does not read it");
+  const st::Report dense = check_on("qwen35", {{"XEN_KV_V4_CENTRE", "0"}, {"XEN_KV", "int8-v4"}});
+  const st::Finding *d = finding(dense, "unused.qwen35");
+  expect(d && d->severity == st::Severity::unused, "the int8-v4 V centring is qwen38's: the dense 27B does not read it");
   const st::Report foreign = check_on("qwen38", {{"XEN_ATTN_SELECT", "512"}});
   const st::Finding *g = finding(foreign, "unused.qwen38");
   expect(g && g->severity == st::Severity::unused, "unsupported ignored: a value the arch does not read is said, not refused");

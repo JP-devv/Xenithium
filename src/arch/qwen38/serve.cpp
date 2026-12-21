@@ -143,7 +143,7 @@ ModelOptions model_options_at(const serve::Options &o, const model::ModelConfig 
   mo.yarn_tiers = o.yarn_tiers == "on";  // YaRN per request past the trained positions
   mo.kv = o.kv == "bf16" ? kernels::QsaKv::bf16 : o.kv == "int8-v4" ? kernels::QsaKv::i8v4 : kernels::QsaKv::i8;
   mo.kv_split = o.kv_split == "tokens" ? kernels::QsaKvSplit::tokens : kernels::QsaKvSplit::heads;
-  mo.kv_v_mean = o.kv_v4_centre && mo.kv == kernels::QsaKv::i8v4;  // (the settings refuse it with another KV)
+  mo.kv_v_mean = o.kv_v4_centre && mo.kv == kernels::QsaKv::i8v4;  // (on by default: another KV has nothing to centre)
   qsa_prefill_options(o, Config::parse(cfg), mo);
   // The MTP layer's KV in the target's dtype; its KV per token as a target QSA layer's (bf16: 1,088 B per card).
   mo.mtp_kv = mo.kv;
