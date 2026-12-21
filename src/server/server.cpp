@@ -539,6 +539,7 @@ struct Server::Impl final : core::EventSink {
     // A /v1/messages request (served as chat, written back as Anthropic content blocks / events)
     bool anthropic = false;
     messages::Stream mstream;
+    bool mstarted = false;  // message_start sent: on the first event, which brings the prompt's cache share
     std::string pending_lp; // streaming: logprob entries not yet attached to an output_text delta
     // The console's views: who sent it (requests log), when (submit), the most context it may use, and whether its
     // streamed chunks say how each token was made ("xenithium": {"trace": true}).
@@ -2685,10 +2686,7 @@ struct Server::Impl final : core::EventSink {
       g->rid = "msg_" + random_hex(24);
       if (stream) {
         http::write_chunked_head(c->out, 200, "text/event-stream", ka, (cors() + "Cache-Control: no-cache\r\n").c_str());
-        std::string sse;
-        g->mstream.start(g->rid, model.name, g->prompt_tokens, 0, sse);
-        http::write_chunk(c->out, sse);
-        g->last_write = std::chrono::steady_clock::now();
+        g->last_write = std::chrono::steady_clock::now();  // message_start waits for the first event; keep-alives fill the wait
         mark_dirty(c);
       }
     }
@@ -3413,6 +3411,10 @@ struct Server::Impl final : core::EventSink {
     if (c && (g.responses || g.anthropic)) {  // Responses / Messages events / items
       if (g.stream) {
         std::string sse;
+        if (g.anthropic && !g.mstarted) {  // the first event: the cache share is known now
+          g.mstream.start(g.rid, engine.model().name, g.prompt_tokens, cached_tokens(g), sse);
+          g.mstarted = true;
+        }
         if (g.top_n >= 0 && ch.lp_content.size() != c0) {
           std::string_view v(ch.lp_content);
           v.remove_prefix(c0);

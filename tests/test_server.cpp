@@ -7119,6 +7119,42 @@ void test_bearer_backoff(const std::string &tokdir) {
   }
 }
 
+// A Messages stream's message_start reports the prompt's cache share, as its message_delta does.
+void test_messages_cache_share(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubConfig sc;
+  sc.model.name = "test-model";
+  sc.model.max_model_len = 4096;
+  sc.script = tok.encode("ok");
+  sc.script.push_back(tok.token_id("<|im_end|>"));
+  sc.eos_ids = {tok.token_id("<|im_end|>")};
+  sc.step_ms = 1;
+  sc.slots = 2;
+  sc.prefix_cache = true;
+  core::StubEngine stub(sc);
+  Running r;
+  start_server(r, stub, tok, chat.get());
+  const std::string body = "{\"max_tokens\":8,\"stream\":true,\"system\":\"a long and stable system prompt for the cache\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]}";
+  xenithium::http::request("POST", r.base + "/v1/messages", body, 30);
+  const auto res = xenithium::http::request("POST", r.base + "/v1/messages", body, 30);
+  long long start_cached = -1, start_input = -1, end_cached = -2, end_input = -2;
+  for (const auto &[type, e] : sse_events(res.body)) {
+    const json::Value *u = nullptr;
+    if (type == "message_start")
+      if (const json::Value *m = e.get_object("message")) u = m->get_object("usage");
+    if (type == "message_delta") u = e.get_object("usage");
+    if (!u || !u->get("cache_read_input_tokens") || !u->get("input_tokens")) continue;
+    (type == "message_start" ? start_cached : end_cached) = static_cast<long long>(u->get("cache_read_input_tokens")->num);
+    (type == "message_start" ? start_input : end_input) = static_cast<long long>(u->get("input_tokens")->num);
+  }
+  expect(start_cached > 0 && start_cached == end_cached && start_input == end_input,
+         "server: /v1/messages stream: message_start reports the cache share message_delta reports (" + std::to_string(start_input) + "+" +
+             std::to_string(start_cached) + " / " + std::to_string(end_input) + "+" + std::to_string(end_cached) + ")");
+}
+
 // The Messages routes answer the refusals made before a request is read in the API's envelope too: a missing key with
 // keys required, a draining server. count_tokens still counts while the server drains.
 void test_messages_errors(const std::string &tokdir) {
@@ -7583,6 +7619,7 @@ int main() {
   test_messages(dir);
   test_messages_tools(dir);
   test_messages_errors(dir);
+  test_messages_cache_share(dir);
   test_chat_tool_recovery(dir);
   test_chat_special_markup();
   test_thinking_default();
