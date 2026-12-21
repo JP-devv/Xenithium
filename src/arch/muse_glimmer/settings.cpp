@@ -15,7 +15,7 @@ st::Profile settings_profile(const model::ModelConfig *) {
   using C = st::Capability;
   p.has = {C::dense_runtime_cards, C::lm_head_formats, C::dense_step, C::gqa_prefill, C::adapters, C::yarn, C::vision,
            C::block_drafter, C::drafter_switch, C::segment_rows, C::draft_scheduling, C::draft_trees, C::decode_numerics,
-           C::onednn_prefill};
+           C::int4_prefill_gemm, C::int4_prefill_numerics, C::onednn_prefill};
   p.reads.push_back("XEN_DRAFTER_INT4");  // the DFlash matrices run int4 on the W4A16 decode GEMMs
   qwen35::refuse_dense27_features(p);
   // the decode attention numerics run on Muse's own group-16 head_dim 128 decode kernel (gqa.cpp attn_seg128)
