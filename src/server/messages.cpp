@@ -358,8 +358,8 @@ json::Value content_blocks(const std::string &reasoning, const std::string &cont
 }
 
 const char *stop_reason(const char *finish, bool has_calls) {
-  if (has_calls) return "tool_use";
-  return std::string_view(finish) == "length" ? "max_tokens" : "end_turn";
+  if (std::string_view(finish) == "length") return "max_tokens";  // before the calls: the last one may be cut short
+  return has_calls ? "tool_use" : "end_turn";
 }
 
 json::Value usage(long long input, long long cached, long long output) {

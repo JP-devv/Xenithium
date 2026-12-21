@@ -4348,9 +4348,10 @@ void test_messages_tools(const std::string &tokdir) {
   core::StubEngine stub(sc);
   Running r;
   start_server(r, stub, tok, chat.get());
+  std::printf("  messages tools: %d script tokens\n", static_cast<int>(sc.script.size()));
   const std::string tools = "\"tools\":[{\"name\":\"get_weather\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}}]";
   int st = 0;
-  const auto v = post(r.base + "/v1/messages", "{\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":\"Weather in Paris?\"}]," + tools + "}", &st);
+  const auto v = post(r.base + "/v1/messages", "{\"max_tokens\":256,\"messages\":[{\"role\":\"user\",\"content\":\"Weather in Paris?\"}]," + tools + "}", &st);
   const json::Value *content = v.get_array("content");
   const json::Value *tu = nullptr;
   if (content)
@@ -4361,8 +4362,21 @@ void test_messages_tools(const std::string &tokdir) {
   expect(st == 200 && tu && tu->get_string("name") && *tu->get_string("name") == "get_weather" && tu->get_string("id") && tu->get_string("id")->rfind("toolu_", 0) == 0 &&
              input && input->get_string("city") && *input->get_string("city") == "Paris" && sr && *sr == "tool_use",
          "server: /v1/messages: a tool call becomes a tool_use block (id, name, input object), stop_reason tool_use");
+  {  // a call the token limit cut is not a call to run: the client learns it from stop_reason
+    const int cut = static_cast<int>(tok.encode("ok</think><tool_call>\n<function=get_weather>\n<parameter=city>\nPar").size());
+    const std::string body = "{\"max_tokens\":" + std::to_string(cut) + ",\"messages\":[{\"role\":\"user\",\"content\":\"Weather in Paris?\"}]," + tools;
+    const auto c = post(r.base + "/v1/messages", body + "}", &st);
+    const std::string *why = c.get_string("stop_reason");
+    const auto s = xenithium::http::request("POST", r.base + "/v1/messages", body + ",\"stream\":true}", 30);
+    std::string why_stream;
+    for (const auto &[type, e] : sse_events(s.body))
+      if (type == "message_delta")
+        if (const json::Value *d = e.get_object("delta"); d && d->get_string("stop_reason")) why_stream = *d->get_string("stop_reason");
+    expect(st == 200 && why && *why == "max_tokens" && why_stream == "max_tokens",
+           "server: /v1/messages: a tool call cut by max_tokens ends with stop_reason max_tokens, not tool_use (" + (why ? *why : std::string("none")) + " / " + why_stream + ")");
+  }
   const auto res = xenithium::http::request("POST", r.base + "/v1/messages",
-                                            "{\"max_tokens\":64,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Weather in Paris?\"}]," + tools + "}", 30);
+                                            "{\"max_tokens\":256,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Weather in Paris?\"}]," + tools + "}", 30);
   const auto ev = sse_events(res.body);
   std::string streamed, started_name, stop;
   for (const auto &[type, e] : ev) {
