@@ -7110,6 +7110,38 @@ void test_bearer_backoff(const std::string &tokdir) {
   }
 }
 
+// The Messages routes answer the refusals made before a request is read in the API's envelope too: a missing key with
+// keys required, a draining server. count_tokens still counts while the server drains.
+void test_messages_errors(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  const std::filesystem::path file = std::filesystem::path(tokdir) / "keys-messages.json";
+  std::ofstream(file) << "{\"format\":\"xenithium.keys/1\",\"require\":true,\"keys\":[{\"id\":\"key:1\",\"name\":\"claude\",\"sha256\":\""
+                      << xenithium::util::sha256_hex("xen-key-messages") << "\",\"enabled\":true,\"created_at_ms\":0}]}";
+  core::StubEngine stub(console_stub(tok, 1, 2));
+  Running r;
+  start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [&](xenithium::server::Config &cfg) { cfg.api_keys_file = file.string(); });
+  const int port = r.srv->port();
+  const std::string body = "{\"max_tokens\":3,\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]}", key = "x-api-key: xen-key-messages\r\n";
+  auto envelope = [](const RawReply &x) {
+    json::Value v;
+    if (!json::parse(x.body, v) || !v.is_object()) return std::to_string(x.status) + " not json";
+    const json::Value *e = v.get_object("error");
+    const std::string *t = v.get_string("type"), *et = e ? e->get_string("type") : nullptr;
+    return std::to_string(x.status) + " " + (t ? *t : std::string("-")) + "/" + (et ? *et : std::string("-"));
+  };
+  const std::string missing = envelope(raw_call(port, "POST", "/v1/messages", {}, body));
+  const int served = raw_call(port, "POST", "/v1/messages", key, body).status;
+  const int drain = raw_call(port, "POST", "/xenithium/v1/drain", {}, "{}").status;
+  const std::string draining = envelope(raw_call(port, "POST", "/v1/messages", key, body));
+  const int counted = raw_call(port, "POST", "/v1/messages/count_tokens", key, body).status;
+  expect(missing == "401 error/authentication_error" && served == 200 && drain == 202 && draining == "503 error/overloaded_error" && counted == 200,
+         "server: /v1/messages: a missing key and a draining server answer in the API's envelope; count_tokens counts while draining (" + missing + ", " +
+             std::to_string(served) + ", " + std::to_string(drain) + ", " + draining + ", " + std::to_string(counted) + ")");
+}
+
 // XEN_MAX_QUEUE=auto (the shipped default): the server sets the limit at listen to 8 waiting requests per slot of its
 // engine, at least 32; 0 stays unlimited and a number stays itself.
 void test_queue_auto(const std::string &tokdir) {
@@ -7541,6 +7573,7 @@ int main() {
   test_messages_translation();
   test_messages(dir);
   test_messages_tools(dir);
+  test_messages_errors(dir);
   test_chat_tool_recovery(dir);
   test_chat_special_markup();
   test_thinking_default();

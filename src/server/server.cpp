@@ -120,6 +120,9 @@ Peer peer_of(const sockaddr_storage &ss) {
   return {};
 }
 
+// The Anthropic Messages routes (their answers use the API's error envelope).
+bool messages_route(std::string_view path) { return path == "/v1/messages" || path == "/v1/messages/count_tokens"; }
+
 // The token of `Authorization: Bearer TOKEN` (or the Anthropic clients' `x-api-key: TOKEN`); empty without one.
 std::string_view bearer_of(const http::Request &req) {
   const std::string *h = req.header("authorization");
@@ -1120,7 +1123,8 @@ struct Server::Impl final : core::EventSink {
       if (st == http::RequestParser::Status::need_more) {
         if (c->parser.head_done() && !c->head_checked) {
           c->head_checked = true;
-          if (const std::optional<ApiError> refusal = refused_from_head(*c, c->parser.request())) {
+          if (std::optional<ApiError> refusal = refused_from_head(*c, c->parser.request())) {
+            refusal->anthropic = messages_route(c->parser.request().path);
             send_error(c, *refusal, false);  // the body is never read: the connection closes after the answer
             c->close_after_flush = true;
             return;
@@ -1135,6 +1139,7 @@ struct Server::Impl final : core::EventSink {
       }
       if (st == http::RequestParser::Status::error) {
         ApiError e{c->parser.error_status(), c->parser.error_message()};
+        e.anthropic = c->parser.head_done() && messages_route(c->parser.request().path);
         send_json(c, e.status, error_body(e), false);
         c->close_after_flush = true;
         return;
@@ -1289,23 +1294,31 @@ struct Server::Impl final : core::EventSink {
       mark_dirty(c);
       return;
     }
+    const bool anthropic = messages_route(p);  // the Messages routes answer in the API's own error envelope
     if (!c->bearer_judged)
-      if (std::optional<ApiError> refused = bearer_backoff(*c, req)) return send_error(c, *refused, ka);
-    if (!keys_admit(*c, req)) return send_error(c, key_refusal(), ka);
+      if (std::optional<ApiError> refused = bearer_backoff(*c, req)) {
+        refused->anthropic = anthropic;
+        return send_error(c, *refused, ka);
+      }
+    if (!keys_admit(*c, req)) {
+      ApiError e = key_refusal();
+      e.anthropic = anthropic;
+      return send_error(c, e, ka);
+    }
     if (p.starts_with(kConsolePrefix)) return handle_console(c, req);
     if (p == "/v1/chat/completions" || p == "/v1/completions") {
       if (!post) return send_error(c, {405, "Method Not Allowed", "MethodNotAllowed"}, ka);
       if (refused_while_draining(c, ka)) return;
       return start_generation(c, req, p == "/v1/chat/completions");
     }
-    if (p == "/v1/messages" || p == "/v1/messages/count_tokens") {  // the Anthropic Messages API over the chat path
+    if (anthropic) {  // the Anthropic Messages API over the chat path
       const bool count = p != "/v1/messages";
       if (!post) {
         ApiError e{405, "Method Not Allowed", "MethodNotAllowed"};
         e.anthropic = true;
         return send_error(c, e, ka);
       }
-      if (!count && refused_while_draining(c, ka)) return;
+      if (!count && refused_while_draining(c, ka, true)) return;
       return start_generation(c, req, true, false, true, count);
     }
     if (p == "/v1/responses") {  // stateless Responses API over the chat path
@@ -1524,10 +1537,12 @@ struct Server::Impl final : core::EventSink {
   }
 
   // A generation request while draining: 503 with Retry-After (the seconds left of the drain, at least 1).
-  bool refused_while_draining(Conn* c, bool ka) {
+  bool refused_while_draining(Conn* c, bool ka, bool anthropic = false) {
     if (state != api::ServerState::draining) return false;
     const long long left_s = std::max<long long>(1, (drain_deadline_ms - api::unix_ms() + 999) / 1000);
-    const std::string body = error_body({503, "The server is draining for a restart and takes no new requests; retry after it is back.", "ServiceUnavailableError"});
+    ApiError e{503, "The server is draining for a restart and takes no new requests; retry after it is back.", "ServiceUnavailableError"};
+    e.anthropic = anthropic;
+    const std::string body = error_body(e);
     http::write_head(c->out, 503, "application/json", body.size(), ka, cors() + "Retry-After: " + std::to_string(left_s) + "\r\n");
     c->out += body;
     mark_dirty(c);
