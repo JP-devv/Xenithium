@@ -188,7 +188,9 @@ constexpr Setting kEntries[] = {
          "`0`  off\n"
          "\n"
          "Gives (1): + time to first token of every request that shares a long system prompt with an earlier one.\n"
-         "Takes (1): - one extra prompt call per prompt read cold, and a snapshot of host RAM per distinct head.\n"
+         "Takes (1): - one extra prompt call per prompt read cold (Qwen4-35B-A3B on one card: about 20 ms), and a snapshot of host RAM per "
+         "distinct head.\n"
+         "Note: heads from 256 tokens on; `XEN_PREFIX_MARK_MIN` does not apply to them.\n"
          "Needs: the prefix cache. Output: the same as without the cache."},
     {.key = "XEN_PC_FORK_UNSHARED", .label = "Prefix cache reserve after a fork", .group = Group::prompt, .kind = Kind::toggle,
      .bounds = {.empty_ok = true}, .delivery = Delivery::environment,
