@@ -400,8 +400,12 @@ Xenithium serves as an immediate drop-in replacement for OpenAI API clients.
 `/v1/messages` runs on the chat path, so Anthropic clients (Claude Code with `ANTHROPIC_BASE_URL` set to the server) work without a translating
 proxy. Stateless. `x-api-key` is accepted wherever `Authorization: Bearer` is. A model name starting with `claude-` runs on the served model, any
 other name has to be the served one (404 otherwise). Errors use the API's envelope (`{"type":"error","error":{"type":...,"message":...}}`).
-`usage.input_tokens` leaves out the prefix cache's share, which is `cache_read_input_tokens`. Not supported (400): server tools (web search, code
-execution), document and redacted_thinking blocks, images inside a tool_result; `cache_control` is accepted and ignored.
+`usage.input_tokens` leaves out the prefix cache's share, which is `cache_read_input_tokens`. A `role: "system"` entry inside `messages` is a
+system turn on qwen4 and flint, and a user turn marked `<system-reminder>` on the other formats. An image inside a `tool_result` follows the
+tool turns in a user turn. `output_config.format` (a JSON schema) guides the answer as `guided_json` does; `output_config.effort` is ignored.
+`max_tokens` past the context's room is cut to the room. Not supported (400): server tools (web search, code execution), tool search
+(`defer_loading`, `tool_reference`), document and redacted_thinking blocks; `cache_control` is accepted and ignored. Claude Code works around
+the tool search refusal by itself; set its context window to the server's (`/v1/models` shows `max_model_len`), as it assumes 1M tokens.
 
 ### Example: Tool Calling & Reasoning
 

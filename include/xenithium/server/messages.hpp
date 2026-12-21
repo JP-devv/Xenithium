@@ -1,7 +1,7 @@
 // Xenithium · the Anthropic Messages API (POST /v1/messages, POST /v1/messages/count_tokens) on top of the chat path.
 // Stateless, like /v1/responses: a request is translated into the chat request it means (system -> a system message,
-// text / image / tool_use / tool_result / thinking blocks -> messages, tools -> chat tools, tool_choice, thinking,
-// stop_sequences), served by the chat machinery (template, images, parsers), and its output written back as content
+// text / image / tool_use / tool_result / thinking blocks and system entries -> messages, tools -> chat tools,
+// tool_choice, thinking, stop_sequences, output_config.format -> guided_json), served by the chat machinery (template, images, parsers), and its output written back as content
 // blocks: thinking, text, tool_use. Streaming emits the API's typed events (message_start ... message_stop). Errors
 // use the API's envelope ({"type":"error","error":{"type":...,"message":...}}), see error_type.
 #pragma once
