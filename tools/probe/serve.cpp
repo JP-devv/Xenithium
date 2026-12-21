@@ -214,6 +214,7 @@ int cmd_serve_run(const std::string &model, const std::string &ppl, int nseq, in
   mo.slots = N;
   mo.context = std::max<int64_t>(context, P + 97LL * K + 4LL * G + 64);
   mo.kv = probe_kv(kv_bytes);
+  mo.mtp_kv = mo.kv;  // the MTP layer's KV in the target's dtype, as the server loads it
   mo.graphs = graphs;
   mo.threads = threads;
   if (pf_chunk > 0) mo.prefill_chunk = pf_chunk;

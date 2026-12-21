@@ -326,6 +326,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   qs_ = QsaSet::from(*dense_, cfg_, nc_, opt.kv, opt.kv_split);
   if (opt.kv_v_mean && opt.kv != k::QsaKv::i8v4)
     throw std::invalid_argument("qwen38 model: V centring (kv_v_mean) is a form of the int8-v4 KV; load with that KV or without the centring");
+  // the MTP layer's prompt rows run on the target's kernel: its own KV dtype must have that form too
+  if (!opt.mtp_dir.empty() && opt.qsa_prefill == k::QsaPrefillAttn::xmx && !k::qsa_pf_xmx_fits(mtp_shape(qs_, opt.mtp_kv, 0)))
+    throw std::invalid_argument("qwen38 model: the xmx prefill attention runs the MTP layer's rows too: mtp_kv must be int8 or int8-v4, as the target's KV");
   qsa_ord_.assign(static_cast<size_t>(cfg_.layers), -1);
   for (size_t i = 0; i < qs_.layers.size(); ++i) qsa_ord_[static_cast<size_t>(qs_.layers[i])] = static_cast<int>(i);
   ps_ = PleSet::from(*dense_, cfg_, nc_);
