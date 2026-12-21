@@ -1127,7 +1127,9 @@ class Model {
   // each card's own rows of the lane to the other cards; written: per card the event of its last kernel that writes them
   // (empty = the copies follow everything on the card's queue so far)
   void pf_lane_share(int lane, std::span<const PfShared> sets, std::span<const sycl::event> written = {}, int tail = 0);
-  void pf_lane_wait(int lane);                   // each card waits for the other owners' rows of the lane's last share
+  // What reads a lane's shared rows (the profile's split of their waits); qsa_select = the top-512 selection's rows.
+  enum class PfReader { gdn, qsa, qsa_select, moe, ple, state, kCount };
+  void pf_lane_wait(int lane, PfReader reader);  // each card waits for the other owners' rows of the lane's last share
   template <class PartOf, class OutOf>
   void pf_split_sum(PartOf part_of, OutOf out_of, bool add, int kind, const sycl::event *sent = nullptr);  // prefill.cpp
   void pf_split_wait();  // the pending split sum's peer rows (both cards), if any

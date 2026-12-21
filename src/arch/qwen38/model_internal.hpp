@@ -325,6 +325,8 @@ struct Model::PfRun {
   sycl::event clock[kMaxCards][2];
   struct SplitSpan {
     int kind = 0;
+    PfReader reader = PfReader::kCount;  // a shared rows' wait: its reader and lane (kCount: a module sum)
+    int lane = 0;
     int at[kMaxCards] = {};
   };
   std::vector<SplitSpan> split_span;

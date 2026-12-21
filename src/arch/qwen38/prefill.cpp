@@ -575,12 +575,14 @@ void Model::pf_lane_share(int lane, std::span<const PfShared> sets, std::span<co
   }
 }
 
-void Model::pf_lane_wait(int lane) {
+void Model::pf_lane_wait(int lane, PfReader reader) {
   PfRun &R = *pf_run_;
   const PfRun::Lane &ln = R.lanes[static_cast<size_t>(lane)];
   const bool spans = pf_sprof() && R.stamp_n[0] + 4 <= kPfClockWord && R.stamp_n[nc_ - 1] + 4 <= kPfClockWord;
   PfRun::SplitSpan span;
   span.kind = kPfSpanShared;
+  span.reader = reader;
+  span.lane = lane;
   for (int c = 0; c < nc_; ++c) {
     k::PairSplit sp = cards_[static_cast<size_t>(c)]->pf.lane[lane];
     if (spans) {
@@ -750,7 +752,7 @@ void Model::pf_lane_attention(int lane, int layer) {
   PfRun::Lane &ln = R.lanes[static_cast<size_t>(lane)];
   const int H = cfg_.hidden;
   const size_t at = static_cast<size_t>(ln.r0) * H, slot = static_cast<size_t>(R.slot);
-  pf_lane_wait(lane);
+  pf_lane_wait(lane, cfg_.full_attention[layer] ? PfReader::qsa : PfReader::gdn);
   if (dflash_ && df_feat_at_[static_cast<size_t>(layer)] >= 0)  // each card's columns of every row's feature
     for (int c = 0; c < nc_; ++c) {
       const Card &K = *cards_[static_cast<size_t>(c)];
@@ -766,6 +768,19 @@ void Model::pf_lane_attention(int lane, int layer) {
   // path: four cards, or two with ModelOptions::prefill_owner_rows_tp2.)
   const bool sel_owner = cfg_.full_attention[layer] && nc_ > 1 && (R.pos0 + ln.r0 + ln.m) / k::kQsaCompress > k::kQsaTopBlocks;
   const uint32_t sel_seq = sel_owner ? (pf_split_seq_ = k::pair_split_next_seq(pf_split_seq_)) : 0;
+  uint64_t *sel_span[kMaxCards] = {};  // the selection wait's stamp words
+  if (sel_owner && pf_sprof() && R.stamp_n[0] + 4 <= kPfClockWord && R.stamp_n[nc_ - 1] + 4 <= kPfClockWord) {
+    PfRun::SplitSpan span;
+    span.kind = kPfSpanShared;
+    span.reader = PfReader::qsa_select;
+    span.lane = lane;
+    for (int c = 0; c < nc_; ++c) {
+      span.at[c] = R.stamp_n[c];
+      sel_span[c] = pf_stamps_[c] + R.stamp_n[c];
+      R.stamp_n[c] += 4;
+    }
+    R.split_span.push_back(span);
+  }
   k::PairSplitSend send[kMaxCards];
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
@@ -817,13 +832,15 @@ void Model::pf_lane_attention(int lane, int layer) {
         const RowRange own = lane_own_rows(K.pf.lane[lane], c, 0, ln.m);
         sc.sel_lo = own.lo / k::kQsaRows * k::kQsaRows;
         sc.sel_hi = std::min(ln.m, (own.hi + k::kQsaRows - 1) / k::kQsaRows * k::kQsaRows);
-        between = [this, c, lane, sel_at, sel_seq, m = ln.m](const sycl::event *after) {
+        between = [this, c, lane, sel_at, sel_seq, m = ln.m, wait_span = sel_span[c]](const sycl::event *after) {
           Card &Kc = *cards_[static_cast<size_t>(c)];
           const PfShared sets[] = {pf_shared([&](Card &X) { return X.pf.qsa.sel + sel_at * k::kQsaTopBlocks; }, k::kQsaTopBlocks * sizeof(int32_t)),
                                    pf_shared([&](Card &X) { return X.pf.qsa.sel_n + sel_at; }, sizeof(int32_t))};
           const k::SplitShare shares[] = {{sets[0].bufs, sets[0].row_bytes}, {sets[1].bufs, sets[1].row_bytes}};
           k::pair_split_share(fab_.compute(c), &*Kc.pf.side, c, m, shares, Kc.pf.sel[lane], sel_seq, after);
-          k::pair_split_wait(fab_.compute(c), Kc.pf.sel[lane], sel_seq);
+          k::PairSplit selected = Kc.pf.sel[lane];
+          if (wait_span) selected.wait_span = wait_span;
+          k::pair_split_wait(fab_.compute(c), selected, sel_seq);
         };
         sc.between = &between;
       }
@@ -842,7 +859,7 @@ void Model::pf_lanes_moe(int lane0, int count, int layer) {
   int m = 0;
   for (int j = lane0; j < lane0 + count; ++j) {
     PfRun::Lane &ln = R.lanes[static_cast<size_t>(j)];
-    pf_lane_wait(j);
+    pf_lane_wait(j, PfReader::moe);
     ln.pend_seq = pf_split_seq_ = k::pair_split_next_seq(pf_split_seq_);
     ln.pend_kind = 2;
     m += ln.m;
@@ -917,7 +934,7 @@ void Model::pf_owner_ple(int layer) {
   }
   if (layer > 0)
     for (int c = 0; c < nc_; ++c) R.cs[static_cast<size_t>(c)].cur ^= 1;
-  for (int j = 0; j < lanes; ++j) pf_lane_wait(j);
+  for (int j = 0; j < lanes; ++j) pf_lane_wait(j, PfReader::ple);
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(c);
     Card &K = *cards_[static_cast<size_t>(c)];
@@ -947,7 +964,7 @@ void Model::pf_owner_state() {
     pf_lane_sum(j);
     pf_lane_share(j, sets);
   }
-  for (int j = 0; j < static_cast<int>(R.lanes.size()); ++j) pf_lane_wait(j);
+  for (int j = 0; j < static_cast<int>(R.lanes.size()); ++j) pf_lane_wait(j, PfReader::state);
 }
 
 void Model::pf_layers_owner(int count) {
@@ -1663,6 +1680,26 @@ void Model::pf_finish() {
           std::printf("  split %s card %d, %d sums (stamps): wait recv %.3f, wait rows %.3f ms (%.4f per sum); %d of %d waits > 2 us\n", names[kind], c, n, recv, rows,
                       (recv + rows) / n, spun, 2 * n);
       }
+    // The shared rows' waits by the module that reads them, per lane.
+    static const char *readers[static_cast<size_t>(PfReader::kCount)] = {"gdn", "qsa", "qsa select", "moe", "ple", "state"};
+    for (int c = 0; c < nc_; ++c) {
+      double by_reader[static_cast<size_t>(PfReader::kCount)][kPfLanesMax] = {};
+      for (const auto &s : R.split_span) {
+        if (s.reader == PfReader::kCount) continue;
+        const uint64_t *w = st[c].data() + s.at[c];
+        by_reader[static_cast<size_t>(s.reader)][s.lane] += static_cast<double>(w[3] - w[2]) * clock[c].ns_per_tick / 1e6;
+      }
+      std::string line = "  rows shared card " + std::to_string(c) + " by reader (ms per lane):";
+      for (size_t r = 0; r < static_cast<size_t>(PfReader::kCount); ++r) {
+        line += std::string(r ? ", " : " ") + readers[r];
+        for (size_t j = 0; j < std::max<size_t>(1, R.lanes.size()); ++j) {
+          char ms[16];
+          std::snprintf(ms, sizeof ms, " %.2f", by_reader[r][j]);
+          line += ms;
+        }
+      }
+      std::printf("%s\n", line.c_str());
+    }
   }
   if (dprof && R.dmarks.size() > 1) {
     fab_.compute(0).wait();
