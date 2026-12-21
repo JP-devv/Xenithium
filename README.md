@@ -113,11 +113,12 @@ Decode and throughput rates are in tokens/s; prefill and long-context values are
 
 | Configuration | Drafter | Slots | Decode<br>tok/s | Concurrent<br>1 / 4 / 8 / 16 | Prefill tok/s<br>8K / 32K / 128K | Long-context tok/s<br>32K / 109K | TTFT<br>8K (s) | Quality |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **5 Cards** | `DFlash 2` | 16 | **405** | 341 / 724 / 921 / **1,231** | 14,207 / 14,113 / 14,112 | 263 / 268 | 0.5 | 100% |
 | **5 Cards** | `MTP` | 16 | **347** | 312 / 712 / 899 / **1,241** | 14,647 / 14,529 / 14,513 | 266 / 308 | 0.5 | 100% |
 | **4 Cards** | `DFlash 2` | 16 | **332** | 291 / 632 / 774 / **1,062** | 9,832 / 10,707 / 10,692 | 221 / 212 | 0.8 | 100% |
 | **2 Cards** | *not recorded* | — | **172** | 149 / 267 / 261 / **262** | 3,572 / 3,530 / — | 138 / 138 | 2.2 | 100% |
 
-The 5-card row ran five B70 at 275 W caps with the MTP drafter at depth 3, a 262,144-token context, int8 KV split by tokens (KV pool 3,028,736 tokens) and 8K prefill chunks: attention on four cards, the experts in fifths on all five ([how it is built, what it measures against four cards, and its switches](docs/qwen38-flash-next/five-cards.md)). The 4-card row ran a 1,048,576-token context with int8-v4 KV split by tokens (KV pool 3,196,992 tokens). The 2-card row ran a 131,072-token context on a 400,000-token pool, so it has no 128K prompt; its run did not record the drafter or the slot count.
+The 5-card rows ran five B70 at 275 W caps with a 262,144-token context, KV split by tokens and 8K prefill chunks: attention on four cards, the experts in fifths on all five ([how it is built, what it measures against four cards, and its switches](docs/qwen38-flash-next/five-cards.md)). The MTP row ran the MTP drafter at depth 3 on int8 KV (KV pool 3,028,736 tokens); the DFlash 2 row ran the block drafter on the four attention cards with int8-v4 KV (KV pool 3,768,512 tokens; [DFlash 2 and int8-v4 on five cards](docs/qwen38-flash-next/five-cards.md#dflash-2-and-int8-v4-kv-on-five-cards)). The long-context column is one prose question per depth and moves by about 10% from run to run. The 4-card row ran a 1,048,576-token context with int8-v4 KV split by tokens (KV pool 3,196,992 tokens). The 2-card row ran a 131,072-token context on a 400,000-token pool, so it has no 128K prompt; its run did not record the drafter or the slot count.
 
 </details>
 

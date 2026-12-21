@@ -17,11 +17,16 @@ uplink, cards 1+2 and 3+4 each sharing an x16 Gen4 uplink), the W4A16 checkpoint
 - Card 4 holds no KV and no attention state: KV is read only by attention, and KV on card 4 would cross the switch on
   every attention step. The KV pool is what cards 0-3 have left once a fifth of every expert moved off them: about
   3.0M tokens against 2.25M on four cards with the same settings. Card 4 keeps about 13 GiB free (see "Next actions").
-- Refused at five cards: a block drafter (DFlash), W4A8 decode experts, the CPU expert path, steering, calibration, the
-  KV split by heads. The launcher and `scripts/launch.sh --check` say so before a load (the rules
-  `five-cards.kv-split-tokens`, `five-cards.no-block-drafter`, `decode-moe.w4a8-not-five-cards`, `steering.one-card`);
-  the load itself names the one option it refuses. int8-v4 KV runs with the simd prompt attention
-  (`XEN_QSA_PREFILL=simd`); with `xmx` the server says so and does not start.
+- The DFlash 2 block drafter runs on cards 0-3, as the target's attention does (its 32 heads and 8 KV heads divide by
+  four; card 4 has no part in its passes). It drafts from its own draft vocabulary (`XEN_DRAFT_VOCAB`, the preset's
+  98,432), because the target's lm_head is split five ways. The preset runs MTP; `XEN_MTP= XEN_DRAFTER_MODEL=<the
+  DFlash 2 folder>` swaps it. See "DFlash 2 and int8-v4 KV on five cards" below.
+- int8-v4 KV (`XEN_KV=int8-v4`) runs with the XMX prompt attention too: about 22% more tokens in the KV pool at the
+  same speed (same section).
+- Refused at five cards: W4A8 decode experts, the CPU expert path, steering, calibration, the KV split by heads, and a
+  block drafter without a draft vocabulary. The launcher and `scripts/launch.sh --check` say so before a load (the
+  rules `five-cards.kv-split-tokens`, `five-cards.block-drafter-draft-vocab`, `decode-moe.w4a8-not-five-cards`,
+  `steering.one-card`); the load itself names the one option it refuses.
 
 Start it with `XEN_Q38_TP=5 XEN_MODEL_ENV=qwen38-flash-next scripts/start-server.sh`, or pick five cards in the
 launcher (`scripts/launch.sh`). The preset names the checkpoint and its MTP drafter under `~/models/qwen38-w4a16`; for
@@ -56,6 +61,10 @@ The five-card columns are two runs of one build. Two runs of one configuration d
 `tp5-v20b` and `tp4-v20` of 2026-12-20; baseline `20261217-173000-qwen38-flash-next-standard`. The cards ran at their
 275 W caps.
 
+With the DFlash 2 drafter and int8-v4 KV on the same five cards (2026-12-21, commit `139e5b0`) single stream reads 405
+(+45% over the baseline, +14% over MTP), 1,231 at 16 streams, and the KV pool holds 3,768,512 tokens (+50%). Prompts
+are 2-3% slower than MTP's (14% at 2K). See "DFlash 2 and int8-v4 KV on five cards" below.
+
 The four-card build's KV is below the baseline's because the baseline ran 4K prefill chunks and this profile 8K
 (larger prompt scratch); the five-card profile pays the same and still ends 21% above.
 
@@ -70,6 +79,156 @@ Read with these in mind:
 - **What it costs:** energy per token (five cards draw more than they return at the best level: -2 to -3% against the
   baseline, -6% against four cards on this build), and the options listed as refused above.
 
+## DFlash 2 and int8-v4 KV on five cards
+
+Both ran at four cards only until 2026-12-21. Five cards, one build, the preset's settings with the drafter and the
+KV changed (bench runs `e1`, `e3`, `g4`, `g8`, `h5`, `k*` of 2026-12-21; tokens per second, KV in tokens):
+
+| | MTP, int8 | DFlash 2, int8 | DFlash 2, int8-v4 |
+|---|---|---|---|
+| Single stream (decode mix) | 348 | 400 | 398 |
+| 1 / 2 streams | 315 / 422 | 345 / 475 | 343 / 473 |
+| 4 / 8 / 16 streams | 726 / 880 / 1,245 | 733 / 896 / 1,250 | 730 / 903 / 1,239 |
+| Prefill 8K / 32K / 128K | 13,742 / 14,077 / 14,494 (*) | 13,458 / 13,977 / 14,148 | 13,333 / 13,917 / 14,056 |
+| Decode at a 32K / 109K context (+-10% run to run) | 299 / 287 | 264 / 243 | 269 / 246 |
+| 4 / 16 agents on 100K contexts each | 677 / 1,099 | 586-616 / 1,017 | 625 / 1,025 |
+| KV pool | 3,028,736 | 3,093,888 | 3,768,512 |
+
+(*) the run before (`tp5-v20` build, same settings). Every run: no failed request, no mailbox error in the log. KV
+pool: this build's; the speed rows ran one change earlier, before the in-call snapshot booked its capture and the
+drafter's rings (10,624 / 12,928 fewer tokens than those runs had).
+
+**The final run** (2026-12-21, commit `139e5b0`): the standard suite with natural replies. The settings are the
+launcher's saved copies of the presets (`models/qwen38-flash-next.env` + `.tp5.env`: the preset's values with vision on),
+with `XEN_MTP= XEN_DRAFTER_MODEL=<the DFlash 2 folder> XEN_KV=int8-v4` on top. It is run `20261221-130621-qwen38-flash-next-tp5-dflash2-k8v4-standard` (`report.html` in
+`~/.xenithium/bench/runs/`). It is set against the five-card MTP + int8 run of 2026-12-20
+(`20261220-112330-qwen38-flash-next-standard`, the same suite and settings files) and the four-card baseline. Tokens
+per second (totals at the stream counts):
+
+| | Baseline (4 cards) | Five cards, MTP + int8 | Five cards, DFlash 2 + int8-v4 | Against MTP |
+|---|---|---|---|---|
+| Single stream, decode mix / agentic mix | 280 / 274 | 354 / 345 | 405 / 396 | +14% |
+| 1 / 2 streams | 248 / 343 | 306 / 420 | 341 / 481 | +11 / +15% |
+| 4 / 8 / 16 streams | 610 / 737 / 1,025 | 727 / 896 / 1,239 | 724 / 921 / 1,231 | level |
+| Prefill 2K | 8,048 | 11,432 | 9,860 | -14% |
+| Prefill 8K / 32K / 128K | 10,172 / 11,016 / 10,948 | 14,570 / 14,440 / 14,503 | 14,207 / 14,113 / 14,112 | -2 to -3% |
+| Decode at a 32K / 109K context (+-10% run to run) | 256 / 229 | 286 / 270 | 263 / 268 | level |
+| KV pool | 2,506,944 | 3,028,736 | 3,768,512 | +24% |
+| Single stream tokens per joule | 0.36 | 0.36 | 0.41 | +13% |
+| Answer quality | 100% | 100% | 100% | |
+
+Single stream is +45% over the baseline. By category: math 472, json 514, edit 440, summary 430, reasoning 408, code 371,
+prose 319, chat 301; the categories gain with the drafts they accept (3.2 tokens an update across the run, MTP 2.7).
+What DFlash costs is prompt time. Its context pass over a prompt's last 2,176 rows adds about 30 ms to a 2K prompt (the
+first token 181 -> 211 ms) and 2-3% to long ones. No failed request, no mailbox error in the server's log.
+
+**DFlash 2.** The drafter's passes run on cards 0-3 (`DFlashOptions::cards`); card 4 holds none of it and sits out
+its passes, as it does the target's attention. What it took:
+
+- Its own draft vocabulary (`XEN_DRAFT_VOCAB`, the preset's 98,432 + 128 ids at the first eos: a quarter is 24,640
+  rows a card), because the target's lm_head is split five ways. The rule `five-cards.block-drafter-draft-vocab`
+  refuses a block drafter at five cards without one.
+- The features (the streams' mean after target layers 5, 15, 25, 35 and 45) are captured on cards 0-3 only, in the
+  prompt call's per-card submit threads too (`pf_lane_feature`): the parallel prompt path stays on with DFlash.
+- The prompt's context pass sums on the drafter's own four-card wire, 512 rows a sum, and computes only a chunk's last
+  2,176 rows (its ring): the rows before them land in ring rows the later ones overwrite. Chunks of 4,096 and 8,192
+  rows are longer than the ring, and the old pass wrote rows that share a ring row in one launch (a race, at every
+  card count). Its own wire also frees the target's prompt wire and HC scratch from the chunk-sized buffers DFlash
+  used to force (`XEN_PF_ROWS_WIRE_FULL`, `XEN_PF_HC_FULL`): hundreds of MB a card back to the KV pool at four and
+  five cards, so DFlash's pool is above MTP's.
+- The prefix snapshot inside the prompt call (`XEN_SNAP_INSIDE`) with DFlash: the call's context pass splits at the
+  cut, and the rings are copied between the two parts. Without it every request that marks a prefix paid one more
+  prompt call (~40 ms with every stream waiting): at 16 agents on 100K contexts DFlash made 40-43 prompt calls in 10 s
+  against MTP's 21-24 for the same prompt tokens, and read 955 tokens/s against MTP's 1,099. With it: 21-22 calls,
+  the turn's first token 117 / 160 ms at 4 / 16 agents (MTP 124 / 160; before 160 / 195), 1,017 tokens/s at 16
+  agents (1,025 with int8-v4). The prefix probe checks the captured rings byte for byte against a call cut there.
+- Steps of up to 8 rows (a DFlash verify at one stream checks 1-8 rows by the drafts' confidence) take the fifth
+  card's router logits (`XEN_C4_ROUTE`, the 4- and 8-row shapes) and sum in one hop (`XEN_PENTA1_ROWS`, default 8).
+  6-8-row steps no longer run by owner, since the owner path shares both mixers' outputs every layer. An 8-row verify's
+  span went 9.65 -> 9.30 ms (mixer stage with its share 1.32 -> 0.60 ms; the one-hop sums take 0.3 ms over the owner
+  sums), with identical output: the probe's accepted rows match step for step.
+
+Where DFlash stands: +15% single stream and +13% at two streams over MTP, level from 4 to 16 streams, a 2.2% larger
+KV pool. Deep in one long context the two are level: the table's decode-at-depth row (three sampled 400-token replies
+a depth) moves by +-10% between runs of the same build with either drafter, because each run cuts a new document
+and samples new text. On the same document, greedy: DFlash 298 / 309 / 284 tokens/s at 2K / 8K / 32K, MTP 280 / 285 /
+290; sampled, prefix cache off: DFlash 281 / 272 / 281, MTP 290 / 270 / 276. (DFlash attends to its own last 2,048
+tokens, `sliding_window` in all five layers as trained, and still drafts as well there: the target's features carry
+the rest.) At 16 agents on 100K contexts MTP read 1,099 tokens/s in one run, DFlash 1,007-1,025 in four. Both
+drafters together cost 11% of the KV pool (2,760,320 tokens; 3,350,272 with int8-v4) and gave nothing back: by
+stream count (`XEN_DRAFTER_MTP_FROM=3`) no faster than DFlash alone at any count; keeping the idle drafter current
+costs 2.5% (DFlash drafting: 390 against 398-400 alone) or nothing (MTP drafting: 349 against 348).
+
+**Depth.** One stream holds its speed deep in a context: the DFlash probe (greedy, the same token file cut at each
+depth, a code continuation of 256 tokens, int8-v4):
+
+| prompt | 1K | 16K | 64K | 128K |
+|---|---|---|---|---|
+| tokens/s (speculative, graphs recorded before) | 393 | 398 | 416 | 390-392 |
+| 6-8-row steps by owner (1K-64K: an earlier build; 128K: `XEN_PENTA1_ROWS=5` on this one) | 373 | 383 | 387 | 380 |
+| accepted tokens a step | 4.18 | 4.40 | 4.64 | 4.40 |
+| one-row step, ms | 6.23 | 6.63 | 6.63 | 6.82 |
+
+A step grows 9% from 1K to 128K (the sparse attention's indexer scores every compressed block); the verify of 8 rows
+hides most of it. The 128K pair is one A/B on this build (380 against 390, the same accepted rows). Past 8,192
+tokens a step by owner splits the indexer's block selection by owner rows; with 6-8-row steps no longer by owner every
+card selects for every row, and that costs nothing measurable there. The bench's decode-at-depth row is lower because of what it asks for, not the depth: one question
+("explain what the text above contains, part by part") whose prose runs at the decode mix's chat and prose rates
+(288-305) at 2K too. A wider drafter window does not help: on two 16K prompts 3.592 accepted tokens a step at its
+trained 2,048, 3.592 at 8,192 and 3.469 at 16,384, with dearer passes (1.36 -> 1.70 -> 2.16 ms). The drafter's
+config makes all five layers sliding-window layers of 2,048, so its ring of 2,176 rows is the whole of what it reads.
+That row's question, three ways (`deep-decode`, depths 2K / 8K / 32K, 3 requests each, tokens an update):
+
+| sampling | 2K | 8K | 32K | update gap |
+|---|---|---|---|---|
+| T 0.7, top-k 20 (the bench's; drafts coupled to the draws) | 2.94 | 2.30 | 2.55 | 8.2-8.8 ms |
+| greedy | 3.54 | 2.40 | 2.20 | 7.9-8.7 ms |
+| T 0.7, top-k 300 (past the coupled path's 256) | 2.34 | 2.20 | 2.27 | 10.5 ms |
+
+Greedy is no better past 2K, so sampling is not the loss; the coupled drafts gain 0.1-0.6 tokens an update over
+uncoupled ones, and the full-row sampler path costs 2 ms an update. At 2.2-2.5 tokens an update even a step as short
+as one row (6.3 ms) gives under 400 tokens/s: that row is bound by what the drafter predicts there.
+
+The draft vocabulary is not a limit either: on 8 prompts of 4K (another token file, 160 tokens each) 98,432 ids,
+147,456, 196,608 and 245,760 accept the same 3.786 tokens a step (no draft fell outside the smallest), and the larger
+heads cost 1-1.5% (368 -> 363 tok/s); 65,536 accepts 3.708 (361).
+
+The drafter's pass is 0.80 ms at 4 block rows, 0.95-1.0 ms at 8 and 1.0-1.1 at 16 (one stream: about a tenth of a
+step), 2.0 ms at 64 rows (16 streams: 7%). It is ~85 launches and 11 four-card sums: latency, not bandwidth (see
+"Next actions"). Pass graphs past the cap of 96 are recorded again when used: 0.4 s in a whole bench run (16 agents
+on 100K contexts: 1,007 tokens/s at the cap of 96, 1,012 at 48). Its matrices as int4 (RTN at load, the 27B's
+`XEN_DRAFTER_INT4` path, probe `--dflash-bytes 4`): drafts 1.05 -> 0.93 ms a step at one stream, 4.124 -> 4.102 tokens
+a verify: +0.7% at best, inside the noise; not wired for Flash-Next.
+
+**int8-v4 KV.** K int8, V in 4 bits per 32-dim block after a Hadamard rotation, a bf16 scale per (token, block): 22%
+more tokens in the same VRAM, at the same speed as int8 within run-to-run noise in every row above. The XMX prompt
+attention takes it now (`XEN_QSA_PREFILL=xmx`, the preset's): its split kernel's P.V reads the 4-bit V as s4 DPAS
+operands against P in 16-bit codes (each head's P normalised per 32-token half, two u8 DPAS passes, hi and lo: 4 DPAS
+a tile against int8's 6), and the pair combine rotates V back. Why it is not faster than int8: no five-card stage is
+bound by reading V. The prompt attention kernel measured 36.3 ms (int8-v4) against 34.9 ms (int8) in an 8K chunk's
+12 layers, out of ~100 ms of attention stage, most of it latency and the partner exchange (in the QSA gate's bench,
+its sends off take a quarter to a third off the kernel, and its QK and P.V math off about as much); decode attention is 0.22 ms of an 8 ms step at one stream, and the indexer that selects the
+blocks reads the compressed keys, not V. Quality: KL to the reference 0.0397 -> 0.0481 at 8K (four cards, see
+[recommended settings](recommended-settings.md)); the needle checks find every needle at 32K, 128K and 250K, and
+`test_qsa`'s XMX split cases hold int8-v4 within 1.4e-2 of the host reference.
+
+Where the 22% turns into speed: work whose contexts fit int8-v4's pool and not int8's. 16 agents on 200K-token
+documents each (~3.23M tokens with their tasks; `long-agents`, 2,000 tokens produced each, DFlash 2, runs `p8` /
+`p4`):
+
+| | int8 (3,093,888) | int8-v4 (3,768,512) |
+|---|---|---|
+| All agents, tokens/s | 67.7 | 921 |
+| Decode per agent, tokens/s | 33.2 | 74.3 |
+| A turn's first token, median / max | 858 ms / 449 s | 173 ms / 2.0 s |
+| The run | 706 s | 268 s |
+
+With int8 the pool is full from the first reads (11-15 agents running): a turn that needs pages evicts other agents'
+cached prefixes, those agents read their 200K tokens again on their next turn (the prefix cache served 4.0M of
+12.9M prompt tokens), and the reads keep the pool full. int8-v4 holds every agent's context and serves each turn from
+the cache. The band is narrow on purpose (contexts of 3.09M-3.77M tokens in all); below it the two are level, above
+it both overflow. How the engine behaves at the edge is a next action ("KV").
+
 ## What was built
 
 Each line names its switch. All are settings in the catalog, so the launcher lists them (see "The switches").
@@ -77,12 +236,17 @@ Each line names its switch. All are settings in the catalog, so the launcher lis
 Decode:
 
 - 16-bit (IEEE half) operands for the sums between the cards, `XEN_DEC_WIRE16`: a 64-row step 27.1 -> 25.9 ms.
-- A one-hop five-card sum for steps of up to 5 rows, `XEN_PENTA1_ROWS`: a 4-row step 7.61 -> 7.41 ms.
+- A one-hop five-card sum for steps of up to 8 rows, `XEN_PENTA1_ROWS`: a 4-row step 7.61 -> 7.41 ms. From 6 rows it
+  replaces the step by owner (`Model::dec_owner_min_`): 6 / 7 / 8-row server steps 9.71 / 10.07 / 10.45 -> 9.10 / 9.67
+  / 10.07 ms; DFlash probe 392-393 -> 405-406 tokens/s at 4K (two pairs, alternating), 380 -> 390 at 128K, the same
+  accepted rows. At 6+ rows the one-hop sum takes 128-column items, not the tree's 256.
 - The fifth card silent in attention sums (it adds zeros), `XEN_DEC_SILENT4`.
 - L2 prefetch of the next weights from inside launches that mostly wait, `XEN_DEC_PF`: +3.7% single stream.
 - The fifth card routes first, `XEN_C4_ROUTE`: while cards 0-3 attend, card 4 stages its MLP mixer and router weights
-  in L2, computes the router and sends the logits; cards 0-3 skip their router GEMM on steps of up to 4 rows. A 4-row
-  step 7.3 -> 7.1 ms (one stream 300 -> 307-310 tokens/s, two streams 409 -> 415-424), identical output.
+  in L2, computes the router and sends the logits; cards 0-3 skip their router GEMM on steps of up to 8 rows (the
+  logits travel in the 4- and 8-row shapes; a DFlash verify of 5-8 rows takes the 8-row one). A 4-row step 7.3 -> 7.1 ms
+  (one stream 300 -> 307-310 tokens/s, two streams 409 -> 415-424), identical output. A 5-row DFlash verify (probe
+  `--depth 4`, three pairs in alternating order): 8.52 -> 8.39 ms a step, the same accepted rows step for step.
 - The sparse attention's key / value prep as a low-level kernel, `XEN_QSA_PREP_REG`: the plain-SYCL prep was a chain
   of work-group reductions and barriers per unit (11.9 us a launch at any row count, 13 launches in a one-stream
   step). `prep_reg` (int8 and int8-v4 KV; the other KV kinds keep the plain kernel) runs one thread per (row, unit), a
@@ -154,7 +318,7 @@ a rounding, can differ. "Numerics" means the values change in their last bits.
 | Switch | Default | Reads it | Off / previous path | Output |
 |---|---|---|---|---|
 | `XEN_DEC_WIRE16` | on | five cards | `0`: fp32 sums | numerics |
-| `XEN_PENTA1_ROWS` | 5 | five cards | `0`: the three-hop tree | numerics (the sum's order) |
+| `XEN_PENTA1_ROWS` | 8 | five cards | `0`: the three-hop tree; `5`: 6-8-row steps by owner again | numerics (the sum's order) |
 | `XEN_C4_ROUTE` | on | five cards | `0` | same output |
 | `XEN_DEC_SILENT4` (hidden) | on | five cards | `0` | same output |
 | `XEN_MOE_DOWN_PAIR5` (hidden) | 9 | five cards | `0` | same output |
@@ -307,13 +471,11 @@ Ordered by expected gain per frontier. Estimates are from the measurements above
 
 ### The fifth card
 
-1. **`XEN_C4_ROUTE` for steps of 5-8 rows** (two streams; `XEN_TWO_DEEP`). The logits exchange is by 4-row shape
-   today. Expected: the same ~3% of a step at two streams. Small.
-2. **Card 4 owns no prompt rows.** In a prompt call card 4 takes a fifth of the rows although it does no attention,
+1. **Card 4 owns no prompt rows.** In a prompt call card 4 takes a fifth of the rows although it does no attention,
    which lengthens every attention exchange by about 10 ms a chunk. With no rows of its own it would only compute its
    expert and mixer fifths. Expected +4-6% prefill. It rewrites the owner exchange (real risk of hangs: test with
    thousands of short prompts).
-3. **More KV through card 4's free 13 GiB.** Card 4 cannot hold KV itself (attention reads it), so the room is used
+2. **More KV through card 4's free 13 GiB.** Card 4 cannot hold KV itself (attention reads it), so the room is used
    by moving weights onto it. Two routes:
    - an uneven expert split (card 4 holds more than a fifth of every expert's columns). Quarters to fifths moved 5
      points of every expert off each attention card and gave +0.78M tokens, so about +5% KV per point; card 4's free
@@ -323,7 +485,7 @@ Ordered by expected gain per frontier. Estimates are from the measurements above
      the uneven slices (today 128 columns a card) and the plan's per-card weights;
    - the QSA KV split five ways by tokens: about +25% KV, but every card then projects all 24 Q heads (QSA
      projections double: about -5% single stream). A capacity setting, not a speed one.
-4. **The router off cards 0-3** once card 4 routes for every row count: 130 MB a card back to the KV pool (+1%).
+3. **The router off cards 0-3** once card 4 routes for every row count: 130 MB a card back to the KV pool (+1%).
 
 What does not work, so it is not on the list: giving card 4 attention heads (the shared K heads), splitting a mixer's
 GEMM across cards (two exchanges a mixer cost more than the GEMM), shipping card 4's finished route instead of its
@@ -333,16 +495,31 @@ streams), an int4 draft head (flat at one and four streams, slower at 16).
 
 ### Single stream
 
-1. **A faster route kernel** (5.7 us a layer: ten serial max passes, a softmax, the slot lists). A one-pass top-10
-   would save about 0.1 ms a step (+1.2%), at every card and stream count.
+Where a one-stream step goes (DFlash 2, int8-v4, 4K prompts, the graphs' GPU spans on card 0): the verify about 88%,
+the drafter's pass about 10%, the host under 2% (0.05 ms before a verify, 0.14 ms before a pass). A kernel boundary in
+a recorded graph costs ~1.1 us (`xenithium-probe launch-floor`), so the step's launches are not where it goes; its
+kernels are, at 2-4x their read floor (an 8-row verify reads ~1.8 GB a card: 3.0 ms at 604 GB/s, against 9.3 ms).
+In the server at one stream (sampled, the drafter's cut on) 70% of the steps verify 2-5 rows and 30% verify 6-8, so the
+6-8-row change above is worth about 1.5% there against 3% in the greedy probe, whose steps are mostly 8 rows. The
+items below are each worth about 1%, smaller than first estimated:
+
+1. **A faster route kernel.** The stage is 5.7 us a layer, but the top-10 selection in it is well under 1 us (ten
+   passes over 32 keys a lane); the rest is the router logits' round trip, the boundary and the list writes. A one-pass
+   top-10 saves a fraction of the 0.1 ms a step first estimated; folding the route into the next launch saves more.
 2. **A two-stage head** (a coarse int4 pass, then a rescore of the candidates) for the lm head and the draft head:
    about 0.2 ms a step (+2.7%) for ~3% of the KV pool. The existing `int4-rescore` head is not it (twice slower here,
-   32 rows at most).
-3. **gate_up and down in one launch** per expert layer: one launch floor a layer, about 0.1-0.2 ms a step.
-4. **DFlash 2 on five cards.** Refused today. Its 32 heads and 8 KV heads divide by four: run it on cards 0-3 with
-   card 4 silent, as the target's attention does. Untuned at four cards on this build it reads 302 / 598 / 1,063
-   tokens/s at 1 / 4 / 16 streams against MTP's 276 / 655 / 1,110, so it is a single-stream lever first. Several
-   days: feature capture at five cards, 8-row verify steps, trees, its prompt pass, the memory plan.
+   32 rows at most). It changes which token a greedy step picks when the coarse pass misses the best one.
+3. **gate_up and down in one launch** per expert layer: one boundary (~1 us) and one round trip a layer, ~0.05-0.1 ms
+   a step.
+4. **The DFlash pass's kernels.** 0.8-1.1 ms a pass at one stream (a tenth of the step), ~105 launches and 11
+   four-card sums. Halving the launches by fusion (the norm into the GEMM's prologue, the convolution into its epilogue,
+   q | k | v as one GEMM) saves only ~0.06 ms of boundaries; the pass's time is in its GEMMs at 8 rows and its sums
+   (~20 us each). Its read floor is ~0.3 ms a card.
+
+Measured and dropped (no gain end to end): the GDN core's committed-state store through L2 instead of past it (1.7 us
+faster a core in isolation, `xenithium-probe gdn-core`) and the 8-row core without its one-previous-row instance
+(that instance is 2.4 us slower at 5-8 rows in isolation): DFlash probe A/B, 4 prompts of 4K, 390.6-391.9 tok/s in
+all six runs, plain decode 6.55-6.63 ms either way.
 
 ### Several streams
 
@@ -384,6 +561,13 @@ do not stop the streams" are the TTFT items too: a 16-row tail through a recorde
 
 Items 3 and 4 under "The fifth card", and 16K-chunk scratch sizing (prefill item 3) returns its scratch to the pool at
 8K chunks as well.
+
+**The pool's edge.** When the agents' contexts add up to a little more than the pool (16 x 200K on int8: 4% over),
+the engine runs 11-15 of them and evicts the others' cached prefixes to make room, so every turn of an evicted agent
+reads its whole document again: 67.7 tokens/s in all against 921 with a pool that holds them (int8-v4, above).
+Keeping the cached prefixes of agents that are between turns, and making the request that does not fit wait instead
+(admission by pages, with a bound on the wait), would keep 15 of 16 agents at full speed: about 15/16 of the larger
+pool's rate instead of 1/14. Every card count has this cliff.
 
 ## Rules learned the hard way
 
@@ -492,7 +676,17 @@ What ran on this branch's head (oneAPI DPC++ 2026.2.0, compute runtime 26.35.397
 - **Five-card variants,** needles 18/18 on each: W4A16 prompt experts, graphs off, the fp32 prompt wire, 32 slots, no
   prefix cache, no drafter, 2K and 16K chunks, a fixed KV pool, 128-row steps, vision off, 20,000 hot experts, int8-v4
   KV with the simd prompt attention; `XEN_TWO_DEEP` with the sampling and paths checks. Refused with the option named:
-  W4A8 decode experts, the KV split by heads, a DFlash drafter, the CPU expert path, int8-v4 KV with XMX.
+  W4A8 decode experts, the KV split by heads, the CPU expert path, a block drafter without a draft vocabulary.
+- **DFlash 2 and int8-v4 at five cards** (2026-12-21): every server check with DFlash (needles 18/18, needles-long
+  64/64, cache 6/6, share, sampling 8/8, paths, logprobs 0 of 32) and a 300 s soak (1,205 replies, 0 errors, no
+  needle missed only under load); the prefix probe (`xenithium-probe prefix --tp 5`, 25 checks: snapshots, restores,
+  forks, the engine's order, the snapshot inside a call with the drafter's rings byte for byte) with DFlash and
+  int8, DFlash and int8-v4, MTP, and DFlash at four cards; `test_qsa`'s XMX split cases with int8-v4. With the final
+  changes (the snapshot inside calls with DFlash, the 5-row route): every server check with DFlash and int8-v4
+  (needles 18/18, needles-long 64/64, cache 6/6, share, sampling 8/8, paths, logprobs 0 of 32); `XEN_C4_ROUTE` off
+  against on, the same 40 of 40 replies (paths, sampling, logprobs); the DFlash probe with 5-row verify steps
+  (`--depth 4`): every prompt == plain greedy, and the same accepted rows step for step with the route on and off; the
+  gates `qsa` (291 checks), `dflash`, `moe` (1,285), `moe-fp8`, `moe-aff`, and the 40 host tests.
 - **Bench:** two five-card runs and a four-card run of the standard suite, quality 100%, no failed request.
 
 The half conversion in the `wire` gate's host reference is written out (ties to even, subnormals): this host library's
