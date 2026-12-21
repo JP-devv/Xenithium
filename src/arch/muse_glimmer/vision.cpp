@@ -2,6 +2,8 @@
 // HOST list in src/arch/muse_glimmer/sources.cmake (xenithium_model) and is linked by the host gates.
 #include "xenithium/arch/muse_glimmer/vision.hpp"
 
+#include "xenithium/kernels/pack.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -136,6 +138,32 @@ bool muse_smart_resize(int height, int width, MuseGrid &out, std::string &err,
   out.height = best_h * factor;
   out.width = best_w * factor;
   return true;
+}
+
+std::vector<uint16_t> muse_pack_patches(std::span<const util::Image> frames, int patch, int temporal) {
+  if (patch <= 0 || temporal <= 0 || (frames.size() != 1 && frames.size() != static_cast<size_t>(temporal)))
+    throw std::invalid_argument("muse vision: incomplete temporal group");
+  const int w = frames.front().w, h = frames.front().h;
+  if (w <= 0 || h <= 0 || w % patch || h % patch)
+    throw std::invalid_argument("muse vision: incomplete patch grid");
+  for (const auto &frame : frames)
+    if (frame.w != w || frame.h != h || frame.rgb.size() != static_cast<size_t>(w) * h * 3)
+      throw std::invalid_argument("muse vision: inconsistent RGB frames");
+
+  std::vector<uint16_t> out(frames.front().rgb.size() * temporal);
+  size_t at = 0;
+  for (int y = 0; y < h; y += patch)
+    for (int x = 0; x < w; x += patch)
+      for (int t = 0; t < temporal; ++t) {
+        const auto &rgb = frames[frames.size() == 1 ? 0 : t].rgb;
+        for (int c = 0; c < 3; ++c)
+          for (int dy = 0; dy < patch; ++dy)
+            for (int dx = 0; dx < patch; ++dx) {
+              const size_t i = (static_cast<size_t>(y + dy) * w + x + dx) * 3 + c;
+              out[at++] = kernels::bf16_bits((static_cast<float>(rgb[i]) - 127.5f) / 127.5f);
+            }
+      }
+  return out;
 }
 
 std::vector<std::array<MuseTap, 2>> muse_grid_axis(int size, int side) {
@@ -278,8 +306,8 @@ void muse_merge(std::span<const float> patches, int hidden, const std::vector<in
   for (size_t n = 0; n < idx.size() / 4; ++n)
     for (size_t j = 0; j < 4; ++j) {
       const size_t src = static_cast<size_t>(idx[n * 4 + j]) * h;
-      const size_t dst = (n * 4 + j) * h;
-      for (size_t d = 0; d < h; ++d) out[dst + d] = patches[src + d];
+      const size_t dst = n * 4 * h + j;
+      for (size_t d = 0; d < h; ++d) out[dst + 4 * d] = patches[src + d];
     }
 }
 

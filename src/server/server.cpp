@@ -639,7 +639,13 @@ struct Server::Impl final : core::EventSink {
   Impl(Config c, core::Engine& e, const text::Tokenizer& t, const text::ChatFormat* f)
       : cfg(std::move(c)), engine(e), tok(t), chat_fmt(f) {
     const char* fallback = std::getenv("XEN_MUSE_ANSWER_FALLBACK");
-    muse_answer_fallback = cfg.arch == "muse_glimmer" && !(fallback && std::strcmp(fallback, "0") == 0);
+    if (cfg.arch == "muse_glimmer") {
+      // The native parser needs the boundaries even when each delimiter is a special token.
+      // Never infer an answer from prose in a framed self message.
+      for (const char* m : {"<|start|>", "<|message|>", "<|eom|>", "<|eot|>"})
+        if (const int32_t id = tok.token_id(m); id >= 0 && tok.is_special(id)) parser_markup.push_back(id);
+      muse_answer_fallback = tok.token_id("<|message|>") < 0 && !(fallback && std::strcmp(fallback, "0") == 0);
+    }
     if (!cfg.media) cfg.limits.max_body_bytes = std::min(cfg.limits.max_body_bytes, kTextOnlyBodyBytes);
     fingerprint = "fp_" + random_hex(16);
     think_end = tok.token_id("</think>");
@@ -2304,6 +2310,13 @@ struct Server::Impl final : core::EventSink {
       std::vector<text::PromptSegment> segments;
       std::string terr;
       if (!chat_fmt->render_segments(*messages, tools, opt, segments, terr)) return send_error({400, terr});
+      // Muse's bundled template leaves the recipient open even with thinking disabled.
+      // For a direct image answer, complete its generation header before tokenization.
+      // A tool-enabled turn must still be free to pick a function recipient.
+      if (opt.muse_media && !image_urls.empty() && opt.enable_thinking == text::Flag::no && opt.add_generation_prompt &&
+          (!tools || tools->is_null() || (tools->is_array() && tools->arr.empty())) && !segments.empty() &&
+          segments.back().special && segments.back().text.ends_with("<|start|>assistant"))
+        segments.back().text += " to=user<|message|>";
       prompt.clear();
       std::string rendered;  // the whole prompt text (the placeholder-literal path below)
       bool data_segments = false;  // message data tokenized without special tokens (Qwen4): a quoted placeholder is text already

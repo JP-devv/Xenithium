@@ -6,10 +6,8 @@
 //       <atem:parameter name="url">https://...</atem:parameter>
 //     </atem:invoke>
 //   </atem:function_calls>
-// The qwen3_xml parser of the other archs does not recognise those tags, so a Muse request with
-// tools produced raw markup in `content` instead of an OpenAI tool call. This wrapper translates
-// every complete `<atem:invoke>` block into qwen3_xml ahead of the existing parser, which keeps
-// reasoning/content splitting, schema typing, streaming deltas and finish_reason unchanged.
+// Route native recipient messages before translating ATEM invocations to qwen3_xml
+// for the existing schema typing and indexed tool deltas.
 #include "chat_internal.hpp"
 
 namespace xenithium::text::chat::detail {
@@ -35,13 +33,6 @@ std::string name_attr(std::string_view tag) {
   const size_t end = tag.find(quote, i);
   if (end == npos) return {};
   return std::string(tag.substr(i, end - i));
-}
-
-// Drop the two wrapper tags; everything else (including Muse's `assistant to=` trace) is kept.
-void strip_call_wrappers(std::string &s) {
-  for (std::string_view tag : {kCallsOpen, kCallsClose}) {
-    for (size_t p = s.find(tag); p != npos; p = s.find(tag, p)) s.erase(p, tag.size());
-  }
 }
 
 // One `<atem:invoke ...>...</atem:invoke>` block -> qwen3_xml for the inner parser.
@@ -72,21 +63,29 @@ std::string to_qwen_xml(std::string_view block) {
   return out;
 }
 
+// The generation prompt already supplied "<|start|>assistant" for the first recipient.
+// Later messages supply the whole header. Keep the control tokens until after framing:
+// "assistant to=..." inside a body is ordinary text, not a channel transition.
+constexpr Literal kMuseMarkers[] = {
+    {"<|start|>", kSpecial}, {"<|message|>", kSpecial}, {"<|eom|>", kSpecial}, {"<|eot|>", kSpecial},
+};
+
 class MuseParser final : public text::OutputParser {
  public:
   MuseParser(bool thinking, bool tools, const Value *schemas)
-      : inner_(make_qwen3_parser(thinking, tools, schemas)) {}
+      : thinking_(thinking), tools_(tools), inner_(make_qwen3_parser(thinking, tools, schemas)) {}
 
   void feed(std::string_view text, std::vector<text::Delta> &out) override {
-    buf_.append(text);
-    drain(out);
+    lexer_.feed(text, [&](Lit k, std::string_view t) { consume(k, t, out); });
   }
 
   void finish(std::vector<text::Delta> &out) override {
-    drain(out);
-    strip_call_wrappers(buf_);
-    if (!buf_.empty()) inner_->feed(buf_, out);
-    buf_.clear();
+    lexer_.finish([&](Lit k, std::string_view t) { consume(k, t, out); });
+    // Do not flush a recipient cut off by the token limit as answer text.
+    const auto h = py_strip(header_);
+    if (channel_ == Channel::initial && !starts_with(h, "to=") && !starts_with(h, "assistant to="))
+      inner_->feed(header_, out);
+    if (channel_ == Channel::legacy && !buf_.empty()) inner_->feed(buf_, out);
     inner_->finish(out);
   }
 
@@ -94,6 +93,61 @@ class MuseParser final : public text::OutputParser {
   bool tool_markup() const override { return inner_->tool_markup(); }
 
  private:
+  enum class Channel { initial, header, self, visible, tool, ignore, legacy };
+
+  void consume(Lit k, std::string_view t, std::vector<text::Delta> &out) {
+    if (k == kSpecial) {
+      if (t == "<|message|>") {
+        if (channel_ != Channel::initial && channel_ != Channel::header) return;
+        std::string_view h = py_strip(header_);
+        if (starts_with(h, "assistant ")) h.remove_prefix(10);
+        if (h == "to=self") channel_ = Channel::self;
+        else if (h == "to=user" || h == "to=commentary") channel_ = Channel::visible;
+        else if (starts_with(h, "to=") && tools_) channel_ = Channel::tool;
+        else channel_ = Channel::ignore;
+        first_ = true;
+      } else {
+        channel_ = Channel::header;
+      }
+      header_.clear();
+      buf_.clear();  // never complete a truncated invocation using the next message
+      return;
+    }
+    if (channel_ == Channel::ignore) return;
+    if (channel_ == Channel::initial || channel_ == Channel::header) {
+      header_.append(t);
+      const std::string_view h = py_strip(header_);
+      // Bound lookahead. A prefilled answer or a legacy response may have no header at all.
+      if (h.size() <= 256 && header_.size() <= 512 &&
+          (starts_with("to=", h) || starts_with(h, "to=") ||
+           starts_with("assistant to=", h) || starts_with(h, "assistant to="))) return;
+      channel_ = Channel::legacy;
+      buf_.swap(header_);
+      drain(out);
+      return;
+    }
+    if (channel_ == Channel::self || channel_ == Channel::visible) {
+      const bool self = channel_ == Channel::self;
+      if (self && !thinking_) return;
+      bool &seen = self ? seen_self_ : seen_visible_;
+      std::string body;
+      if (first_ && seen) body += '\n';
+      body.append(t);
+      out.push_back({self ? text::Delta::reasoning : text::Delta::content, std::move(body), 0});
+      first_ = false;
+      seen = true;
+      return;
+    }
+    buf_.append(t);
+    drain(out);
+  }
+
+  // Only complete invocations are meaningful in a tool channel. In particular,
+  // the whitespace between ATEM tags must not end up in reasoning or content.
+  void plain(std::string_view s, std::vector<text::Delta> &out) {
+    if (channel_ == Channel::legacy) inner_->feed(s, out);
+  }
+
   // Stream the text before any possible `<atem:` tag at once; keep only a trailing partial prefix of "<atem:" back
   // for the next chunk (a tag may straddle chunks). A complete `<atem:invoke>...</atem:invoke>` block is translated
   // to qwen3_xml when its close tag arrives; the wrapper tags are dropped wherever they land.
@@ -107,17 +161,13 @@ class MuseParser final : public text::OutputParser {
           if (buf_.compare(buf_.size() - n, n, kAtemPrefix, 0, n) == 0) { keep = n; break; }
         const size_t take = buf_.size() - keep;
         if (take > 0) {
-          std::string prefix = buf_.substr(0, take);
-          strip_call_wrappers(prefix);
-          if (!prefix.empty()) inner_->feed(prefix, out);
+          plain(std::string_view(buf_).substr(0, take), out);
           buf_.erase(0, take);
         }
         return;
       }
       if (tag > 0) {
-        std::string prefix = buf_.substr(0, tag);
-        strip_call_wrappers(prefix);
-        if (!prefix.empty()) inner_->feed(prefix, out);
+        plain(std::string_view(buf_).substr(0, tag), out);
         buf_.erase(0, tag);
         continue;
       }
@@ -127,7 +177,8 @@ class MuseParser final : public text::OutputParser {
         if (close == npos) return;  // an unfinished block waits for the next chunk
         std::string block = buf_.substr(0, close + kInvokeClose.size());
         std::string xml = to_qwen_xml(block);
-        inner_->feed(xml.empty() ? std::string_view(block) : std::string_view(xml), out);
+        if (xml.empty()) plain(block, out);
+        else inner_->feed(xml, out);
         buf_.erase(0, close + kInvokeClose.size());
         continue;
       }
@@ -136,11 +187,15 @@ class MuseParser final : public text::OutputParser {
       // another atem tag (or a partial one): wait for its end; pass it through unchanged.
       const size_t gt = buf_.find('>');
       if (gt == npos) return;
-      inner_->feed(std::string_view(buf_.data(), gt + 1), out);
+      plain(std::string_view(buf_.data(), gt + 1), out);
       buf_.erase(0, gt + 1);
     }
   }
 
+  Lexer lexer_{kMuseMarkers};
+  Channel channel_ = Channel::initial;
+  bool thinking_, tools_, first_ = true, seen_self_ = false, seen_visible_ = false;
+  std::string header_;
   std::unique_ptr<text::OutputParser> inner_;
   std::string buf_;
 };

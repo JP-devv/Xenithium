@@ -15,6 +15,7 @@
 
 #include "xenithium/arch/muse_glimmer/arch.hpp"
 #include "xenithium/arch/muse_glimmer/vision.hpp"
+#include "xenithium/kernels/pack.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/checkpoint.hpp"
 
@@ -316,6 +317,19 @@ int main() {
       expect(dup, "rope dims i and i+48 share cos/sin");
     }
 
+    // Two adjacent patches and distinct color planes catch channel/time swaps and raster drift.
+    {
+      using xenithium::kernels::bf16_bits;
+      const xenithium::util::Image red_green{2, 1, {255, 0, 0, 0, 255, 0}};
+      const xenithium::util::Image blue_white{2, 1, {0, 0, 255, 255, 255, 255}};
+      const uint16_t hi = bf16_bits(1.f), lo = bf16_bits(-1.f);
+      eq_vec(mg::muse_pack_patches({&red_green, 1}, 1, 2),
+             std::vector<uint16_t>{hi,lo,lo, hi,lo,lo, lo,hi,lo, lo,hi,lo}, "still repeats RGB per patch");
+      const std::array frames{red_green, blue_white};
+      eq_vec(mg::muse_pack_patches(frames, 1, 2),
+             std::vector<uint16_t>{hi,lo,lo, lo,lo,hi, lo,hi,lo, hi,hi,hi}, "video packs time before RGB");
+    }
+
     // ---- muse_merge_indices: pixel shuffle + scatter ----------------------------------------------
     {
       const auto idx = mg::muse_merge_indices(4, 6);
@@ -330,17 +344,16 @@ int main() {
       std::vector<float> out(static_cast<size_t>(6) * dim, -1.0f);
       mg::muse_merge(patches, hidden, idx, out);
       eq_i(static_cast<int>(out.size()), 6 * 6144, "merge output [6][6144]");
-      eq_f(out[0 * dim + 0], 0.0f, "merge row0 chan0");
-      eq_f(out[0 * dim + hidden], 100.0f, "merge row0 chan1");
-      eq_f(out[1 * dim + 0], 200.0f, "merge row1 chan0");
-      eq_f(out[1 * dim + hidden], 300.0f, "merge row1 chan1");
-      eq_f(out[5 * dim + 0], 1600.0f, "merge row5 chan0");
-      eq_f(out[5 * dim + hidden], 1700.0f, "merge row5 chan1");
+      // First 2x2 group contains patches 0, 1, 6, 7. All four samples of a
+      // channel are contiguous before the next channel begins.
+      eq_vec(std::vector<float>(out.begin(), out.begin() + 8),
+             std::vector<float>{0, 100, 600, 700, 1, 101, 601, 701}, "merge interleaves patches per channel");
       bool ok = true;
       for (size_t n = 0; n < idx.size() / 4; ++n)
-        for (size_t j = 0; j < 4; ++j)
-          ok = ok && out[n * dim + j * hidden] == static_cast<float>(idx[n * 4 + j] * 100);
-      expect(ok, "merge destination columns (n*2+dy)*2+dx <- source rows");
+        for (int d = 0; d < hidden; ++d)
+          for (size_t j = 0; j < 4; ++j)
+            ok = ok && out[n * dim + d * 4 + j] == static_cast<float>(idx[n * 4 + j] * 100 + d);
+      expect(ok, "merge matches [token, channel, patch] at every position");
       expect(mg::muse_merge_indices(3, 6).empty() && mg::muse_merge_indices(4, 5).empty(),
              "merge indices refuse odd gh / gw");
       std::vector<float> tiny(3, 1.0f), tiny_out(4, -1.0f);

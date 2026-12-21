@@ -78,8 +78,9 @@ sycl::event muse_merge_shuffle(sycl::queue &q, int merged_tokens, int hidden, co
   return q.parallel_for<MuseMergeShuffleK<0>>(
       sycl::range<2>(static_cast<size_t>(merged_tokens), 4 * h), [=](sycl::id<2> id) {
         const size_t n = id[0], j = id[1];
-        const size_t src = static_cast<size_t>(idx[n * 4 + j / h]);
-        out[n * 4 * h + j] = in[src * h + j % h];
+        // Muse folds [token, patch, channel] into [token, channel, patch].
+        const size_t src = static_cast<size_t>(idx[n * 4 + j % 4]);
+        out[n * 4 * h + j] = in[src * h + j / 4];
       });
 }
 

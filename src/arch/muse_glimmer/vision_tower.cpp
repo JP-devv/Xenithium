@@ -310,12 +310,14 @@ void MuseVisionTower::encode(const MuseVisionInput &in, const std::vector<void *
   k::vit_layer_norm(q, slots, H, C.x[0], C.ln_pre_g, C.ln_pre_b, static_cast<float>(kLnEps), C.xsrc);
 
   // ---- 50 blocks --------------------------------------------------------------------------------------------
-  const k::VitLinearShape qkv_shape{.n = H, .k = H, .lda = H, .ldo = H, .act = k::VitAct::none, .bias = true, .residual = false};
+  // Q, K and V write disjoint slices of each packed [Q | K | V] row.
+  const int qkv_stride = 3 * H;
+  const k::VitLinearShape qkv_shape{.n = H, .k = H, .lda = H, .ldo = qkv_stride, .act = k::VitAct::none, .bias = true, .residual = false};
   const k::VitLinearShape proj_shape{.n = H, .k = H, .lda = H, .ldo = H, .act = k::VitAct::none, .bias = true, .residual = true};
   const k::VitLinearShape fc1_shape{.n = vc_.inter, .k = H, .lda = H, .ldo = vc_.inter, .act = k::VitAct::gelu_erf, .bias = true, .residual = false};
   const k::VitLinearShape fc2_shape{.n = H, .k = vc_.inter, .lda = vc_.inter, .ldo = H, .act = k::VitAct::none, .bias = true, .residual = true};
   int prev_perm = -1;
-  kB *xp = C.x[0], *xp_next = C.x[1];
+  kB *const xp = C.x[0], *const attn_residual = C.x[1];
   for (int l = 0; l < vc_.layers; ++l) {
     const int perm = vc_.full[l] ? 1 : 0;
     if (perm != prev_perm) {
@@ -325,7 +327,7 @@ void MuseVisionTower::encode(const MuseVisionInput &in, const std::vector<void *
     }
     const Card::Block &B = C.blocks[static_cast<size_t>(l)];
     k::vit_layer_norm(q, slots, H, xp, B.n1g, B.n1b, static_cast<float>(kLnEps), C.xn);
-    const k::VitRows<kB> qkv{.data = C.qkv, .row_words = 3 * H};
+    const k::VitRows<kB> qkv{.data = C.qkv, .row_words = qkv_stride};
     k::vit_linear(q, slots, qkv_shape, C.xn, B.qw, B.qb, nullptr, C.qkv);
     k::vit_linear(q, slots, qkv_shape, C.xn, B.kw, B.kb, nullptr, C.qkv + H);
     k::vit_linear(q, slots, qkv_shape, C.xn, B.vw, B.vb, nullptr, C.qkv + 2 * H);
@@ -334,15 +336,14 @@ void MuseVisionTower::encode(const MuseVisionInput &in, const std::vector<void *
     for (size_t w = 0; w + 1 < p.cuw.size(); ++w) {
       const int first = p.cuw[w], rows = p.cuw[w + 1] - first;
       if (rows <= 0) continue;
-      const k::VitRows<const kB> q_rows{.data = C.qkv + static_cast<size_t>(first) * 3 * H, .row_words = 3 * H};
-      const k::VitRows<const kB> kv_rows{.data = C.qkv + H + static_cast<size_t>(first) * 3 * H, .row_words = 3 * H};
+      const k::VitRows<const kB> q_rows{.data = C.qkv + static_cast<size_t>(first) * qkv_stride, .row_words = qkv_stride};
+      const k::VitRows<const kB> kv_rows{.data = C.qkv + H + static_cast<size_t>(first) * qkv_stride, .row_words = qkv_stride};
       k::vit_attention(q, rows, heads, hd, q_rows, kv_rows, C.attn_scale, C.attn_o + static_cast<size_t>(first) * H);
     }
-    k::vit_linear(q, slots, proj_shape, C.attn_o, B.pw, B.pb, xp, xp_next);
-    k::vit_layer_norm(q, slots, H, xp_next, B.n2g, B.n2b, static_cast<float>(kLnEps), C.xn);
+    k::vit_linear(q, slots, proj_shape, C.attn_o, B.pw, B.pb, xp, attn_residual);
+    k::vit_layer_norm(q, slots, H, attn_residual, B.n2g, B.n2b, static_cast<float>(kLnEps), C.xn);
     k::vit_linear(q, slots, fc1_shape, C.xn, B.fc1w, B.fc1b, nullptr, C.mlp);
-    k::vit_linear(q, slots, fc2_shape, C.mlp, B.fc2w, B.fc2b, xp_next, xp);
-    std::swap(xp, xp_next);
+    k::vit_linear(q, slots, fc2_shape, C.mlp, B.fc2w, B.fc2b, attn_residual, xp);
   }
   // ---- inverse gather -> ln_post -> pixel-shuffle merge -----------------------------------------------------
   muse_inverse_gather(q, slots, H, C.inv[prev_perm], xp, C.xsrc);

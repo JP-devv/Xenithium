@@ -58,7 +58,7 @@ sycl::event muse_inverse_gather(sycl::queue &q, int n, int dim, const int32_t *i
 sycl::event muse_gather(sycl::queue &q, int n, int dim, const int32_t *idx, const kBf16 *in, kBf16 *out);
 
 // Pixel-shuffle merge after ln_post, using the host table from muse_merge_indices():
-//   out[n][(dy*2+dx)*hidden + d] = in[idx[n*4 + dy*2+dx]][d]; out has R*4*hidden entries (R = n/4).
+//   out[n][d*4 + dy*2+dx] = in[idx[n*4 + dy*2+dx]][d]; out has R*4*hidden entries (R = n/4).
 sycl::event muse_merge_shuffle(sycl::queue &q, int merged_tokens, int hidden, const int32_t *idx,
                                const kBf16 *in, kBf16 *out);
 

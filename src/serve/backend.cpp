@@ -358,9 +358,7 @@ std::unique_ptr<server::MediaHook> make_vision_hook(arch::VisionStore &store, co
 
 namespace {
 
-// Muse's image processor: smart resize to patch*merge, bicubic u8, then bf16 patches in [C][T][P][P] raster order
-// (the checkpoint's [1536, 1176] patch embedding expects c outermost). The host preprocessing tables are computed
-// later by the tower from vision.hpp; they are deliberately not rebuilt here.
+// Resize once, then pack images and videos with the same temporal-major patch layout.
 bool muse_patchify(const arch::muse_glimmer::MuseVisionConfig &vc, const util::Image &img, int64_t max_pixels,
                    arch::muse_glimmer::MuseVisionInput &out, std::string &err, bool video = false) {
   using namespace xenithium::arch::muse_glimmer;
@@ -378,21 +376,7 @@ bool muse_patchify(const arch::muse_glimmer::MuseVisionConfig &vc, const util::I
   out.height = g.height;
   out.width = g.width;
   out.video = video;
-  const int P = vc.patch, T = vc.temporal, C = 3;
-  const int patch_elems = C * T * P * P;
-  out.patches.assign(static_cast<size_t>(out.gh) * out.gw * static_cast<size_t>(patch_elems), 0);
-  for (int pr = 0; pr < out.gh; ++pr)
-    for (int pc = 0; pc < out.gw; ++pc) {
-      size_t at = (static_cast<size_t>(pr) * out.gw + pc) * static_cast<size_t>(patch_elems);
-      for (int c = 0; c < C; ++c)
-        for (int t = 0; t < T; ++t)
-          for (int dy = 0; dy < P; ++dy)
-            for (int dx = 0; dx < P; ++dx) {
-              const int x = pc * P + dx, y = pr * P + dy;
-              const float v = (static_cast<float>(rs.rgb[static_cast<size_t>(y) * rs.w * 3 + static_cast<size_t>(x) * 3 + static_cast<size_t>(c)]) - 127.5f) / 127.5f;
-              out.patches[at++] = kernels::bf16_bits(v);
-            }
-    }
+  out.patches = muse_pack_patches({&rs, 1}, vc.patch, vc.temporal);
   return true;
 }
 
@@ -453,7 +437,7 @@ class MuseVisionHook final : public server::MediaHook {
     const int n = static_cast<int>(rs.size());
     if (n < vc.temporal) return err = "the video has " + std::to_string(n) + " readable frame(s); at least " + std::to_string(vc.temporal) + " are needed", false;
     const std::vector<double> stamps_s = model::video_timestamps(idx, vi.fps, vc.temporal);
-    const int P = vc.patch, C = 3, T = vc.temporal, elems = C * T * P * P;
+    const int P = vc.patch, T = vc.temporal;
     for (size_t t = 0; t + static_cast<size_t>(T) <= rs.size(); t += static_cast<size_t>(T)) {
       arch::muse_glimmer::MuseVisionInput in;
       in.frames = 1;  // each patch row already holds patch_temporal frames
@@ -462,21 +446,7 @@ class MuseVisionHook final : public server::MediaHook {
       in.height = rh;
       in.width = rw;
       in.video = true;
-      in.patches.assign(static_cast<size_t>(in.gh) * in.gw * static_cast<size_t>(elems), 0);
-      for (int pr = 0; pr < in.gh; ++pr)
-        for (int pc = 0; pc < in.gw; ++pc) {
-          const size_t base = (static_cast<size_t>(pr) * in.gw + pc) * static_cast<size_t>(elems);
-          for (int c = 0; c < C; ++c)
-            for (int dt = 0; dt < T; ++dt)
-              for (int dy = 0; dy < P; ++dy)
-                for (int dx = 0; dx < P; ++dx) {
-                  const int x = pc * P + dx, y = pr * P + dy;
-                  const util::Image &fr = rs[t + static_cast<size_t>(dt)];
-                  const float v = (static_cast<float>(fr.rgb[static_cast<size_t>(y) * fr.w * 3 + static_cast<size_t>(x) * 3 + static_cast<size_t>(c)]) - 127.5f) / 127.5f;
-                  in.patches[base + static_cast<size_t>(c) * T * P * P + static_cast<size_t>(dt) * P * P + static_cast<size_t>(dy) * P + static_cast<size_t>(dx)] =
-                      kernels::bf16_bits(v);
-                }
-        }
+      in.patches = arch::muse_glimmer::muse_pack_patches({rs.data() + t, static_cast<size_t>(T)}, P, T);
       auto lease = st_.add(std::move(in), err);
       if (!lease) {
         status = err.rfind("no room", 0) == 0 ? 503 : 400;
