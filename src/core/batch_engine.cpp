@@ -1656,6 +1656,19 @@ int64_t BatchEngine::pc_cut(const Req &r) const {
   return a > 0 && TN - al >= 0 ? a : -1;
 }
 
+// Where a request's prefill call is cut so a snapshot exists at the end of its fixed head (prefix_mark_head): its
+// prefix_head rounded down to snap_align, at least prefix_min_tokens in, at least snap_align rows before the prompt's end,
+// and before the reply cut (pc_cut; at or past it that one serves). Always a call end, never a capture inside a call:
+// a call captures one position, and the reply cut keeps it. -1: no cut.
+int64_t BatchEngine::pc_head(const Req &r) const {
+  if (!pc_on_ || !cfg_.prefix_mark_head || r.params.prefix_head < 0) return -1;
+  const int64_t al = std::max(1, m_.snap_align()), TN = static_cast<int64_t>(r.prompt.size());
+  const int64_t h = r.params.prefix_head / al * al;
+  if (h <= 0 || h < cfg_.prefix_min_tokens || h > TN - al) return -1;
+  if (const int64_t a = pc_cut(r); a >= 0 && h >= a) return -1;
+  return h;
+}
+
 // The rows of r's next prefill call when nothing decodes. Up to prefill_chunk rows, ending at the request's cut (pc_cut)
 // and never leaving fewer than snap_align rows to a later call, except the one a cold prefill has too: from position 0
 // that is the schedule (calls at multiples of the chunk, the last one possibly short); from a cached prefix R (a
@@ -1673,6 +1686,7 @@ int BatchEngine::pf_call_rows(const Req &r) const {
   auto ends = [&](int64_t cut) { return cut > p && !(pc_inside(r) && m_.snap_inside_at(p, cut, TN)); };
   if (const int64_t a = pc_cut(r); ends(a)) t = std::min(t, a);
   if (const int64_t h = r.share_cut; ends(h)) t = std::min(t, h);  // a waiting request continues from there (pc_leader)
+  if (const int64_t hc = pc_head(r); hc > p) t = std::min(t, hc);  // the shared head's snapshot ends a call
   if (const int64_t c_last = (TN - 1) / ch * ch; TN - c_last < al && c_last > p) t = std::min(t, c_last);
   int64_t n = std::min(ch, t - p);
   if (const int64_t rest = t - p - n; rest > 0 && rest < al) n = (t - p - al) / al * al;
@@ -1715,6 +1729,7 @@ void BatchEngine::pc_evict(int slot) {
   c.hist.shrink_to_fit();
   c.live = -1;
   c.pend = -1;
+  c.head = -1;
   if (kv_shared_) m_.kv_release(slot);
 }
 
@@ -1736,6 +1751,7 @@ void BatchEngine::pc_park(Req &r, Finish f) {
   }
   c.hist.clear();
   c.pend = static_cast<int64_t>(r.prefilled == r.prompt.size() ? r.prompt_len : r.prefilled);
+  c.head = pc_head(r);
   if (r.prefilled == r.prompt.size()) {  // the prompt, then every emitted token (the last one not fed yet)
     c.hist.assign(r.prompt.begin(), r.prompt.begin() + static_cast<std::ptrdiff_t>(r.prompt_len));
     c.hist.insert(c.hist.end(), r.out.begin(), r.out.end());
@@ -1773,18 +1789,33 @@ size_t BatchEngine::pc_victim(const SlotCache &c) const {
   return best < n ? best : 0;  // every one kept: the oldest
 }
 
+// A running slot: all of them. A parked one: those its last prompt's rows are behind (a drafter: a state at p continues
+// only a prompt that matches token p too).
+size_t BatchEngine::pc_next_snaps(int slot) const {
+  const SlotCache &c = pc_[static_cast<size_t>(slot)];
+  size_t n = c.snaps.size();
+  if (busy(slot) || c.pend <= 0) return n;
+  const bool strict = m_.prefix_strict();
+  while (n > 0 && (strict ? c.snaps[n - 1].pos >= c.pend : c.snaps[n - 1].pos > c.pend)) --n;
+  return n;
+}
+
+// The prompt shares no more than the parked sequence's head (the system turns), and the sequence has a later state its own
+// next turn continues from, which the prompt would overwrite there.
+bool BatchEngine::pc_other_chat(int slot, int64_t R) const {
+  const SlotCache &c = pc_[static_cast<size_t>(slot)];
+  if (R > c.head) return false;
+  const size_t n = pc_next_snaps(slot);
+  return std::max(c.live, n > 0 ? c.snaps[n - 1].pos : -1) > R;
+}
+
 // prefix_slot_reserve: another slot's newest snapshot (the furthest point its sequence continues from: on a parked slot
 // with prefix_mark_last its prompt's last aligned call end, where the next turn resumes) is kept; one per slot, so a
 // store of more than twice the slots always leaves the asking slot room. Its own snapshots are never reserved against it.
 bool BatchEngine::pc_reserved(int slot, size_t k, int current) const {
   if (!cfg_.prefix_slot_reserve || slot == current) return false;
-  const SlotCache &c = pc_[static_cast<size_t>(slot)];
-  size_t j = c.snaps.size();
-  if (!busy(slot) && c.pend > 0) {  // (a drafter: a state at p continues only a prompt that matches token p too)
-    const bool strict = m_.prefix_strict();
-    while (j > 0 && (strict ? c.snaps[j - 1].pos >= c.pend : c.snaps[j - 1].pos > c.pend)) --j;
-  }
-  return j > 0 && k == j - 1;
+  const size_t n = pc_next_snaps(slot);
+  return n > 0 && k == n - 1;
 }
 
 bool BatchEngine::pc_free_one(int current, bool mark) {
@@ -2028,8 +2059,9 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
     std::fprintf(stderr, "PC_LCP prompt=%lld chosen_src=%d chosen_R=%lld store=%d%s\n", static_cast<long long>(TN), best.src,
                  static_cast<long long>(best.R), pc_count_, line.c_str());
   }
-  // 2. where it runs: in place on a parked source when that keeps at least half of what the slot could continue (or no
-  //    other slot is free); else a copy into another slot (an empty one first, else the least recently used parked one)
+  // 2. where it runs: in place on a parked source when that keeps at least half of what the slot could continue and is
+  //    not another chat's sequence (pc_other_chat), or when no other slot is free; else a copy into another slot (an empty
+  //    one first, else the least recently used parked one)
   auto pick_free = [&](int not_this) {
     int pick = -1;
     for (int s : free_slots_) {
@@ -2054,7 +2086,8 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
   int dst = -1;
   if (best.src >= 0) {
     const bool parked = is_free(best.src);
-    if (parked && (2 * best.R >= pc_tip(best.src) || pick_free(best.src) < 0)) in_place = true;
+    const bool own = parked && 2 * best.R >= pc_tip(best.src) && !pc_other_chat(best.src, best.R);
+    if (parked && (own || pick_free(best.src) < 0)) in_place = true;
     else if (best.snap >= 0 && pick_free(best.src) >= 0) fork = true;
     else if (parked) in_place = true;
     if (in_place) dst = best.src;
@@ -2113,6 +2146,7 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
   dc.hist.shrink_to_fit();
   dc.live = -1;
   dc.pend = -1;
+  dc.head = -1;
   dc.tick = ++pc_tick_;
   lend_pressure(dst, need, dst, keep_src);
   // (prefix_fork_unshared: a sharing fork maps [0, R) onto the source's pages first, then reserves the rest)
@@ -2455,7 +2489,7 @@ void BatchEngine::loop() {
         // prompt
         if (const int64_t e = static_cast<int64_t>(r.prefilled), al = std::max(1, m_.snap_align());
             pc_on_ && e >= cfg_.prefix_min_tokens && e % al == 0)
-          pc_snapshot(r.slot, e, r.prefilled == r.prompt.size() || e == pc_cut(r) ||
+          pc_snapshot(r.slot, e, r.prefilled == r.prompt.size() || e == pc_cut(r) || e == pc_head(r) ||
                                      (cfg_.prefix_mark_last && e == (static_cast<int64_t>(r.prompt.size()) - 1) / al * al));
         // prompt tokens counted once (a recompute after a preemption is not new prompt input)
         if (const size_t hi = std::min(r.prefilled, r.prompt_len); hi > r.prompt_counted) {
@@ -2625,6 +2659,7 @@ void BatchEngine::loop() {
           auto ends = [&](int64_t cut) { return cut > p && cut < p + n && !(pc_inside(q) && m_.snap_inside_at(p, cut, tn)); };
           if (const int64_t h = q.share_cut; ends(h)) n = static_cast<int>(h - p);
           if (const int64_t a = pc_cut(q); ends(a)) n = static_cast<int>(a - p);
+          if (const int64_t hc = pc_head(q); hc > p && hc < p + n) n = static_cast<int>(hc - p);  // the shared head's snapshot ends a call
         }
         return n;
         };

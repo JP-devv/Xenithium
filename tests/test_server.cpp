@@ -32,6 +32,7 @@
 #include "xenithium/core/sampler.hpp"
 #include "xenithium/core/stub_engine.hpp"
 #include "xenithium/server/messages.hpp"
+#include "xenithium/server/responses.hpp"
 #include "xenithium/server/request_timings.hpp"
 #include "xenithium/server/server.hpp"
 #include "xenithium/util/random_hex.hpp"
@@ -3455,6 +3456,7 @@ struct RecEngine final : core::Engine {
   std::mutex mu;
   std::vector<std::pair<std::vector<int32_t>, int32_t>> got;  // (prompt, prefix_mark)
   core::SteerParams steer;  // the last request's
+  std::vector<int32_t> heads;  // prefix_head
   void start(core::EventSink *sink) override { stub.start(sink); }
   void stop() override { stub.stop(); }
   void submit(uint64_t id, std::vector<int32_t> prompt, const core::SamplingParams &p) override {
@@ -3462,6 +3464,7 @@ struct RecEngine final : core::Engine {
       std::lock_guard<std::mutex> lk(mu);
       got.push_back({prompt, p.prefix_mark});
       steer = p.steer;
+      heads.push_back(p.prefix_head);
     }
     stub.submit(id, std::move(prompt), p);
   }
@@ -4110,16 +4113,59 @@ void test_responses(const std::string &tokdir) {
                std::to_string(st) + std::string(tools ? "" : " no-tools") + (call ? "" : " no-call") + (result ? "" : " no-result") + (order ? "" : " order") + ")");
   }
   {  // refusals
-    int s1 = 0, s2 = 0, s3 = 0, s4 = 0, s5 = 0;
+    int s1 = 0, s3 = 0, s4 = 0, s5 = 0;
     post(r.base + "/v1/responses", "{\"input\":\"x\",\"previous_response_id\":\"resp_1\"}", &s1);
-    post(r.base + "/v1/responses", "{\"input\":\"x\",\"tools\":[{\"type\":\"web_search\"}]}", &s2);
     post(r.base + "/v1/responses", "{\"input\":[{\"type\":\"item_reference\",\"id\":\"x\"}]}", &s3);
     post(r.base + "/v1/responses", "{\"instructions\":\"x\"}", &s4);
     const auto g = xenithium::http::request("GET", r.base + "/v1/responses/resp_123", "", 10);
     s5 = g.status;
-    expect(s1 == 400 && s2 == 400 && s3 == 400 && s4 == 400 && s5 == 404,
-           "server: /v1/responses refuses previous_response_id, non-function tools, item references, a missing input (400) and retrieval (404) (" +
-               std::to_string(s1) + " " + std::to_string(s2) + " " + std::to_string(s3) + " " + std::to_string(s4) + " " + std::to_string(s5) + ")");
+    expect(s1 == 400 && s3 == 400 && s4 == 400 && s5 == 404,
+           "server: /v1/responses refuses previous_response_id, item references, a missing input (400) and retrieval (404) (" +
+               std::to_string(s1) + " " + std::to_string(s3) + " " + std::to_string(s4) + " " + std::to_string(s5) + ")");
+  }
+  {  // to_chat names the types it left out, in the request's order
+    json::Value req, chat_req;
+    std::string e, param;
+    std::vector<std::string> left_out;
+    const bool parsed = json::parse("{\"input\":\"x\",\"tools\":[{\"type\":\"web_search\"},{\"type\":\"function\",\"name\":\"f\"},{\"type\":\"namespace\"}]}", req, &e);
+    const bool ok = parsed && xenithium::server::responses::to_chat(req, chat_req, e, param, &left_out);
+    expect(ok && left_out == std::vector<std::string>{"web_search", "namespace"}, "responses: to_chat names the tool types it left out");
+  }
+  {  // a malformed tool is refused, not left out; so is a forced call when no function tool is left
+    const std::string fn = "{\"type\":\"function\",\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}";
+    const std::string search = "\"tools\":[{\"type\":\"web_search\"}]";
+    const struct {
+      const char *what;
+      std::string fields;
+      int status;
+    } cases[] = {
+        {"a tool without a type", "\"tools\":[" + fn + ",{\"name\":\"lost\"}]", 400},
+        {"a tool with an empty type", "\"tools\":[{\"type\":\"\",\"name\":\"lost\"}]", 400},
+        {"a tool that is a string", "\"tools\":[\"get_weather\"]", 400},
+        {"only web_search, a call required", search + ",\"tool_choice\":\"required\"", 400},
+        {"only web_search, a function named", search + ",\"tool_choice\":{\"type\":\"function\",\"name\":\"get_weather\"}", 400},
+        {"only web_search, tool_choice auto", search + ",\"tool_choice\":\"auto\"", 200},
+        {"only web_search, tool_choice none", search + ",\"tool_choice\":\"none\"", 200},
+    };
+    for (const auto &c : cases) {
+      int st = 0;
+      post(r.base + "/v1/responses", "{\"input\":\"x\"," + c.fields + ",\"max_output_tokens\":4}", &st);
+      expect(st == c.status, "server: /v1/responses: " + std::string(c.what) + " -> " + std::to_string(c.status) + " (" + std::to_string(st) + ")");
+    }
+  }
+  {  // hosted and grouped tools are left out of the prompt, the function tool beside them is kept
+    int st = 0;
+    post(r.base + "/v1/responses",
+         "{\"input\":\"x\",\"tools\":[{\"type\":\"web_search\"},"
+         "{\"type\":\"namespace\",\"name\":\"goals\",\"tools\":[{\"type\":\"function\",\"name\":\"create_goal\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}]},"
+         "{\"type\":\"function\",\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}],\"max_output_tokens\":4}",
+         &st);
+    const std::string prompt = last_prompt();
+    const bool kept = prompt.find("\"name\": \"get_weather\"") != std::string::npos;
+    const bool left_out = prompt.find("create_goal") == std::string::npos && prompt.find("web_search") == std::string::npos;
+    expect(st == 200 && kept && left_out,
+           "server: /v1/responses leaves web_search and namespace tools out of the prompt and keeps the function tool (" + std::to_string(st) +
+               std::string(kept ? "" : " no-function-tool") + (left_out ? "" : " not-left-out") + ")");
   }
   {  // streaming: the event sequence
     const auto res = xenithium::http::request("POST", r.base + "/v1/responses",
@@ -4903,11 +4949,11 @@ void test_context_error(const std::string &tokdir) {
   r.th.join();
 }
 
-void test_prefix_mark(const std::string &tokdir) {
+void test_prefix_mark(const std::string &tokdir, const char *format = "qwen38") {
   text::Tokenizer tok;
   std::string err;
   if (!tok.load(tokdir, err)) return;
-  const auto chat = text::open_chat_format("qwen38");
+  const auto chat = text::open_chat_format(format);
   core::StubConfig sc;
   sc.model.name = "test-model";
   sc.model.max_model_len = 4096;
@@ -4925,10 +4971,35 @@ void test_prefix_mark(const std::string &tokdir) {
        "{\"role\":\"user\",\"content\":\"and 3+3?\"}],\"max_tokens\":4}",
        &st1);
   post(r.base + "/v1/completions", "{\"prompt\":\"<|im_start|>user hi\",\"max_tokens\":4}", &st2);
+  int st3 = 0;
+  post(r.base + "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"2+2?\"},{\"role\":\"assistant\",\"content\":\"4\"},"
+       "{\"role\":\"user\",\"content\":\"and 3+3?\"}],\"max_tokens\":4}", &st3);
   std::vector<std::pair<std::vector<int32_t>, int32_t>> got;
+  std::vector<int32_t> heads;
   {
     std::lock_guard<std::mutex> lk(rec.mu);
     got = rec.got;
+    heads = rec.heads;
+  }
+  {  // the head mark: where the leading system turns end (the request's own, or the one the template renders when the
+     // request has none); none on a completion
+    const int32_t ims0 = tok.token_id("<|im_start|>");
+    // the first header that is not a system turn (the template may render more than one system turn first)
+    auto first_other = [&](const std::vector<int32_t> &pr) {
+      for (size_t i = 1; i < pr.size(); ++i)
+        if (pr[i] == ims0) {
+          std::string role;
+          for (size_t k = i + 1; k < pr.size() && k < i + 9 && role.size() < 6; ++k) tok.decode_piece(pr[k], role, false);
+          if (role.rfind("system", 0) != 0) return static_cast<int32_t>(i);
+        }
+      return int32_t{-1};
+    };
+    const int32_t want_h = got.size() == 3 ? first_other(got[0].first) : -2, want_d = got.size() == 3 ? first_other(got[2].first) : -2;
+    expect(st3 == 200 && heads.size() == 3 && want_h > 0 && heads[0] == want_h && heads[1] == -1 && want_d > 0 && heads[2] == want_d,
+           "server: a chat request's head mark is where its system block ends (" + std::to_string(heads.empty() ? -2 : heads[0]) + " of " +
+               std::to_string(want_h) + "; the template's own system block " + std::to_string(heads.size() > 2 ? heads[2] : -9) + " of " +
+               std::to_string(want_d) + "); none on a completion (" + std::to_string(heads.size() > 1 ? heads[1] : -9) + ")");
+    if (got.size() == 3) got.pop_back();
   }
   const int32_t ims = tok.token_id("<|im_start|>");
   bool ok = st1 == 200 && st2 == 200 && got.size() == 2 && ims >= 0;
@@ -5442,6 +5513,127 @@ void test_yarn_tiers() {
            tag + "the repeated prompt reuses its prefix (" + (a2 ? "yes" : "no") + "), the longer prompt in tier 1 " + (b2 ? "reuses it" : "does not") +
                " (want " + (tiers ? "not" : "reuse") + "), no tier misuse");
   }
+}
+
+// prefix_mark_head: prompts A and B share a 48-token head (a system message with tools) and differ after it. With the head
+// mark B continues from the snapshot at the head (aligned to snap_align 8); without it B reads its prompt from the start.
+// Every output is the same as the prompt run alone on a fresh engine.
+void test_prefix_head() {
+  const auto head = prompt_of(5, 48);
+  auto a = head, b = head;
+  const auto ta = prompt_of(6, 40), tb = prompt_of(7, 40);
+  a.insert(a.end(), ta.begin(), ta.end());
+  b.insert(b.end(), tb.begin(), tb.end());
+  auto run = [&](bool on, const std::vector<std::vector<int32_t>> &prs, std::vector<std::vector<int32_t>> &out, uint64_t &hits, int &errs) {
+    FakeModel fm(2, 1024, 1024, kVocab);  // one prefill call per prompt, as the real model's 4096-row chunks give
+    fm.snap_cap = 16;
+    fm.align = 8;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.prefix_min_tokens = 16;
+    bc.prefix_mark_min = 16;
+    bc.prefix_mark_last = true;
+    bc.prefix_slot_reserve = true;
+    bc.prefix_mark_head = on;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    bool ok = true;
+    uint64_t id = 0;
+    for (const auto &pr : prs) {
+      core::SamplingParams p;
+      p.temperature = 0.0f;
+      p.ignore_eos = true;
+      p.max_tokens = 12;
+      p.prefix_mark = static_cast<int32_t>(pr.size()) - 3;  // a 3-token generation prompt
+      p.prefix_head = 45;                                    // the head's end (aligned down: 40)
+      e.submit(++id, pr, p);
+      ok &= c.wait(static_cast<size_t>(id), 30);
+    }
+    e.stop();
+    hits = e.stats().prefix_hits;
+    errs = fm.errors;
+    for (uint64_t i = 1; i <= id; ++i) out.push_back(c.toks[i]);
+    return ok;
+  };
+  std::vector<std::vector<int32_t>> on, off, alone_a, alone_b;
+  uint64_t h_on = 0, h_off = 0, h0 = 0;
+  int e_on = 0, e_off = 0, e0 = 0;
+  const bool ok = run(true, {a, b}, on, h_on, e_on) && run(false, {a, b}, off, h_off, e_off) && run(false, {a}, alone_a, h0, e0) &&
+                  run(false, {b}, alone_b, h0, e0);
+  expect(ok && e_on == 0 && e_off == 0, "prefix head: every request runs to max_tokens, no model misuse");
+  expect(h_on >= 40 && h_off == 0, "prefix head: B continues from the shared head's snapshot with the mark (" + std::to_string(h_on) +
+                                       " tokens), from nothing without it (" + std::to_string(h_off) + ")");
+  expect(on.size() == 2 && off.size() == 2 && on == off && on[0] == alone_a[0] && on[1] == alone_b[0],
+         "prefix head: outputs are the same with and without the mark and as each prompt alone");
+}
+
+// Two chats with one system prompt take turns. Continuing from the shared head's snapshot must not cost the other chat
+// the snapshots its own next turn continues from: with a second slot every later turn continues where it does without the
+// head mark; on one slot the chats have to share it. The replies are the same in every case.
+void test_prefix_head_two_chats() {
+  constexpr int kHead = 200, kTurn = 40, kTurns = 5;
+  struct Run {
+    std::vector<uint64_t> hits;  // continued tokens per request, the chats in turn
+    std::vector<std::vector<int32_t>> replies;
+    bool ok = true;
+  };
+  auto run = [&](bool mark_head, int slots) {
+    FakeModel fm(slots, 4096, 4096, kVocab);
+    fm.snap_cap = 32;
+    fm.align = 8;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.prefix_min_tokens = 16;
+    bc.prefix_mark_min = 16;
+    bc.prefix_mark_last = true;
+    bc.prefix_slot_reserve = true;
+    bc.prefix_mark_head = mark_head;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    Run out;
+    const auto head = prompt_of(5, kHead), generation_prompt = prompt_of(9, 3);
+    std::vector<std::vector<int32_t>> chats = {head, head};
+    uint64_t id = 0, before = 0;
+    for (int t = 0; t < kTurns; ++t)
+      for (size_t k = 0; k < chats.size(); ++k) {
+        const auto user = prompt_of(100 + 10 * t + static_cast<int>(k), kTurn);
+        chats[k].insert(chats[k].end(), user.begin(), user.end());
+        auto prompt = chats[k];
+        prompt.insert(prompt.end(), generation_prompt.begin(), generation_prompt.end());
+        core::SamplingParams p;
+        p.temperature = 0.0f;
+        p.ignore_eos = true;
+        p.max_tokens = 4;
+        p.prefix_mark = static_cast<int32_t>(chats[k].size());
+        p.prefix_head = kHead;
+        e.submit(++id, prompt, p);
+        out.ok &= c.wait(static_cast<size_t>(id), 30);
+        const uint64_t hits = e.stats().prefix_hits;
+        out.hits.push_back(hits - before);
+        before = hits;
+      }
+    e.stop();
+    out.ok &= fm.errors == 0;
+    for (uint64_t i = 1; i <= id; ++i) out.replies.push_back(c.toks[i]);
+    return out;
+  };
+  auto list = [](const std::vector<uint64_t> &v) {
+    std::string l;
+    for (uint64_t x : v) l += (l.empty() ? "" : " ") + std::to_string(x);
+    return l;
+  };
+  const Run off = run(false, 4), on = run(true, 4), one_slot = run(true, 1);
+  expect(off.ok && on.ok && one_slot.ok && on.replies == off.replies && one_slot.replies == off.replies,
+         "prefix head, two chats: every reply is the same with and without the mark, no model misuse");
+  expect(on.hits[1] == kHead && std::equal(on.hits.begin() + 2, on.hits.end(), off.hits.begin() + 2),
+         "prefix head, two chats: the second starts at the shared head, every later turn continues its own chat (" + list(on.hits) +
+             "; without the mark " + list(off.hits) + ")");
+  expect(std::all_of(one_slot.hits.begin() + 1, one_slot.hits.end(), [](uint64_t h) { return h == kHead; }),
+         "prefix head, two chats on one slot: each turn continues from the shared head (" + list(one_slot.hits) + ")");
 }
 
 // a KV pool shared by the slots (FakeModel pages of 8 tokens). A pool too small for every running
@@ -7645,6 +7837,8 @@ int main() {
   test_yarn_tiers();
   test_prefix_cache();
   test_prefix_policy();
+  test_prefix_head();
+  test_prefix_head_two_chats();
   test_prefill_fit();
   test_part_follows_step();
   test_prefill_inputs();
@@ -7652,6 +7846,7 @@ int main() {
   test_constraint(dir);
   test_server(dir);
   test_prefix_mark(dir);
+  test_prefix_mark(dir, "qwen4");
   test_context_error(dir);
   test_images(dir);
   test_media_lane(dir);

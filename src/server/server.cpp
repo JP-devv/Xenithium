@@ -657,6 +657,8 @@ struct Server::Impl final : core::EventSink {
   int32_t im_start = -1;  // a chat prompt's last message header (<|im_start|>, flint: <|assistant|>) = the prefix cache's mark
   core::Histogram prepare_hist;  // loop thread only
 
+  std::mutex left_out_mu;  // left_out_seen: the prepare threads share it
+  std::unordered_set<std::string> left_out_seen;  // the tool types log_left_out_tools has named
   std::mutex spec_mu;  // cvocab and specs: the prepare threads share them
   std::shared_ptr<const core::ConstraintSpec> constraint_for(const Value& schema, bool raw, int32_t start_after, std::string& err) {
     std::lock_guard<std::mutex> lk(spec_mu);
@@ -2222,6 +2224,20 @@ struct Server::Impl final : core::EventSink {
     return *cfg.thinking ? &kOn : &kOff;
   }
 
+  // One line per tool type a Responses request had left out of its prompt, the first time the type is seen: a client
+  // sends the same tools with every request. The types are the client's text: escaped, cut, and only so many kept.
+  void log_left_out_tools(const std::vector<std::string>& types) {
+    constexpr size_t kMaxTypes = 32, kMaxTypeBytes = 64;
+    std::lock_guard<std::mutex> lk(left_out_mu);
+    for (const std::string& type : types) {
+      if (left_out_seen.size() >= kMaxTypes) return;
+      const std::string cut = type.substr(0, kMaxTypeBytes);
+      if (!left_out_seen.insert(cut).second) continue;
+      std::fprintf(stderr, "server: /v1/responses: tools of type %s are left out of the prompt, only function tools are served (logged once per type)\n",
+                   json::dump(Value::string(cut)).c_str());
+    }
+  }
+
   // Everything about a request that needs neither the connection nor the loop's state: JSON parse,
   // checks, chat template, tokenizer, grammar. Runs on a prepare thread, or
   // inline with prepare_threads 0. False: p.err is the answer.
@@ -2242,7 +2258,9 @@ struct Server::Impl final : core::EventSink {
     if (p.responses) {  // the chat request the Responses request means
       Value chat_req;
       std::string rerr, rparam;
-      if (!responses::to_chat(r, chat_req, rerr, rparam)) return send_error({400, rerr, "BadRequestError", rparam});
+      std::vector<std::string> left_out;
+      if (!responses::to_chat(r, chat_req, rerr, rparam, &left_out)) return send_error({400, rerr, "BadRequestError", rparam});
+      log_left_out_tools(left_out);
       p.resp_request = std::move(r);
       r = std::move(chat_req);
     }
@@ -2594,6 +2612,22 @@ struct Server::Impl final : core::EventSink {
         }
     if (!read_steering(r, prompt, chat, sp.steer, err)) return send_error(err);
     sp.steer.tools = tools_on;
+    // the prefix cache's head mark = where the leading system turns end: the first message header that is not a system
+    // turn. Qwen4 renders the reasoning-effort line and the tools as a system turn of their own and the request's system
+    // message as a second one; new conversations with the same system prompt and tools render the same tokens up to here.
+    if (chat && im_start >= 0 && prompt.size() > 2 && prompt[0] == im_start) {
+      auto role_at = [&](size_t h) {  // the role after a header (a tokenizer may split it into several pieces)
+        std::string role;
+        for (size_t k = h + 1; k < prompt.size() && k < h + 9 && role.size() < 6; ++k) tok.decode_piece(prompt[k], role, false);
+        return role;
+      };
+      if (role_at(0).rfind("system", 0) == 0)
+        for (size_t i = 1; i < prompt.size() && static_cast<int64_t>(i) < sp.prefix_mark; ++i)
+          if (prompt[i] == im_start && role_at(i).rfind("system", 0) != 0) {
+            sp.prefix_head = static_cast<int32_t>(i);
+            break;
+          }
+    }
     if (constrained) {  // a thinking chat is constrained after its reasoning ends (</think>)
       std::string cerr;
       const Value& s = raw_choice ? *constraint_schema.get("enum") : constraint_schema;
