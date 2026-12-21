@@ -579,6 +579,22 @@ int main(int argc, char **argv) {
   if (!load_golden(path, golden)) return 2;
   auto fmt = text::open_chat_format("qwen38");
   if (!check(fmt != nullptr, "open_chat_format(qwen38)")) return 1;
+  {
+    std::string dir = std::string(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") + "/muse-tool-XXXXXX";
+    if (check(::mkdtemp(dir.data()) != nullptr, "Muse tool template directory")) {
+      std::ofstream(dir + "/chat_template.jinja")
+          << "{% for message in messages %}{% for part in message.content %}{{ part.type }};{% endfor %}{% endfor %}";
+      std::string note, out, err;
+      auto f = text::open_chat_format("muse_glimmer", dir, "jinja", &note);
+      json::Value msgs;
+      json::parse(R"([{"role":"tool","tool_call_id":"test","content":[{"type":"text","text":"a"},{"type":"image_url","image_url":{"url":"a"}},{"type":"text","text":"b"},{"type":"image_url","image_url":{"url":"b"}}]}])", msgs);
+      text::ChatOptions opt;
+      opt.images = opt.muse_media = true;
+      check(f && f->render(msgs, nullptr, opt, out, err) && out == "text;image;text;image;", "Muse tool image order: " + note);
+      std::remove((dir + "/chat_template.jinja").c_str());
+      ::rmdir(dir.c_str());
+    }
+  }
 
   const auto &render = golden.get_array("render")->arr;
   const auto &parser = golden.get_array("parser")->arr;
