@@ -338,7 +338,7 @@ bool to_chat(const Value &r, Value &chat, std::string &err, std::string &param, 
       chat.set("chat_template_kwargs", std::move(kw));
     }
   }
-  if (const Value *oc = r.get_object("output_config"))  // effort is left to the model's own default
+  if (const Value *oc = r.get_object("output_config"))  // effort: read by the server (messages::effort_level)
     if (const Value *f = oc->get("format"); f && !f->is_null()) {
       const std::string *type = f->is_object() ? f->get_string("type") : nullptr;
       const Value *schema = f->is_object() ? f->get_object("schema") : nullptr;
@@ -353,6 +353,16 @@ bool to_chat(const Value &r, Value &chat, std::string &err, std::string &param, 
   for (const char *k : {"max_tokens", "stream", "temperature", "top_p", "top_k"})
     if (const Value *v = r.get(k)) chat.set(k, *v);
   return true;
+}
+
+const char *effort_level(const json::Value &req) {
+  const Value *oc = req.get_object("output_config");
+  const std::string *e = oc ? oc->get_string("effort") : nullptr;
+  if (!e) return nullptr;
+  if (*e == "low") return "low";
+  if (*e == "medium" || *e == "high") return "high";
+  if (*e == "xhigh" || *e == "max") return "xhigh";
+  return nullptr;
 }
 
 const char *error_type(int status) {

@@ -7155,6 +7155,42 @@ void test_messages_cache_share(const std::string &tokdir) {
              std::to_string(start_cached) + " / " + std::to_string(end_input) + "+" + std::to_string(end_cached) + ")");
 }
 
+// output_config.effort sets the reasoning level of a format that has levels (qwen4), only where thinking stays on.
+void test_messages_effort(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen4");
+  core::StubConfig sc;
+  sc.model.name = "test-model";
+  sc.model.max_model_len = 4096;
+  sc.script = tok.encode("ok");
+  sc.script.push_back(tok.token_id("<|im_end|>"));
+  sc.eos_ids = {tok.token_id("<|im_end|>")};
+  sc.step_ms = 1;
+  sc.slots = 2;
+  core::StubEngine stub(sc);
+  RecEngine rec(stub);
+  Running r;
+  start_server(r, rec, tok, chat.get());
+  auto level = [&](const std::string &extra) {
+    int st = 0;
+    post(r.base + "/v1/messages", "{\"max_tokens\":4,\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]" + extra + "}", &st);
+    std::lock_guard<std::mutex> lk(rec.mu);
+    std::string s;
+    if (!rec.got.empty())
+      for (int32_t t : rec.got.back().first) tok.decode_piece(t, s, false);
+    const size_t at = s.find("Reasoning effort is set to ");
+    return std::to_string(st) + " " + (at == std::string::npos ? std::string("?") : s.substr(at + 27, s.find('.', at) - at - 27));
+  };
+  const std::string none = level(""), low = level(",\"output_config\":{\"effort\":\"low\"}"), medium = level(",\"output_config\":{\"effort\":\"medium\"}"),
+                    max = level(",\"output_config\":{\"effort\":\"max\"}"),
+                    off = level(",\"thinking\":{\"type\":\"disabled\"},\"output_config\":{\"effort\":\"high\"}");
+  expect(none == "200 high" && low == "200 low" && medium == "200 high" && max == "200 xhigh" && off == "200 off",
+         "server: /v1/messages: output_config.effort sets qwen4's reasoning level, not over thinking turned off (" + none + ", " + low + ", " + medium + ", " +
+             max + ", " + off + ")");
+}
+
 // The Messages routes answer the refusals made before a request is read in the API's envelope too: a missing key with
 // keys required, a draining server. count_tokens still counts while the server drains.
 void test_messages_errors(const std::string &tokdir) {
@@ -7619,6 +7655,7 @@ int main() {
   test_messages(dir);
   test_messages_tools(dir);
   test_messages_errors(dir);
+  test_messages_effort(dir);
   test_messages_cache_share(dir);
   test_chat_tool_recovery(dir);
   test_chat_special_markup();

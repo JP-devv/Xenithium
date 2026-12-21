@@ -18,6 +18,10 @@ namespace xenithium::server::messages {
 // format takes a system turn after other turns (ChatFormat::system_turns_anywhere).
 bool to_chat(const json::Value &req, json::Value &chat, std::string &err, std::string &param, bool system_turns = false);
 
+// The reasoning level output_config.effort asks for, in qwen4's levels: low; medium and high -> high; xhigh and max ->
+// xhigh. nullptr without one.
+const char *effort_level(const json::Value &req);
+
 // The API's error type for an HTTP status (400 invalid_request_error, 404 not_found_error, 429 rate_limit_error...).
 const char *error_type(int status);
 // {"type":"error","error":{"type":error_type(status),"message":message}}

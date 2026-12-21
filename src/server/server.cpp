@@ -2259,7 +2259,9 @@ struct Server::Impl final : core::EventSink {
       p.resp_request = std::move(r);
       r = std::move(chat_req);
     }
+    const char* anthropic_effort = nullptr;  // output_config.effort as a reasoning level
     if (p.anthropic) {  // the chat request the Messages request means
+      anthropic_effort = messages::effort_level(r);
       Value chat_req;
       std::string rerr, rparam;
       if (!messages::to_chat(r, chat_req, rerr, rparam, chat_fmt && chat_fmt->system_turns_anywhere())) return send_error({400, rerr, "BadRequestError", rparam});
@@ -2315,6 +2317,12 @@ struct Server::Impl final : core::EventSink {
         if (!et) et = off ? &kFalse : &kTrue;
       }
       if (const Value* d = thinking_default(et, opt.reasoning_effort)) et = d;
+      // A Messages effort sets the level of a format that has levels, only where thinking stays on: Claude Code sends one
+      // with every request, and it must not turn on thinking that the request or the server left off.
+      static const Value kLevels[] = {Value::string("low"), Value::string("high"), Value::string("xhigh")};
+      if (anthropic_effort && !opt.reasoning_effort && chat_fmt->effort_levels() && chat_fmt->thinking_with_effort(et, nullptr))
+        for (const Value& l : kLevels)
+          if (l.str == anthropic_effort) opt.reasoning_effort = &l;
       opt.enable_thinking = text::flag_of(et);
       opt.preserve_thinking = text::flag_of(kw ? kw->get("preserve_thinking") : nullptr);
       opt.kwargs = kw;

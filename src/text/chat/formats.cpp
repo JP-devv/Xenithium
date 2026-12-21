@@ -113,6 +113,7 @@ class Qwen4Chat final : public text::ChatFormat {
   bool segmented() const override { return true; }
   bool join_tool_parts() const override { return false; }
   bool system_turns_anywhere() const override { return true; }
+  bool effort_levels() const override { return true; }
   bool render_segments(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::vector<text::PromptSegment> &out,
                        std::string &err) const override {
     std::vector<Message> msgs;
@@ -231,6 +232,7 @@ class JinjaChat final : public text::ChatFormat {
   bool thinking(const Value *v) const override { return base_->thinking(v); }
   bool thinking_with_effort(const Value *v, const Value *effort) const override { return base_->thinking_with_effort(v, effort); }
   bool effort_off_disables_thinking() const override { return base_->effort_off_disables_thinking(); }
+  bool effort_levels() const override { return base_->effort_levels(); }
   std::unique_ptr<text::OutputParser> parser(bool thinking, bool tools) const override { return base_->parser(thinking, tools); }
   std::unique_ptr<text::OutputParser> parser(bool thinking, const Value *tools) const override { return base_->parser(thinking, tools); }
   std::unique_ptr<text::OutputParser> parser_no_tool_calls(bool thinking) const override { return base_->parser_no_tool_calls(thinking); }

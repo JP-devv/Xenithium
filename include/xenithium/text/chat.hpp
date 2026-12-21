@@ -129,6 +129,8 @@ class ChatFormat {
   // Whether a system turn may come after other turns (the Messages API's system entries inside messages): false = the
   // template refuses one there (qwen38, nanbeige) or is not known to take one (a model's own Jinja template).
   virtual bool system_turns_anywhere() const { return false; }
+  // Whether reasoning_effort sets a reasoning level (qwen4: low, high, xhigh), beyond turning thinking on or off.
+  virtual bool effort_levels() const { return false; }
 };
 
 // The chat format of a key (model:Arch:chat_format: the arch id, or a checkpoint family's such as qwen4); nullptr when
