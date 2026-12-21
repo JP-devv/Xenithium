@@ -2564,6 +2564,11 @@ struct Server::Impl final : core::EventSink {
     }
     if (prompt.empty()) return send_error({400, "the prompt is empty", "BadRequestError", "prompt"});
 
+    if (p.anthropic)  // Messages clients send their own model's output limit (Claude Code: 128000): cut to the room left
+      if (const Value* mt = r.get("max_tokens"); mt && mt->is_int())
+        if (const long long room = static_cast<long long>(model.max_model_len) - static_cast<long long>(prompt.size()); room > 0 && mt->num > room)
+          r.set("max_tokens", Value::integer(room));
+
     core::SamplingParams& sp = p.sp;
     std::vector<std::string>& stops = p.stops;
     if (!parse_sampling(r, chat, prompt.size(), sp, stops, err)) return send_error(err);

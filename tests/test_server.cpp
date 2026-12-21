@@ -4257,6 +4257,16 @@ void test_messages(const std::string &tokdir) {
     const std::string *sr = v.get_string("stop_reason");
     expect(st == 200 && sr && *sr == "max_tokens", "server: /v1/messages: max_tokens reached -> stop_reason max_tokens");
   }
+  {  // a limit past the context's room (a client sends its own model's output limit) is cut to the room
+    int st = 0, over = 0;
+    const auto v = post(r.base + "/v1/messages", "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":128000}", &st);
+    const std::string *sr = v.get_string("stop_reason");
+    std::string words;
+    for (int i = 0; i < 5000; ++i) words += "word ";
+    post(r.base + "/v1/messages", "{\"messages\":[{\"role\":\"user\",\"content\":\"" + words + "\"}],\"max_tokens\":128000}", &over);
+    expect(st == 200 && sr && *sr == "end_turn" && over == 400,
+           "server: /v1/messages: max_tokens past the context's room is cut to it, a prompt past the context is refused (" + std::to_string(st) + ", " + std::to_string(over) + ")");
+  }
   {  // blocks: text parts, tool_use / tool_result, thinking, tools with input_schema
     int st = 0;
     const std::string body =
