@@ -74,8 +74,9 @@ bool image_part(const Value &block, Value &part, std::string &err) {
   return true;
 }
 
-// The text of a tool_result's content: a string, or the text blocks joined.
-bool tool_result_text(const Value &content, std::string &out, std::string &err) {
+// A tool_result's content: a string, or text blocks (joined into out) and image blocks (as chat image parts, appended
+// to images).
+bool tool_result_content(const Value &content, std::string &out, Value &images, std::string &err) {
   if (content.is_null()) return true;
   if (content.is_string()) {
     out = content.str;
@@ -88,8 +89,14 @@ bool tool_result_text(const Value &content, std::string &out, std::string &err) 
   for (const Value &b : content.arr) {
     const std::string *t = b.is_object() ? b.get_string("type") : nullptr;
     const std::string *text = b.is_object() ? b.get_string("text") : nullptr;
+    if (t && *t == "image") {
+      Value part;
+      if (!image_part(b, part, err)) return false;
+      images.push(std::move(part));
+      continue;
+    }
     if (!t || *t != "text" || !text) {
-      err = "a tool_result supports text blocks only";
+      err = "a tool_result supports text and image blocks only";
       return false;
     }
     join(out, *text);
@@ -148,10 +155,19 @@ bool convert_message(const Value &m, const std::string &where, bool system_turns
   Value parts = Value::array();  // a user message's text and image parts
   bool has_image = false;
   Value calls = Value::array();  // an assistant message's tool calls
-  auto flush = [&] {  // the pending user parts, as one message
-    if (parts.arr.empty()) return;
+  // The images of the tool_results so far: they follow the tool turns in a user turn, as templates render no image in a
+  // tool turn and keep a run of tool turns together.
+  Value tool_images = Value::array();
+  auto flush = [&] {  // the pending user parts, after the tool results' images, as one message
+    if (parts.arr.empty() && tool_images.arr.empty()) return;
     Value msg = Value::object();
     msg.set("role", Value::string("user"));
+    if (!tool_images.arr.empty()) {
+      for (Value &p : parts.arr) tool_images.push(std::move(p));
+      parts = std::move(tool_images);
+      tool_images = Value::array();
+      has_image = true;
+    }
     if (has_image) {
       msg.set("content", std::move(parts));
     } else {
@@ -200,11 +216,18 @@ bool convert_message(const Value &m, const std::string &where, bool system_turns
         return false;
       }
       std::string body;
-      if (const Value *c = b.get("content"); c && !tool_result_text(*c, body, err)) {
+      Value images = Value::array();
+      if (const Value *c = b.get("content"); c && !tool_result_content(*c, body, images, err)) {
         err = at + ": " + err;
         return false;
       }
-      flush();
+      if (!images.arr.empty()) {
+        if (!body.empty()) body += "\n";
+        body += images.arr.size() == 1 ? "[the tool result's image follows in the next message]"
+                                       : "[the tool result's " + std::to_string(images.arr.size()) + " images follow in the next message]";
+        for (Value &p : images.arr) tool_images.push(std::move(p));
+      }
+      if (!parts.arr.empty()) flush();  // text before the result: its own turn; the run of tool turns stays together
       Value msg = Value::object();
       msg.set("role", Value::string("tool"));
       msg.set("content", Value::string(body));
@@ -271,6 +294,8 @@ bool to_chat(const Value &r, Value &chat, std::string &err, std::string &param, 
         return fail(err, param, "only custom (function) tools are supported (tool type '" + *type + "')", "tools");
       const std::string *name = t.is_object() ? t.get_string("name") : nullptr;
       if (!name) return fail(err, param, "a tool needs a name", "tools");
+      if (truthy(t.get("defer_loading")))  // a client with a fallback (Claude Code) then sends every tool up front
+        return fail(err, param, "tool search is not supported: tool '" + *name + "' has defer_loading", "tools");
       Value fn = Value::object();
       fn.set("name", Value::string(*name));
       if (const Value *d = t.get("description"); d && d->is_string()) fn.set("description", *d);

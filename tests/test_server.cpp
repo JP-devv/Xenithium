@@ -4229,6 +4229,31 @@ void test_messages_translation() {
            "messages: a system entry inside messages is a system turn, or a marked user turn where the template takes none; an empty one is dropped (" +
                messages_roles(a) + " / " + messages_roles(b) + " " + err + ")");
   }
+  {  // an image in a tool_result (Claude Code reading a picture): the tool turns stay together, the images follow them in a
+     // user turn before the message's own text
+    const std::string img = "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"AAAA\"}}";
+    const std::string body = "{\"messages\":[{\"role\":\"user\",\"content\":\"read both\"},{\"role\":\"assistant\",\"content\":["
+                             "{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Read\",\"input\":{}},{\"type\":\"tool_use\",\"id\":\"t2\",\"name\":\"Read\",\"input\":{}}]},"
+                             "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":[" + img + "]},"
+                             "{\"type\":\"tool_result\",\"tool_use_id\":\"t2\",\"content\":\"a text file\"},{\"type\":\"text\",\"text\":\"go on\"}]}]}";
+    const json::Value c = messages_chat_of(body, false, err);
+    const json::Value *m = c.is_object() ? c.get_array("messages") : nullptr;
+    std::string parts, note;
+    if (m && m->arr.size() == 5) {
+      if (const json::Value *p = m->arr[4].get_array("content"))
+        for (const auto &x : p->arr) parts += (parts.empty() ? "" : ",") + (x.get_string("type") ? *x.get_string("type") : std::string("?"));
+      if (const std::string *t = m->arr[2].get_string("content")) note = *t;
+    }
+    expect(messages_roles(c) == "user,assistant,tool,tool,user" && parts == "image_url,text" && note.find("image") != std::string::npos,
+           "messages: a tool_result's image follows the tool turns in a user turn, the tool turn says so (" + messages_roles(c) + " / " + parts + " / " + note +
+               " " + err + ")");
+  }
+  {  // tool search (defer_loading) is refused at once: Claude Code then sends every tool up front
+    const json::Value d = messages_chat_of("{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"tools\":[{\"name\":\"Read\",\"input_schema\":{\"type\":\"object\"}},"
+                                           "{\"name\":\"Later\",\"defer_loading\":true,\"input_schema\":{\"type\":\"object\"}}]}",
+                                           false, err);
+    expect(d.is_null() && err.find("tool search") != std::string::npos, "messages: a deferred tool is refused, naming tool search (" + err + ")");
+  }
 }
 
 void test_messages(const std::string &tokdir) {
