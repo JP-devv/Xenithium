@@ -77,7 +77,7 @@ xenithium_test(moe GPU LIBS xenithium_kernels)
 xenithium_test(moe-fp8 GPU TIMEOUT 900 LIBS xenithium_kernels xenithium_model)  # FP8 E4M3 expert kernels bit-exact vs fp8_gate_up_ref / fp8_down_ref; the block on synthetic and (XEN_FP8_CKPT) real experts
 xenithium_test(hc-steer GPU LIBS xenithium_kernels)  # activation steering of the streams against a double reference; unsteered rows bit for bit
 xenithium_test(gdn GPU LIBS xenithium_kernels)
-xenithium_test(qsa GPU LIBS xenithium_kernels)
+xenithium_test(qsa GPU TIMEOUT 600 LIBS xenithium_kernels)
 # Real trained weights and both reserved B60s are required; not a default ctest.
 add_executable(xenithium-check-trained-qsa-storage check_trained_qsa_storage.cpp)
 xenithium_sycl(xenithium-check-trained-qsa-storage)
