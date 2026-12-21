@@ -47,7 +47,8 @@ constexpr Choice kLmHeadChoices[] = {{"auto", "auto (int4-rescore if the dir has
     {"int4-rescore", "int4 scores + int8 rescore of the top tiles (two-stage)"}};
 constexpr Choice kLmHeadTilesChoices[] = {{"8"}, {"16"}, {"32"}};
 constexpr Choice kQsaPrefillChoices[] = {{"auto", "auto (xmx where it is built)"}, {"simd", "bf16 (widened KV)"}, {"xmx", "integer XMX on the KV codes"}};
-constexpr Choice kQsaPrefillRowsChoices[] = {{"auto", "auto (256 on xmx, 64 on simd)"}, {"64"}, {"256"}, {"1024"}, {"4096"}};
+constexpr Choice kQsaPrefillRowsChoices[] = {
+    {"auto", "auto (256 on xmx, 2048 on xmx split by tokens, 64 on simd)"}, {"64"}, {"256"}, {"1024"}, {"2048"}, {"4096"}};
 constexpr std::string_view kQsaPrefillRowsWords[] = {"auto"};
 
 constexpr Choice kPfWire16Choices[] = {{"", "auto (half on five cards, bf16 below)"}, {"half", "half (IEEE half, 11 significant bits)"},
@@ -511,7 +512,8 @@ constexpr Setting kEntries[] = {
      .needs = {Capability::qsa_prompt}, .unsupported = Unsupported::refused, .moves_memory = true, .hidden = true,
      .brief = "qwen38: how many prompt rows one launch of the prompt's attention covers, a multiple of 64. More rows per launch start fewer kernels.\n"
          "\n"
-         "`auto`  256 on `xmx` (its kernel needs many rows to fill the card), 64 on `simd`\n"
+         "`auto`  256 on `xmx` (its kernel needs many rows to fill the card), 2,048 on `xmx` with `XEN_KV_SPLIT` tokens (one kv head "
+         "per card: four and five cards), 64 on `simd`\n"
          "`64`  one launch per 64 rows\n"
          "\n"
          "Gives (more): + prompt reading speed.\n"

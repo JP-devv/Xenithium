@@ -107,11 +107,15 @@ kernels::QsaShape qsa_shape_of(const serve::Options &o, const Config &c, kernels
 // the load where the kernel is not built. Rows auto: xmx launches kQsaPfXmxAutoRows rows at once (its work-groups are
 // one per row and kv head: 64 rows leave the card mostly idle; measured on Flash-Next, two cards, attention per 32K
 // prompt 1,030 ms at 64 rows, 377 at 256, 379 at 4,096; four cards split by tokens 908 / 425 / 284), simd keeps one
-// batch (its tiles fill the card at 64 rows: 996 ms, 972 at 1,024).
+// batch (its tiles fill the card at 64 rows: 996 ms, 972 at 1,024). With the KV split by tokens a card holds one kv
+// head, so a launch has a quarter as many work-groups as a row count suggests: there auto takes
+// kQsaPfXmxSplitAutoRows (five cards, 8K chunks, int8-v4, the bench's 32K-128K prompts: 13.7K tokens/s at 256 rows,
+// 14.0K at 1,024, 14.1-14.2K at 2,048 and at 4,096; 2,048 rows cost 0.14% of the KV pool against 256, 4,096 twice that).
 constexpr int kQsaPfXmxAutoRows = 256;
+constexpr int kQsaPfXmxSplitAutoRows = 2048;
 void qsa_prefill_options(const serve::Options &o, const Config &c, ModelOptions &mo) {
+  const kernels::QsaShape s = qsa_shape_of(o, c, mo.kv, mo.kv_split);
   if (o.qsa_prefill == "xmx" || o.qsa_prefill == "auto") {
-    const kernels::QsaShape s = qsa_shape_of(o, c, mo.kv, mo.kv_split);
     const bool fits = kernels::qsa_pf_xmx_fits(s);
     if (!fits && o.qsa_prefill == "xmx")
       throw serve::OptionError(backend_rule(BackendRule::qsa_prefill_xmx),
@@ -123,13 +127,15 @@ void qsa_prefill_options(const serve::Options &o, const Config &c, ModelOptions 
   }
   constexpr int B = kernels::kQsaRowsBatch;
   if (o.qsa_prefill_rows == serve::kQsaPrefillRowsAuto) {
-    mo.qsa_prefill_rows = mo.qsa_prefill == kernels::QsaPrefillAttn::xmx ? kQsaPfXmxAutoRows : B;
+    const bool xmx = mo.qsa_prefill == kernels::QsaPrefillAttn::xmx;
+    mo.qsa_prefill_rows = !xmx ? B : s.kv_ways() > 1 ? kQsaPfXmxSplitAutoRows : kQsaPfXmxAutoRows;
     return;
   }
   if (o.qsa_prefill_rows < B || o.qsa_prefill_rows % B)
     throw serve::OptionError(backend_rule(BackendRule::qsa_prefill_rows),
                              "--qsa-prefill-rows " + std::to_string(o.qsa_prefill_rows) + ": auto or a multiple of " + std::to_string(B) +
-                             " rows (auto: " + std::to_string(kQsaPfXmxAutoRows) + " on xmx, " + std::to_string(B) + " on simd)");
+                             " rows (auto: " + std::to_string(kQsaPfXmxAutoRows) + " on xmx, " + std::to_string(kQsaPfXmxSplitAutoRows) +
+                             " on xmx with --kv-split tokens, " + std::to_string(B) + " on simd)");
   mo.qsa_prefill_rows = o.qsa_prefill_rows;
 }
 

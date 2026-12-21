@@ -80,7 +80,8 @@ struct Options {
   std::string prefill_dense = "w8a8-row";  // qwen38
   // qwen38: auto | simd | xmx, the prompt attention's kernel (ModelOptions::qsa_prefill; auto = xmx where it is built:
   // int8 / int8-v4 KV at 6, 8 or 12 q heads per kv head on a card, or the split by tokens at one kv head and its 12),
-  // and its rows per launch (kQsaPrefillRowsAuto = 256 on xmx, 64 on simd; else a multiple of 64)
+  // and its rows per launch (kQsaPrefillRowsAuto = 256 on xmx, 2,048 on xmx with the KV split by tokens, 64 on simd;
+  // else a multiple of 64)
   std::string qsa_prefill = "auto";
   int qsa_prefill_rows = kQsaPrefillRowsAuto;
   int prefill_cold_stage = 128;  // qwen38
