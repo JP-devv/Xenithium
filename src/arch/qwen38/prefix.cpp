@@ -133,9 +133,24 @@ void *Model::cap_piece(int c, int kind, int layer) const {
       off += ring;
     }
     if (kind == 5 && mtp_) return base + off + K.ple_st.slot_elems * 2;
+    if (kind == 6 && dflash_ && c < dflash_->cards()) return base + off + K.ple_st.slot_elems * 2 + (mtp_ ? ring : 0);
   }
   if (kind == 4) return base + off;
   throw std::logic_error("qwen38 model: no such capture piece");
+}
+
+// The DFlash drafter's context rings of `slot` (cap_piece kind 6, snap_pieces' last) into the capture, on each of its
+// cards' queues. pf_finish runs it between the two parts of the call's context pass, the rows below the captured
+// position and the rest: the rings then hold what a call ending at the position leaves.
+void Model::cap_dflash_rings(int slot) {
+  for (int c = 0; c < dflash_->cards(); ++c) {
+    auto &q = fab_.compute(c);
+    char *dst = static_cast<char *>(cap_piece(c, 6, -1));
+    for (const auto &[dev, n] : dflash_->ring_pieces(c, slot)) {
+      k::copy_by_kernel(q, dst, dev, n);
+      dst += n;
+    }
+  }
 }
 
 int Model::snap_take() {

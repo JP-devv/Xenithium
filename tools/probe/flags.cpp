@@ -48,12 +48,13 @@ bool g_pf_ab_prof = false;  // --pf-ab-prof 0|1: model35 --pf-ab: one profiled p
 bool g_snap_prepin = false;  // --snap-prepin 0|1: prefix35: every snapshot id pinned through the adapter's idle work first
 std::string g_lp_ab;  // --lp-ab "name:key=v....": the --ppl section once per case, one load
 int g_mtp_from = 0;  // --mtp-from N: with --dflash, the MTP layer too, drafting for N+ sequences (0 = DFlash alone)
-int g_tp = 2;  // --tp 1|2|4: model35 on one card (TP1, device 0: pick it with ZE_AFFINITY_MASK) or two (TP2)
+int g_tp = 2;  // --tp 1|2|4|5: model35 on one card (TP1, device 0: pick it with ZE_AFFINITY_MASK) or two (TP2); qwen38 also 4 / 5
 std::vector<size_t> tp_devices(const char *tool, bool four) {
   if (g_tp == 1) return {0};
   if (g_tp == 2) return {0, 1};
   if (g_tp == 4 && four) return {0, 1, 2, 3};
-  throw std::runtime_error(std::string(tool) + ": --tp 1 or 2" + (four ? " or 4" : ""));
+  if (g_tp == 5 && four) return {0, 1, 2, 3, 4};  // qwen38's five cards (attention on cards 0-3)
+  throw std::runtime_error(std::string(tool) + ": --tp 1 or 2" + (four ? ", 4 or 5" : ""));
 }
 std::string g_dec_attn = "exact";  // --dec-attn exact|fast|int8|int8-fast: gqa35's decode attention numerics
 int g_attn_select = 0;  // --attn-select N: model35 with page selection at N pages (--spec then audits the key bounds

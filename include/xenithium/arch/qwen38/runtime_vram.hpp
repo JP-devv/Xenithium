@@ -69,7 +69,8 @@ inline constexpr size_t kMoeCpuStateBytes = 4096;
 // This card count runs prompt calls by owner rows (Model::pf_owner_cards): four or five cards, or two with
 // ModelOptions::prefill_owner_rows_tp2.
 [[nodiscard]] bool prefill_owner_rows(const ModelOptions &opt, int cards);
-// The prefix cache snapshots from inside a prefill call (Model::snap_inside: a capture buffer per card). XEN_SNAP_INSIDE=0: off.
+// The prefix cache snapshots from inside a prefill call (Model::snap_inside: a capture buffer per card), with either
+// drafter or none. XEN_SNAP_INSIDE=0: off.
 [[nodiscard]] bool snap_inside_on(const ModelOptions &opt, int cards);
 // XEN_C4_ROUTE (on unless 0), five cards: the fifth card routes first (Model: it stages its MLP mixers and router in L2
 // while the four others attend, and sends the router's logits). Its copies of those weights load through L2.
@@ -157,8 +158,8 @@ struct DecodeBytes {
 struct PrefillBytes {
   // The rows the prompt's mailbox rows wires (attention, MoE) hold: a chunk's sums go by the split (copies) from
   // kPfSplitMinRows rows, so the wires carry only a short chunk's sums and the drafter's prompt pass (its last slice);
-  // every row with calibration, DFlash (its context pass lends the wire) or XEN_PF_ROWS_WIRE_FULL (tools/probe's
-  // drafter picks trace). Five cards' wires take 2.5x four's regions: 0.8 GiB a card at 4096 rows.
+  // every row with calibration or XEN_PF_ROWS_WIRE_FULL (tools/probe's drafter picks trace; the DFlash drafter's
+  // context pass sums on its own wire). Five cards' wires take 2.5x four's regions: 0.8 GiB a card at 4096 rows.
   static constexpr int kWireRowsShort = 128;
   int wire_rows = 0;
   static constexpr int kStateBuffers = 2;   // res and lora, double-buffered
@@ -227,12 +228,14 @@ struct GdnOwnerBytes {
 };
 [[nodiscard]] GdnOwnerBytes gdn_owner_bytes(const ModelDims &d);
 
-// The DFlash drafter's prompt context pass on a card: its fp32 rows of a chunk, hidden wide (part) and k | v wide
-// (ykv: 2 x the drafter's kv heads per card x its head dim). Each allocated floored to kPageFloorBytes.
+// The DFlash drafter's prompt context pass on a card: its fp32 rows, hidden wide (part) and k | v wide (ykv: 2 x the
+// drafter's kv heads per card x its head dim), of the chunk's last rows it computes (DFlash::prefill_ctx: at most its
+// ring, dflash_ring_rows of its window). drafter_cards: the cards it runs on (DFlashOptions::cards). Each allocated
+// floored to kPageFloorBytes.
 struct DFlashRowBytes {
   size_t part{}, ykv{};
 };
-[[nodiscard]] DFlashRowBytes dflash_row_bytes(const Config &cfg, const ModelOptions &opt, int cards, int kv_heads, int head_dim);
+[[nodiscard]] DFlashRowBytes dflash_row_bytes(const Config &cfg, const ModelOptions &opt, int drafter_cards, int kv_heads, int head_dim, int window);
 // The prefix cache's fork page pairs on a card (ModelOptions::snap_gib), floored to kPageFloorBytes.
 [[nodiscard]] size_t fork_pages_bytes(const ModelDims &d);
 

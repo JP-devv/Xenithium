@@ -149,7 +149,8 @@ inline constexpr int kPfGraphRecordAt = 2;
 inline constexpr int kPfGraphsMax = 32;
 inline constexpr int kPfGraphSeenMax = 4096;  // shapes counted but not recorded yet (the count restarts past it)
 // A decode step's rows by owner (model.cpp, "a decode step's rows by owner"): at four cards, steps of at least this
-// many rows run each row's residual mixers on one card. Below it every card runs every row.
+// many rows run each row's residual mixers on one card. Below it every card runs every row. At five cards with the
+// 16-bit decode sums a step goes by owner only past the one-hop sum's rows (Model::dec_owner_min_).
 inline constexpr int kDecOwnerMinRows = 6;
 // The step bound (tokens) from which a step by owner selects the QSA indexer's blocks by owner rows.
 inline constexpr int kDecSelOwnerFrom = 8192;
@@ -307,7 +308,7 @@ struct ModelOptions {
   // before the placement: ~65 KB per row per card).
   int prefill_chunk = 512;
   // Prefill attention at the 8-tile tiling (server --qsa-prefill): simd, or xmx (integer XMX: int8-v4 KV at 8 q heads
-  // per kv head; not the same bits as simd). qsa_prefill_rows (--qsa-prefill-rows): rows per attention launch, a
+  // per kv head, or int8 / int8-v4 KV split by tokens; not the same bits as simd). qsa_prefill_rows (--qsa-prefill-rows): rows per attention launch, a
   // multiple of kernels::kQsaRowsBatch up to the chunk (the same bits at any value); the partials (and xmx's q codes)
   // for that many rows are allocated before the KV pool.
   kernels::QsaPrefillAttn qsa_prefill = kernels::QsaPrefillAttn::simd;
@@ -503,9 +504,10 @@ struct StepProfile {
 // The rows a decode buffer holds at a widest step of step_rows (Model::buf_rows): at least the 64-row shape's, which
 // the narrower steps' kernels may read up to.
 [[nodiscard]] constexpr int step_buffer_rows(int step_rows) { return std::max(step_rows, kernels::kStepRows64); }
-// The DFlash drafter's options a load with these model options builds it with (its context: the features of the
-// target's step rows). The memory plan counts the drafter with the same options.
-[[nodiscard]] arch::DFlashOptions dflash_options_of(const ModelOptions &opt);
+// The DFlash drafter's options a load with these model options on `cards` cards builds it with (its context: the
+// features of the target's step rows; it runs on the attention cards: four of TP5's five). The memory plan counts the
+// drafter with the same options.
+[[nodiscard]] arch::DFlashOptions dflash_options_of(const ModelOptions &opt, int cards);
 // A dense store plan a load with these options reads, and how many matrices the options switched from int8.
 struct DensePlan {
   std::vector<model::DenseSpec> specs;
@@ -1058,7 +1060,7 @@ class Model {
   static constexpr bool seg_key_replay(int key) { return (key & 8) != 0; }
   void submit_step(int rows, int seg_key, int bound);
   // A decode step's rows by owner (model.cpp, "a decode step's rows by owner")
-  bool dec_by_owner(int rows) const { return nc_ >= kAttnCardsMax && rows >= kDecOwnerMinRows; }
+  bool dec_by_owner(int rows) const { return nc_ >= kAttnCardsMax && rows >= dec_owner_min_; }
   void dec_owner_init();  // the owner sums' and the shared buffers' mailboxes (four cards)
   struct DecMixer;        // one mixer of a step on one card: the block it combines, its weights, its output
   kernels::HcEvents dec_mixer(int c, int rows, const DecMixer &m);  // .up = the card's last launch of it
@@ -1146,6 +1148,7 @@ class Model {
   // default): pf_par() when the call runs no diagnostic that reads the cards' order on the host.
   std::unique_ptr<util::CardPool> pf_pool_;
   bool pf_par() const;
+  void pf_lane_feature(int lane, int layer, int c);  // a drafter feature's columns of the lane's rows on card c
   template <class F>
   void pf_each(F &&fn);  // fn(c) for every card: on the pool, else in order
   struct PfLaneShareHost {  // a lane's share as the host sets it up (pf_lane_share_prep), then each card's launches
@@ -1421,8 +1424,10 @@ class Model {
     kernels::PleContext ple;
   };
   Capture capt_;
-  // a piece of card c's capture: kind 0 = a GDN layer's S, 1 / 2 = its window 0 / 1, 3 = a QSA layer's ring, 4 = the PLE ring, 5 = the drafter's ring
+  // a piece of card c's capture: kind 0 = a GDN layer's S, 1 / 2 = its window 0 / 1, 3 = a QSA layer's ring, 4 = the PLE ring,
+  // 5 = the MTP layer's ring, 6 = the start of the DFlash drafter's rings
   void *cap_piece(int c, int kind, int layer) const;
+  void cap_dflash_rings(int slot);  // the DFlash drafter's rings of the slot into the capture (prefix.cpp)
   int32_t *fork_pages_[kMaxCards] = {};
   std::vector<std::pair<void *, size_t>> snap_pieces(int c, int slot) const;  // the slot's state buffers on card c
   void snap_copy(int slot, SnapRec &r, bool save);
@@ -1528,9 +1533,13 @@ class Model {
   int dec_pf_ = 0;
   int dec_pf_head_mb_ = 3;
   uint32_t dec_pf_items_ = 32;  // XEN_DEC_PF_ITEMS
-  // XEN_C4_ROUTE (TP5): a 4-row-shape step's router logits travel from the fifth card to the attention cards
-  // (kernels::MoeScratch::lg_put / lg_take); lg_inbox_: each attention card's logits inbox, 2 x 4 x lg_n_ words
+  // XEN_C4_ROUTE (TP5): the router logits of a step of up to 5 rows (the 4- and 8-row shapes, not by owner) travel from
+  // the fifth card to the attention cards (kernels::MoeScratch::lg_put / lg_take); lg_inbox_: each attention card's
+  // logits inbox, 2 x kMoeLogitsRows x lg_n_ words
   bool c4_route_ = false;
+  // The rows from which a decode step goes by owner (dec_by_owner): kDecOwnerMinRows, or at five cards with the 16-bit
+  // decode sums one past kernels::penta_one_rows() (dec_owner_init)
+  int dec_owner_min_ = kDecOwnerMinRows;
   uint32_t *lg_inbox_[4] = {};
   int lg_n_ = 0;
   uint64_t *dec_stamps_[kMaxCards] = {};

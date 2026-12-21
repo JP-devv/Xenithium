@@ -125,6 +125,7 @@ int cmd_dflash38(const std::string &model, const std::string &dflash, const std:
   mo.prefill_wire_bf16 = g_q38_pf_wire_bf16;
   apply_q38_flags(mo);
   mo.moe_dn_ksplit = g_q38_moe_dn_ks;
+  mo.moe_gu_ksplit = g_moe_gu_ks;  // --moe-gu-ks N (0 = the kernel default)
   mo.kv_pool_tokens = g_kv_pool;
   mo.kv_lend = g_kv_lend, mo.kv_lend_keep = g_kv_lend_keep;
   mo.context = std::max<int64_t>(context, static_cast<int64_t>(longest) + generate + 64);
@@ -135,6 +136,7 @@ int cmd_dflash38(const std::string &model, const std::string &dflash, const std:
   if (g_dflash_bytes > 0) mo.dflash_dense_bytes = g_dflash_bytes;
   if (g_dflash_defer >= 0) mo.dflash_ctx_defer = g_dflash_defer;
   if (g_dflash_cut >= 0) mo.dflash_conf_cut = g_dflash_cut;
+  mo.dflash_profile = g_dflash_prof;  // --dflash-prof 1: the pass's stage wall times (every stage waited, no pass graphs)
   mo.dflash_tree = g_dflash_tree, mo.dflash_tree_cut = g_dflash_tree_cut;
   mo.dflash_tree_seqs = g_dflash_tree_seqs;
   if (g_dflash_tree_temp > 0) mo.dflash_tree_temp = g_dflash_tree_temp;
@@ -310,6 +312,15 @@ int cmd_dflash38(const std::string &model, const std::string &dflash, const std:
   // spec timing; steady state = without them
   std::printf("dflash: %lld step graphs recorded during the speculative runs (%.1f ms); spec without them %.2f ms per token (%.1f tok/s)\n",
               static_cast<long long>(rec_n), rec_ms, (spec_all - rec_ms) / toks_all, 1e3 * toks_all / (spec_all - rec_ms));
+  if (m.dflash() && g_dflash_prof && m.dflash()->stage_passes() > 0) {  // where a drafter pass goes
+    const auto *df = m.dflash();
+    double all = 0;
+    for (int i = 0; i < xenithium::arch::DFlash::kStages; ++i) all += df->stage_ms()[i];
+    std::printf("dflash-prof: %d passes, %.3f ms per pass (every stage waited)\n", df->stage_passes(), all / df->stage_passes());
+    for (int i = 0; i < xenithium::arch::DFlash::kStages; ++i)
+      std::printf("  %-28s %8.3f ms per pass (%4.1f %%)\n", xenithium::arch::DFlash::stage_names()[i], df->stage_ms()[i] / df->stage_passes(),
+                  100 * df->stage_ms()[i] / std::max(all, 1e-9));
+  }
   if (g_dflash_tree > 0)
     std::printf("dflash: trees (--dflash-tree %d): %lld of %lld verify steps verified a tree, %lld kept a branch (a path off the tree's leading chain)\n",
                 g_dflash_tree, static_cast<long long>(trees_all), static_cast<long long>(steps_all), static_cast<long long>(branch_all));

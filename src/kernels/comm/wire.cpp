@@ -743,8 +743,9 @@ sycl::event reduce_rows_wire(sycl::queue &q, int m, int n, const float *part, co
   if (cols == 128) return reduce_rows<true, false, 128, QUAD>(q, m, n, part, w, p, out);
   return reduce_rows<true, false, kCols, QUAD>(q, m, n, part, w, p, out);
 }
-// The 1-5-row five-card sum of 16-bit operands in one hop (mail::penta_one_sum): reduce<true, false, COLS, true>'s launch
-// (its grid, its prefetch rows, its slots) with that sum. Its own kernel: the tree's kernels stay as they are.
+// The 1-8-row five-card sum of 16-bit operands in one hop (mail::penta_one_sum): reduce<true, false, COLS, true>'s launch
+// (its grid, its prefetch rows, its slots) with that sum, in 64- or 128-column items. Its own kernel: the tree's kernels
+// stay as they are.
 template <int COLS>
 class PairReduceOneK;
 template <int COLS>
@@ -772,8 +773,9 @@ template <bool QUAD>
 sycl::event reduce_wire(sycl::queue &q, int rows, int n, const float *part, const PairWire &w, int p, bf16 *out) {
   const int cols = pair_cols(rows, n, w.bf16);
   if constexpr (QUAD) {
-    if (!w.bf16 && w.half16 && cols <= 128 && mail::penta_one_on(w.quad, rows))
-      return cols == 128 ? reduce_one<128>(q, rows, n, part, w, p, out) : reduce_one<kCols>(q, rows, n, part, w, p, out);
+    // in 128-column items where the tree's are wider (from 6 rows: 256; pair_cols' widths divide n)
+    if (!w.bf16 && w.half16 && mail::penta_one_on(w.quad, rows))
+      return cols >= 128 ? reduce_one<128>(q, rows, n, part, w, p, out) : reduce_one<kCols>(q, rows, n, part, w, p, out);
   }
   if (w.bf16) {
     if (cols == 512) return reduce<true, true, 512, QUAD>(q, rows, n, part, w, p, out);
@@ -806,6 +808,8 @@ sycl::event pair_reduce_rows(sycl::queue &q, int m, int n, const float *part, co
 
 size_t pair_wire_words(int n_max, int cards) { return 2ull * kM * static_cast<size_t>(n_max) * wire_hops(cards); }
 sycl::event pair_wire_init(sycl::queue &q, int n_max, uint32_t *inbox, int cards) { return q.fill(inbox, kPairMailEmpty, pair_wire_words(n_max, cards)); }
+
+int penta_one_rows() { return mail::penta_one_rows(); }
 
 int pair_cols(int rows, int n, bool bf16) {
   if (rows <= 2) return kCols;  // 64 columns (128 B bf16, 256 B fp32)

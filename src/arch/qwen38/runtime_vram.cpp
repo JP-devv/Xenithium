@@ -63,13 +63,20 @@ ModelVram card_vram(const Config &cfg, const ModelOptions &opt, const ModelDims 
   }
   if (!opt.dflash_dir.empty() && !opt.calib) {
     const DFlashConfig dc = DFlashConfig::load(opt.dflash_dir);
-    const DFlashRowBytes r = dflash_row_bytes(cfg, opt, d.cards, dc.kv_heads, dc.head_dim);
+    const DFlashRowBytes r = dflash_row_bytes(cfg, opt, attn_cards(d.cards), dc.kv_heads, dc.head_dim, dc.window);
     v.scratch_bytes += page(r.part) + page(r.ykv);
   }
   if (opt.snap_gib > 0 && !opt.calib) {
+    // one snapshot's pieces (Model::snap_pieces): the MTP layer's ring and the DFlash drafter's rings (on its cards) too
+    size_t one = dec.snapshot_bytes() + (mtp ? dec.qsa_ring_slot : 0);
+    if (!opt.dflash_dir.empty() && card < attn_cards(d.cards)) {
+      const DFlashConfig dc = DFlashConfig::load(opt.dflash_dir);
+      one += static_cast<size_t>(dc.layers) * kKvVectors * static_cast<size_t>(dflash_ring_rows(dc.window, step_capacity(opt))) *
+             static_cast<size_t>(dc.kv_heads / attn_cards(d.cards)) * static_cast<size_t>(dc.head_dim) * 2;
+    }
     v.state_bytes += page(fork_pages_bytes(d));
-    v.scratch_bytes += page(dec.snapshot_bytes() + (mtp ? dec.qsa_ring_slot : 0));  // the MTP layer's ring is a piece too
-    if (snap_inside_on(opt, d.cards)) v.scratch_bytes += page(dec.snapshot_bytes() + (mtp ? dec.qsa_ring_slot : 0));  // the in-call capture
+    v.scratch_bytes += page(one);                                      // the staging buffer
+    if (snap_inside_on(opt, d.cards)) v.scratch_bytes += page(one);  // the in-call capture
   }
   return v;
 }
@@ -110,7 +117,7 @@ kernels::MoeShape model_moe_shape(const Config &cfg, const ModelOptions &opt, in
 bool prefill_owner_rows(const ModelOptions &opt, int cards) { return cards >= kAttnCardsMax || (cards == 2 && opt.prefill_owner_rows_tp2); }
 bool c4_route_env(int cards) { return cards == kAttnCardsMax + 1 && util::env_int_or("XEN_C4_ROUTE", 1) != 0; }
 bool snap_inside_on(const ModelOptions &opt, int cards) {
-  return opt.snap_gib > 0 && !opt.calib && opt.gdn_scan && opt.dflash_dir.empty() && prefill_owner_rows(opt, cards) && util::env_int_or("XEN_SNAP_INSIDE", 1) != 0;
+  return opt.snap_gib > 0 && !opt.calib && opt.gdn_scan && prefill_owner_rows(opt, cards) && util::env_int_or("XEN_SNAP_INSIDE", 1) != 0;
 }
 
 bool pf_gdn_owner_on(const Config &cfg, const ModelOptions &opt, int cards) {
@@ -268,7 +275,8 @@ PrefillBytes prefill_bytes(const Config &cfg, const ModelOptions &opt, const Mod
   const int R = d.prefill_rows;
   PrefillBytes z;
   z.rows = R;
-  z.wire_rows = opt.calib || !opt.dflash_dir.empty() || util::env_flag("XEN_PF_ROWS_WIRE_FULL") ? R : std::min(R, PrefillBytes::kWireRowsShort);
+  // (the DFlash drafter sums its prompt context on its own many-row wire: DFlash::prefill_ctx without a lent wire)
+  z.wire_rows = opt.calib || util::env_flag("XEN_PF_ROWS_WIRE_FULL") ? R : std::min(R, PrefillBytes::kWireRowsShort);
   z.res = rows * W * 2;
   z.lora = rows * static_cast<size_t>(d.lora_ld) * 4;
   z.act = rows * H * 2;
@@ -278,8 +286,9 @@ PrefillBytes prefill_bytes(const Config &cfg, const ModelOptions &opt, const Mod
   z.lane_words = (rows / kPfSliceRows + 1 + kPfLanesMax) * k::kSegRec * 4;  // (a lane's last slice may be short)
   // The HC scratch holds the rows of one launch: a mixer pass (kHcRowsPass), or a card's own rows of a lane when the
   // mixer's first launch makes the block's sum (one part: at most the call's rows / cards). The drafter's prompt pass
-  // over every row runs in passes when the call is longer (mtp_prefill_rows). Calibration and DFlash read whole chunks.
-  const bool hc_full = opt.calib || !opt.dflash_dir.empty() || util::env_flag("XEN_PF_HC_FULL");
+  // over every row runs in passes when the call is longer (mtp_prefill_rows). Calibration reads whole chunks, and DFlash
+  // off the prompt's rows by owner (one or two cards: the mixers run over every row).
+  const bool hc_full = opt.calib || (!opt.dflash_dir.empty() && !prefill_owner_rows(opt, d.cards)) || util::env_flag("XEN_PF_HC_FULL");
   const size_t cards_n = static_cast<size_t>(std::max(1, d.cards));
   const size_t hc_rows = hc_full ? rows : std::min(rows, std::max<size_t>(k::kHcRowsPass, (rows + cards_n - 1) / cards_n));
   z.hc_rows = static_cast<int>(hc_rows);
@@ -448,8 +457,9 @@ size_t GdnOwnerBytes::card_bytes() const { return x_q + x_s + x_ab + static_cast
 
 // ---- the side buffers --------------------------------------------------------------------------------------------
 
-DFlashRowBytes dflash_row_bytes(const Config &cfg, const ModelOptions &opt, int cards, int kv_heads, int head_dim) {
-  const size_t R = static_cast<size_t>(opt.prefill_chunk), kv_n = kKvVectors * static_cast<size_t>(kv_heads / cards) * static_cast<size_t>(head_dim);
+DFlashRowBytes dflash_row_bytes(const Config &cfg, const ModelOptions &opt, int drafter_cards, int kv_heads, int head_dim, int window) {
+  const size_t R = static_cast<size_t>(std::min(opt.prefill_chunk, dflash_ring_rows(window, step_capacity(opt))));
+  const size_t kv_n = kKvVectors * static_cast<size_t>(kv_heads / drafter_cards) * static_cast<size_t>(head_dim);
   return DFlashRowBytes{.part = R * static_cast<size_t>(cfg.hidden) * 4, .ykv = R * kv_n * 4};
 }
 

@@ -217,7 +217,7 @@ constexpr Setting kEntries[] = {
          "at the cut and reading the prompt's last rows in a call of their own. Empty or `1`: on; `0`: off.\n"
          "\n"
          "Gives: + time to first token: one prompt call less when the cut falls 64-127 rows before the prompt's end.\n"
-         "Needs: the prefix cache, prompt calls by owner rows (four or five cards), no block drafter.\n"
+         "Needs: the prefix cache, prompt calls by owner rows (four or five cards). With the DFlash drafter its context pass splits at the cut.\n"
          "Output: identical (a cache hit answers as the miss did)."},
     {.key = "XEN_PF_OWNER_MIN", .label = "Prompt calls by owner rows from", .group = Group::prompt, .kind = Kind::integer, .bounds = {.lo = 0, .empty_ok = true}, .names = kPfOwnerMinNames,
      .unit = "rows", .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,

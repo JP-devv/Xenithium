@@ -338,11 +338,14 @@ inline bool owner_sum(esimd::simd<float, N> &acc, const OwnerBoxes &b, int r, in
   return true;
 }
 
-// ---- the five-card sum of 16-bit operands in one hop (decode steps of 1-5 rows) --------------------------------------
-// The rows up to which a five-card sum of 16-bit operands (PairWire::half16) runs in one hop (XEN_PENTA1_ROWS, at
-// most 5: the tree's 64 / 128-column items; 0 = never, the three-hop tree).
+// ---- the five-card sum of 16-bit operands in one hop (decode steps of 1-8 rows) --------------------------------------
+// The rows up to which a five-card sum of 16-bit operands (PairWire::half16) runs in one hop (XEN_PENTA1_ROWS, default
+// and most kPentaOneRowsMax: the 8-row shape, one stream's DFlash verify; 0 = never, the three-hop tree). From 6 rows
+// it replaces a step by owner (Model::dec_owner_min_): one hop of every module's sum costs less than the owner sums
+// and the two mixer shares a layer.
+inline constexpr int kPentaOneRowsMax = 8;
 inline int penta_one_rows() {
-  static const int v = std::clamp(util::env_int_or("XEN_PENTA1_ROWS", 5), 0, 5);
+  static const int v = std::clamp(util::env_int_or("XEN_PENTA1_ROWS", kPentaOneRowsMax), 0, kPentaOneRowsMax);
   return v;
 }
 inline bool penta_one_on(const WireQuad &qd, int rows) { return qd.cards == kCardsMax && rows >= 1 && rows <= penta_one_rows(); }
@@ -381,7 +384,7 @@ inline OnePeers one_peers(const WireQuad &qd) {
 template <int N>
 inline esimd::simd<float, N> penta_one_sum(esimd::simd<float, N> v, OnePeers p, size_t at, size_t hop_words, uint32_t empty, uint64_t wait_cycles,
                                            uint32_t *error, uint32_t zero) SYCL_ESIMD_FUNCTION {
-  static_assert(N <= 128 && N % 2 == 0, "the one-hop sum's items are the 1-5-row tree's");
+  static_assert(N <= 128 && N % 2 == 0, "the one-hop sum's items: 64 or 128 columns");
   esimd::simd<sycl::half, N> hv = to_half<N>(v);
   if (p.send) {
     const esimd::simd<uint32_t, N / 2> mine = hv.template bit_cast_view<uint32_t>().read();

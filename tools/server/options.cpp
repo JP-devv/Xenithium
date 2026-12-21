@@ -135,6 +135,12 @@ void apply_environment(const st::Resolved &r, char **argv) {
   setenv(kSettingsApplied.data(), "1", 1);
   std::fprintf(stderr, "server: starting again with the settings files' environment (%s)\n", changed.c_str());
   std::fflush(stderr);
+  // By the binary's own path first: a process started from "/proc/self/exe" is named "exe", and the guards that look for
+  // a running server by its name (scripts/start-server.sh, scripts/test.sh) would miss it. The link itself is the
+  // fallback (a binary replaced since the start reads "... (deleted)").
+  std::error_code ec;
+  const std::filesystem::path self = std::filesystem::read_symlink("/proc/self/exe", ec);
+  if (!ec && !self.empty()) execv(self.c_str(), argv);
   execv("/proc/self/exe", argv);
   std::fprintf(stderr, "server: could not start again (%s); the environment switches stay unset\n", std::strerror(errno));
 }

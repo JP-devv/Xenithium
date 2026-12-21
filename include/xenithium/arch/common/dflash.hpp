@@ -111,6 +111,10 @@ struct DFlashOptions {
   // convolution projections, the selector and DSpine's bridge are small). Drafts only: the verify stays exact.
   int dense_bytes = 1;
   int threads = 16;
+  // The cards the drafter runs on: the fabric's first `cards` (1, 2 or 4; 0 = every card of the fabric). qwen38 TP5 puts
+  // it on the four attention cards: the fifth card has no part in its passes, and its accessors below (capture,
+  // step_features, ring_pieces, ...) take no work for a card past them.
+  int cards = 0;
   int vocab = 0;        // the draft vocabulary (MtpOptions::vocab): 0 = the target's lm_head
   bool head_w4 = false; // the draft vocabulary's rows from the target's int4 lm_head.qweight
   int slots = 1;
@@ -121,6 +125,10 @@ struct DFlashOptions {
   // to this many per slot; settle() runs them as one many-row context pass (prefill_ctx's kernels) before anything reads
   // the slot's ring (a drafting pass, a snapshot, a prefill). 0 = every pass runs.
   int ctx_defer = 64;
+  // prefill_ctx's sums on the drafter's own many-row wire (its caller lends none: qwen38, whose prompt wire is the
+  // target's, five cards wide at TP5): the wire then holds kCtxRows rows, not only ctx_defer's. Off: the caller lends
+  // its rows wire (qwen35), and the wire holds the deferred context's rows only (none with ctx_defer 0).
+  bool ctx_wire = false;
   // A pass returns a segment's drafts while the product of their confidences (each one's softmax probability among its
   // block row's top-16 logits) stays >= this; the verify then carries fewer rows when the drafter is unsure (exact
   // either way: the verify accepts only the target's own picks). Single-sequence passes only. 0 = every draft.
@@ -167,6 +175,7 @@ struct DFlashVram {
   double slot_bytes = 0;      // each slot's: the layers' KV rings and the deferred context rows
   double capacity_bytes = 0;  // the rope tables over the target's tokens per slot
   double prompt_bytes = 0;    // the feature rows of one prompt chunk
+  double wire_bytes = 0;      // the many-row mailbox wire (two or four cards): the deferred context's flush, prefill_ctx's own sums
   size_t snap_ring_bytes = 0; // one slot's context rings (ring_slot_bytes): what a prefix-cache snapshot copies
 };
 
@@ -190,13 +199,16 @@ class DFlash {
   // j of target decoder layer l (-1: not a feature layer)
   int feature_of(int layer) const;
   int feat_cols() const { return fcols_; }  // per card: global columns [c F, (c + 1) F) of [5 hidden]
-  // Card c's columns of feature j from res bf16 [rows][hidden] into dst [rows][feat_cols()] (submits on q).
+  // Card c's columns of feature j from res bf16 [rows][hidden] into dst [rows][feat_cols()] (submits on q; a card past
+  // cards(): nothing).
   void capture(int c, sycl::queue &q, int j, const bf16 *res, int rows, bf16 *dst) const;
   // The same from a residual of `streams` hyper-connection streams ([rows][streams][hidden], arch qwen38): the feature
   // is the streams' mean (the checkpoint's training capture).
   void capture_mean(int c, sycl::queue &q, int j, const bf16 *res, int streams, int rows, bf16 *dst) const;
-  bf16 *step_features(int c) const { return cards_[static_cast<size_t>(c)].feat_step; }     // [kRows][F]: the last verify's rows
-  bf16 *prefill_features(int c) const { return cards_[static_cast<size_t>(c)].feat_pf; }    // [prefill_rows][F]: the chunk's rows
+  // (a card past cards(): null)
+  bf16 *step_features(int c) const { return c < cards() ? cards_[static_cast<size_t>(c)].feat_step : nullptr; }  // [kRows][F]: the last verify's rows
+  bf16 *prefill_features(int c) const { return c < cards() ? cards_[static_cast<size_t>(c)].feat_pf : nullptr; }  // [prefill_rows][F]: the chunk's rows
+  int cards() const { return static_cast<int>(cards_.size()); }  // the cards it runs on (DFlashOptions::cards)
   // A verify of unequal segments leaves step_features in its row order; save_step_features(rows) copies them aside once,
   // stage_step_features(map, n) then writes saved row map[i] to row i (i < n <= kRows) for the next pass (submitted on
   // the cards' queues, before the pass).
@@ -245,8 +257,14 @@ class DFlash {
   // selector's candidates of score x inv_t + util::gumbel(key, pos + j, token), the noise of the target's draw at that
   // output position (core::Sampler::draft_noise); inv_t 0 = the argmax pick (greedy requests, bit for bit).
   void set_noise(int slot, uint64_t key, uint64_t pos, float inv_t);
-  // A prefill chunk's m rows at pos0 .. pos0 + m - 1 of the slot into the context, from prefill_features. The caller lends
-  // its chunk buffers: t / tn bf16 [m][hidden], part fp32 [m][hidden], ykv fp32 [m][>= 2 hkv x 128], the rows wire + parity.
+  // A prefill chunk's m rows at pos0 .. pos0 + m - 1 of the slot into the context, from prefill_features. Only the last
+  // ring_tokens() of them are computed: a row's K / V go to ring row pos % ring_tokens(), so an earlier row of the chunk at
+  // the same ring row is overwritten by this call (and is never read: a pass reads the window before its block). The
+  // caller lends its chunk buffers: t / tn bf16 [rows][hidden], part fp32 [rows][hidden], ykv fp32 [rows][>= 2 hkv x 128]
+  // (rows = min(m, ring_tokens())), and either its rows wire + parity or none: wire null = the sum runs on the drafter's
+  // own many-row wire, as many rows at a time as it holds (kCtxRows with DFlashOptions::ctx_wire; its parity its own),
+  // so the caller's wire need not hold a chunk's rows.
+  static constexpr int kCtxRows = 512;
   struct Lend {
     bf16 *t = nullptr, *tn = nullptr;
     float *part = nullptr, *ykv = nullptr;
@@ -273,7 +291,7 @@ class DFlash {
     for (double &x : stage_ms_) x = 0;
     stage_passes_ = 0;
   }
-  size_t card_bytes(int c) const;  // weights + rings + scratch on card c
+  size_t card_bytes(int c) const;  // weights + rings + scratch on card c (0 past cards())
   uint32_t wire_error();
   // The pass's two-card sums on the bf16 wire (kernels::PairWire::bf16: bf16 partials summed in fp32, half the bytes);
   // false = fp32 partials, the default. Drafts only: the verify stays exact. An arch whose decode sums take the bf16
@@ -291,7 +309,8 @@ class DFlash {
   std::vector<uint16_t> read_ring(int c, int layer, int slot, bool v);
   int ring_tokens() const { return ring_; }
   // For the prefix cache: one slot's context rings (every layer's K and V) on card c as one byte range: ring_slot_bytes;
-  // ring_copy submits the copies of the slot's rings into host (save) or back from it (restore) on q.
+  // ring_copy submits the copies of the slot's rings into host (save) or back from it (restore) on q. A card past
+  // cards() holds none (0 bytes, no pieces, no copies).
   size_t ring_slot_bytes(int c) const;
   // The slot's ring buffers on card c, every layer's K then V (qwen38's snapshots gather pieces).
   std::vector<std::pair<void *, size_t>> ring_pieces(int c, int slot) const;

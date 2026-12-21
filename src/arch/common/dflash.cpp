@@ -169,6 +169,9 @@ size_t ring_slot_bytes_of(int layers, int ring_rows, int kv_heads_per_card) {
 // int8 rows' fp32 scales.
 size_t bridge_bytes(int n, int kk, bool i8) { return k::dense_packed_elems(n, kk) * (i8 ? 1 : 2) + (i8 ? static_cast<size_t>(n) * 4 : 0); }
 
+// The many-row wire's rows (DFlashOptions::ctx_wire): the deferred context's, and kCtxRows for prefill_ctx's own sums.
+int ctx_wire_rows(const DFlashOptions &opt) { return std::max(opt.ctx_defer, opt.ctx_wire ? DFlash::kCtxRows : 0); }
+
 // DSpine's vocabulary tables on card 0 cover the draft head's candidates: the draft vocabulary's rows, else all.
 int64_t dspine_table_rows(int sub_k, int64_t vocab) { return sub_k > 0 ? sub_k + 128 : vocab; }
 
@@ -200,17 +203,19 @@ DFlashVram DFlash::vram(const std::string &dir, const std::string &target_dir, c
   v.slot_bytes = static_cast<double>(v.snap_ring_bytes) + (opt.ctx_defer > 0 ? opt.ctx_defer * fcols * 2 : 0.0);
   v.capacity_bytes = static_cast<double>(rope_bytes(capacity));
   v.prompt_bytes = static_cast<double>(opt.prefill_rows) * fcols * 2;
+  if (const int wr = ctx_wire_rows(opt); cards > 1 && wr > 0) v.wire_bytes = static_cast<double>(k::pair_rows_wire_words(wr, cfg.hidden, cards) * 4);
   return v;
 }
 
 DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_dir, const DFlashTarget &tcfg, int64_t capacity, const DFlashOptions &opt)
     : fab_(fab), dir_(dir), cfg_(DFlashConfig::load(dir, max_block_of(opt))), tgt_(tcfg), opt_(opt) {
-  const int C = static_cast<int>(fab.size());
+  const int C = opt.cards > 0 ? opt.cards : static_cast<int>(fab.size());
   if (C != 1 && C != 2 && C != 4) throw std::runtime_error("dflash: runs on one card (TP1), two (TP2) or four (TP4)");
+  if (static_cast<size_t>(C) > fab.size()) throw std::invalid_argument("dflash: more cards than the fabric's");
   if (opt.slots < 1 || opt.slots > k::kMaxSegs) throw std::invalid_argument("dflash: slots 1..64");
   if (opt.tree_noise == DFlashOptions::TreeNoise::always && cfg_.kind != DFlashConfig::Kind::dspine)
     throw std::invalid_argument("dflash: tree noise (--drafter-tree-noise on) scores DSpine trees; " + dir + " is a DFlash 2 drafter");
-  if ((!tcfg.gather && static_cast<int>(tcfg.embed.size()) != C) || (opt.vocab == 0 && static_cast<int>(tcfg.lm.size()) != C))
+  if ((!tcfg.gather && static_cast<int>(tcfg.embed.size()) < C) || (opt.vocab == 0 && static_cast<int>(tcfg.lm.size()) != C))
     throw std::invalid_argument("dflash: the target's embedding table (or gather) and lm_head rows per card");
   if (!cfg_.fits_target(tcfg.hidden, tcfg.layers) || cfg_.vocab != tcfg.vocab)
     throw std::runtime_error("dflash: the drafter's hidden / vocabulary / target layers do not match the target");
@@ -227,7 +232,7 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
   const int step_rows = opt.rows > 0 ? opt.rows : kRows;
   ring_ = dflash_ring_rows(cfg_.window, step_rows);
   const model::Checkpoint ck = model::Checkpoint::open(dir);
-  dense_ = std::make_unique<load::DenseStore>(fab);
+  dense_ = std::make_unique<load::DenseStore>(fab, C);
   dense_->load(ck, dflash_dense_plan(ck, cfg_, opt.dense_bytes), opt.threads);
   if (opt.vocab > 0) {  // the draft vocabulary: ids [0, K) + 128 rows at the first eos rounded down to 64 (MtpOptions::vocab)
     if (opt.vocab % 32 || tcfg.eos.empty()) throw std::invalid_argument("dflash: draft vocabulary K a multiple of 32, and an eos id");
@@ -237,7 +242,7 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
     sub_k_ = opt.vocab;
     sub_s0_ = static_cast<int>(s0);
     const model::Checkpoint tck = model::Checkpoint::open(target_dir);
-    head_store_ = std::make_unique<load::DenseStore>(fab);
+    head_store_ = std::make_unique<load::DenseStore>(fab, C);
     head_store_->load(tck, {dflash_head_spec(tck, opt.vocab, s0, opt.head_w4, opt.dense_bytes)}, opt.threads);
     head_n_ = (sub_k_ + 128) / C;
   }
@@ -366,7 +371,7 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
     cd.tw.step = static_cast<int32_t *>(dev(64));
     q.memset(cd.tw.step, 0, 64);
     cd.tw.error = cd.wire.error + 1;  // its own word (wire_error: bit 0 the sums, bit 1 the top-k merge)
-    if (opt.ctx_defer > 0) {  // the deferred context's rows, scratch and many-row wire
+    if (opt.ctx_defer > 0) {  // the deferred context's rows and scratch
       const size_t B = static_cast<size_t>(opt.ctx_defer);
       cd.backlog = static_cast<bf16 *>(dev(NS * B * fcols_ * 2));
       q.memset(cd.backlog, 0, NS * B * fcols_ * 2);
@@ -375,13 +380,15 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
       cd.fl_part = static_cast<float *>(dev(B * H * 4));
       cd.fl_ykv = static_cast<float *>(dev(B * kvn * 4));
       cd.fl_rec = static_cast<int32_t *>(dev(NS * k::kSegRec * 4));
-      if (C > 1) {
-        cd.fl_wire.rows_max = opt.ctx_defer;
-        cd.fl_wire.n_max = H;
-        cd.fl_wire.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::pair_rows_wire_words(opt.ctx_defer, H, C) * 4));
-        cd.mem.push_back(cd.fl_wire.inbox);
-        cd.fl_wire.error = cd.wire.error;
-      }
+    }
+    // the many-row wire: the deferred context's flush and, with ctx_wire, the prompt context's sums (prefill_ctx)
+    if (const int wr = ctx_wire_rows(opt); C > 1 && wr > 0) {
+      cd.fl_wire.rows_max = wr;
+      cd.fl_wire.n_max = H;
+      cd.fl_wire.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::pair_rows_wire_words(wr, H, C) * 4));
+      cd.mem.push_back(cd.fl_wire.inbox);
+      bytes_[static_cast<size_t>(c)] += k::pair_rows_wire_words(wr, H, C) * 4;
+      cd.fl_wire.error = cd.wire.error;
     }
     if (c == 0 && !ds) {
       for (const char *nm : {"candidate_selector.predecessor_codebook", "candidate_selector.successor_codebook"}) {
@@ -414,7 +421,7 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
     k::pair_wire_init(fab.compute(static_cast<size_t>(c)), H, cd.wire.inbox).wait();
     if (cd.fl_wire.inbox) {
       cd.fl_wire.peer_inbox = cards_[static_cast<size_t>(1 - c)].fl_wire.inbox;
-      k::pair_rows_wire_init(fab.compute(static_cast<size_t>(c)), opt.ctx_defer, H, cd.fl_wire.inbox).wait();
+      k::pair_rows_wire_init(fab.compute(static_cast<size_t>(c)), cd.fl_wire.rows_max, H, cd.fl_wire.inbox).wait();
     }
   }
   if (C == 4) {  // the four-card sums (recursive doubling, every inbox by the host), the top-k in two hops
@@ -430,7 +437,7 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
       if (cd.fl_wire.inbox) {
         cd.fl_wire.quad = rq;
         cd.fl_wire.quad.card = c;
-        k::pair_rows_wire_init(fab.compute(static_cast<size_t>(c)), opt.ctx_defer, H, cd.fl_wire.inbox, C).wait();
+        k::pair_rows_wire_init(fab.compute(static_cast<size_t>(c)), cd.fl_wire.rows_max, H, cd.fl_wire.inbox, C).wait();
       }
     }
     // The pass's sums of kOwnerSumRows rows and more (submit): an owner sum and a share by copies. One use each for the
@@ -684,6 +691,7 @@ DFlash::~DFlash() {
 }
 
 size_t DFlash::card_bytes(int c) const {
+  if (c < 0 || c >= cards()) return 0;
   size_t b = bytes_[static_cast<size_t>(c)];
   for (const auto &kv : dense_->stats().card_bytes[static_cast<size_t>(c)]) b += kv.second;
   if (head_store_)
@@ -698,12 +706,14 @@ int DFlash::feature_of(int layer) const {
 }
 
 void DFlash::capture(int c, sycl::queue &q, int j, const bf16 *res, int rows, bf16 *dst) const {
+  if (c >= cards()) return;
   const int H = cfg_.hidden;
   const int lo = std::max(j * H, c * fcols_), hi = std::min((j + 1) * H, (c + 1) * fcols_);
   if (hi > lo) k::df_copy_cols(q, rows, res, H, lo - j * H, dst, fcols_, lo - c * fcols_, hi - lo);
 }
 
 void DFlash::capture_mean(int c, sycl::queue &q, int j, const bf16 *res, int streams, int rows, bf16 *dst) const {
+  if (c >= cards()) return;
   const int H = cfg_.hidden;
   const int lo = std::max(j * H, c * fcols_), hi = std::min((j + 1) * H, (c + 1) * fcols_);
   if (hi > lo) k::df_mean_cols(q, rows, res, streams, H, lo - j * H, dst, fcols_, lo - c * fcols_, hi - lo);
@@ -1038,16 +1048,25 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
 }
 
 void DFlash::prefill_ctx(int m, int64_t pos0, int slot, const std::vector<Lend> &lend, int parity, int row0) {
-  if (m < 1 || row0 < 0 || row0 + m > opt_.prefill_rows || pos0 < 0 || pos0 + m > cap_ || slot < 0 || slot >= opt_.slots)
+  if (m < 1 || row0 < 0 || row0 + m > opt_.prefill_rows || pos0 < 0 || pos0 + m > cap_ || slot < 0 || slot >= opt_.slots ||
+      static_cast<int>(lend.size()) < cards())
     throw std::invalid_argument("dflash: prefill rows");
   settle(slot, pos0);  // the slot's deferred rows below the chunk first
+  // the chunk's last ring_ rows only (see the declaration): the rows before them land in ring rows these overwrite
+  if (m > ring_) {
+    const int skip = m - ring_;
+    row0 += skip;
+    pos0 += skip;
+    m = ring_;
+  }
   const int H = cfg_.hidden;
   const float eps = static_cast<float>(cfg_.eps);
+  const size_t C = cards_.size();
   // Stage-major over the cards: every card's fc and sum are queued before any card's later work. A sum waits on the
   // device for the peer card's partial, so a host wait after card 0's sum but before card 1's fc (pf_dense's oneDNN
   // route checks a new shape with a read-back and frees a scratch: both wait for the queue) would stall card 0 until the
   // sum's bounded wait gives up and leave a wrong context sum.
-  for (size_t c = 0; c < cards_.size(); ++c) {
+  for (size_t c = 0; c < C; ++c) {
     Card &cd = cards_[c];
     auto &q = fab_.compute(c);
     // the record from kernel arguments: no pinned words a later chunk could rewrite before the copy runs (the 27B waits
@@ -1055,8 +1074,21 @@ void DFlash::prefill_ctx(int m, int64_t pos0, int slot, const std::vector<Lend> 
     k::df_rec_set(q, cd.pf_rec, pos0, slot);
     k::pf_dense(q, m, cd.fc, cd.feat_pf + static_cast<size_t>(row0) * fcols_, fcols_, k::PfOut{lend[c].part, nullptr, H});
   }
-  for (size_t c = 0; c < cards_.size(); ++c) k::pair_reduce_rows(fab_.compute(c), m, H, lend[c].part, lend[c].wire, parity, lend[c].t);
-  for (size_t c = 0; c < cards_.size(); ++c) {
+  const bool own = C > 1 && !lend[0].wire;  // the drafter's own many-row wire, as many rows a sum as it holds
+  if (own) {
+    const int step = cards_[0].fl_wire.rows_max;
+    if (!cards_[0].fl_wire.inbox || step < 1) throw std::invalid_argument("dflash: prefill_ctx without a wire needs DFlashOptions::ctx_wire (or ctx_defer)");
+    for (int r0 = 0; r0 < m; r0 += step) {
+      const int mb = std::min(step, m - r0);
+      const int par = fl_par_;
+      fl_par_ ^= 1;
+      for (size_t c = 0; c < C; ++c)
+        k::pair_reduce_rows(fab_.compute(c), mb, H, lend[c].part + static_cast<size_t>(r0) * H, &cards_[c].fl_wire, par, lend[c].t + static_cast<size_t>(r0) * H);
+    }
+  } else {
+    for (size_t c = 0; c < C; ++c) k::pair_reduce_rows(fab_.compute(c), m, H, lend[c].part, lend[c].wire, parity, lend[c].t);
+  }
+  for (size_t c = 0; c < C; ++c) {
     Card &cd = cards_[c];
     const Lend &b = lend[c];
     auto &q = fab_.compute(c);
@@ -1226,18 +1258,21 @@ std::vector<float> DFlash::read_hp(int rows) {
 }
 
 size_t DFlash::ring_slot_bytes(int c) const {
+  if (c < 0 || c >= cards()) return 0;
   return ring_slot_bytes_of(static_cast<int>(cards_[static_cast<size_t>(c)].layers.size()), ring_, hkv_);
 }
 
 std::vector<std::pair<void *, size_t>> DFlash::ring_pieces(int c, int slot) const {
   const size_t n = static_cast<size_t>(ring_) * hkv_ * k::kDfDim;
   std::vector<std::pair<void *, size_t>> v;
+  if (c < 0 || c >= cards()) return v;
   for (const auto &ly : cards_[static_cast<size_t>(c)].layers)
     for (bf16 *r : {ly.ring.k, ly.ring.v}) v.push_back({r + static_cast<size_t>(slot) * n, n * 2});
   return v;
 }
 
 void DFlash::ring_copy(int c, sycl::queue &q, int slot, void *host, bool save) const {
+  if (c < 0 || c >= cards()) return;
   const size_t n = static_cast<size_t>(ring_) * hkv_ * k::kDfDim;  // elements of one slot's ring of one layer
   auto *h = static_cast<bf16 *>(host);
   for (const auto &ly : cards_[static_cast<size_t>(c)].layers)

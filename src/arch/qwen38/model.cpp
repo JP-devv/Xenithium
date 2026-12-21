@@ -121,8 +121,9 @@ int64_t slot_capacity(const ModelOptions &opt) { return std::max<int64_t>(64, (o
 
 int step_capacity(const ModelOptions &opt) { return opt.step_rows_cap > 0 ? opt.step_rows_cap : k::kStepRows32; }
 
-arch::DFlashOptions dflash_options_of(const ModelOptions &opt) {
+arch::DFlashOptions dflash_options_of(const ModelOptions &opt, int cards) {
   arch::DFlashOptions dop;
+  dop.cards = attn_cards(cards);  // TP5: the four attention cards (the fifth holds no part of the drafter)
   dop.dense_bytes = opt.dflash_dense_bytes;
   dop.threads = opt.threads;
   dop.vocab = opt.mtp_vocab;
@@ -131,6 +132,7 @@ arch::DFlashOptions dflash_options_of(const ModelOptions &opt) {
   dop.prefill_rows = opt.prefill_chunk;
   dop.profile = opt.dflash_profile;
   dop.ctx_defer = opt.dflash_ctx_defer;
+  dop.ctx_wire = true;  // the prompt's context pass lends no wire (Model::prefill: the target's is five cards wide at TP5)
   dop.conf_cut = opt.dflash_conf_cut;
   dop.tree = opt.dflash_tree, dop.tree_cut = opt.dflash_tree_cut;
   dop.tree_seqs = std::max(1, opt.dflash_tree_seqs), dop.tree_temp = opt.dflash_tree_temp, dop.tree_noise = opt.dflash_tree_noise;
@@ -252,8 +254,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   cfg_ = Config::parse(mc);
   if (const auto why = experts_option_conflict(cfg_, opt, nc_)) throw std::invalid_argument("qwen38 model: " + *why);
   if (nc_ == 5) {  // what the five-card layout does not run (attention on four cards, experts on five)
-    const char *no = !opt.dflash_dir.empty()                    ? "the DFlash drafter (five cards draft with MTP)"
-                     : !opt.steering.empty()                    ? "steering"
+    const char *no = !opt.steering.empty()                      ? "steering"
                      : opt.moe_cpu.mode != "off"                ? "the MoE CPU path (--moe-cpu off)"
                      : opt.calib                                ? "calibration"
                      : opt.kv_split != k::QsaKvSplit::tokens    ? "the KV split by heads (--kv-split tokens)"
@@ -674,7 +675,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         if (opt.qsa_prefill == k::QsaPrefillAttn::xmx) {
           if (!k::qsa_pf_xmx_fits(qsh))
             throw std::invalid_argument("qwen38 model: the xmx prefill attention takes int8-v4 KV at " + std::to_string(k::kQsaPfXmxGroup) +
-                                        " q heads per kv head on a card without the split by tokens (" + std::to_string(qsh.lgrp()) + " here)");
+                                        " q heads per kv head on a card without the split by tokens (" + std::to_string(qsh.lgrp()) +
+                                        " here), or int8 / int8-v4 KV in the split by tokens");
           r.prefill_attn = k::QsaPrefillAttn::xmx;
           r.xmx_qcodes = static_cast<uint8_t *>(dev(pz.qsa_xmx_qcodes));
         }
@@ -818,10 +820,14 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     // layer (its pass 1 writes KV over the verify's rows before the accept)
     if (opt.dflash_tree < 0 || opt.dflash_tree > 7) throw std::invalid_argument("qwen38 model: dflash_tree 0..7 (nodes of the drafter's 8-row block)");
     if (opt.dflash_tree > 0 && !opt.mtp_dir.empty()) throw std::invalid_argument("qwen38 model: DFlash draft trees beside the MTP layer (drafters: one with trees)");
-    const arch::DFlashOptions dop = dflash_options_of(opt);
+    const arch::DFlashOptions dop = dflash_options_of(opt, nc_);
+    // TP5: the drafter on the four attention cards; its head is its own draft-vocabulary rows over those four (the
+    // target's lm_head rows are split five ways)
+    if (dop.cards != nc_ && dop.vocab <= 0)
+      throw std::invalid_argument("qwen38 model: the DFlash drafter on five cards drafts from its own draft vocabulary (XEN_DRAFT_VOCAB, e.g. 98432)");
     arch::DFlashTarget tg;  // the target's sizes, its pinned embedding table, its int8 lm_head rows per card
     tg.hidden = cfg_.hidden, tg.layers = L, tg.vocab = cfg_.vocab, tg.eos = cfg_.eos;
-    for (int c = 0; c < nc_; ++c) {
+    for (int c = 0; c < dop.cards; ++c) {
       arch::LmMat lm;
       lm.d = head_->lm_weights(c);
       lm.n = lm.d.n, lm.k = lm.d.k;
@@ -840,8 +846,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       df_feat_at_[static_cast<size_t>(at)] = j;
     }
     const auto &dc = dflash_->config();
-    const DFlashRowBytes rz = dflash_row_bytes(cfg_, opt, nc_, dc.kv_heads, dc.head_dim);
-    for (int c = 0; c < nc_; ++c) {  // the prefill context pass's fp32 rows (its bf16 rows and wire are the chunk's)
+    const DFlashRowBytes rz = dflash_row_bytes(cfg_, opt, dop.cards, dc.kv_heads, dc.head_dim, dc.window);
+    for (int c = 0; c < dop.cards; ++c) {  // the prefill context pass's fp32 rows (its bf16 rows are the chunk's; its wire its own)
       Card &K = *cards_[static_cast<size_t>(c)];
       df_part_[c] = static_cast<float *>(fab.alloc(c, floored(rz.part, kPageFloorBytes)));
       df_ykv_[c] = static_cast<float *>(fab.alloc(c, floored(rz.ykv, kPageFloorBytes)));
@@ -1090,7 +1096,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   dec_pf_head_mb_ = util::env_int_or("XEN_DEC_PF_HEAD_MB", 3);
   dec_pf_items_ = static_cast<uint32_t>(util::env_int_or("XEN_DEC_PF_ITEMS", 32));  // (128: the sums slower)
   // XEN_C4_ROUTE: the fifth card routes first (it stages its MLP mixer and router in L2 while the four others attend)
-  // and sends the router's logits; the attention cards take them in place of their router GEMM (4-row-shape steps)
+  // and sends the router's logits; the attention cards take them in place of their router GEMM (steps of the 4- and
+  // 8-row shapes: one stream's MTP or DFlash verify, two streams' MTP)
   c4_route_ = nc_ == k::kCardsMax && na_ == nc_ - 1 && na_ == 4 && c4_route_env(nc_) && !ms_.shape_of(0).a8 && !cpu_on_;
   if (c4_route_) {
     lg_n_ = ms_.w[0][0].router.n;
@@ -1101,7 +1108,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       fab_.compute(c).fill(inbox, k::kMoeMailEmpty, words).wait();
       lg_inbox_[c] = inbox;
     }
-    std::fprintf(stderr, "decode: the fifth card routes first and sends the router's logits (XEN_C4_ROUTE; steps of up to %d rows)\n", k::kMoeLogitsRows);
+    std::fprintf(stderr, "decode: the fifth card routes first and sends the router's logits (XEN_C4_ROUTE; steps of up to %d rows)\n",
+                 std::min(k::kMoeLogitsRows, dec_owner_min_ - 1));
   }
   if (nc_ >= k::kWireCardsMax && util::env_int_or("XEN_PF_THREADS", 1) != 0) pf_pool_ = std::make_unique<util::CardPool>(nc_);
   if (dsprof_)
@@ -1920,9 +1928,9 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
 }
 
 // ---- a decode step's rows by owner -----------------------------------------------------------------------------------
-// The residual mixers are the same work on every card. Below kDecOwnerMinRows rows (or on fewer than four cards) each
-// card runs both mixers of every layer on every row of the step, and every module's sum goes to every card. From
-// kDecOwnerMinRows rows at four cards a row belongs to one card (kernels::owner_rows): only the owner keeps the row's
+// The residual mixers are the same work on every card. Below kDecOwnerMinRows rows (or on fewer than four cards; at five
+// cards with the 16-bit decode sums, up to the one-hop sum's 8 rows: dec_owner_min_) each card runs both mixers of every
+// layer on every row of the step, and every module's sum goes to every card. From there a row belongs to one card (kernels::owner_rows): only the owner keeps the row's
 // residual streams and injection logits current and runs its mixers (dec_mixer). A mixer's output is the next module's
 // input on every card, so the owner shares it (kernels::owner_share); a module's sum is read by the owner's next mixer
 // only, so the partials go to the owner in one hop (the owner sum: Card::own's wires). Every card needs every row's
@@ -1987,6 +1995,9 @@ void Model::dec_owner_init() {
     auto share = [&](const k::OwnerMail &mail) { return k::OwnerShare{on_card(mail), K.pw.error, K.pw.wait_cycles}; };
     // XEN_DEC_WIRE16 (default on), five cards: the decode sums' 16-bit operands (kernels' PairWire::half16), on every wire alike
     K.pw.half16 = K.mw.half16 = nc_ > na_ && util::env_int_or("XEN_DEC_WIRE16", 1) != 0;
+    // and with them the one-hop sum's steps (6-8 rows: one stream's DFlash verify) are not by owner: an 8-row verify
+    // 0.3 ms faster (two mixer shares a layer cost more than the one-hop sums take over the owner sums), the same bits
+    if (K.pw.half16 && nc_ == k::kCardsMax) dec_owner_min_ = std::max(kDecOwnerMinRows, k::penta_one_rows() + 1);
     K.own.pw = K.pw;
     K.own.pw.owner = on_card(attn_sum);
     K.own.mw = K.mw;
@@ -2220,7 +2231,7 @@ void Model::submit_step(int rows, int seg_key, int bound) {
       }
       // XEN_C4_ROUTE: the fifth card's attention-sum launch waits for most of the attention: it stages the layer's MLP
       // mixer (down, up) and router in its L2 there (the steps whose loads go through L2: 1-8 rows, kernels::DenseL2)
-      if (c4_route_ && c >= na_ && rows <= 2 * k::kMoeLogitsRows && pair_wire && !pair_wire->copy.on()) {
+      if (c4_route_ && c >= na_ && rows <= k::kMoeLogitsRows && pair_wire && !pair_wire->copy.on()) {
         pw_pf = *pair_wire;
         pw_pf.pf = k::L2Pf{};
         pw_pf.pf.items = dec_pf_items_;
@@ -2290,7 +2301,9 @@ void Model::submit_step(int rows, int seg_key, int bound) {
           sc.pf.add(nx.w, std::min<size_t>(nx.bytes(), static_cast<size_t>(dec_pf_head_mb_) << 20));
         }
       }
-      if (c4_route_ && rows <= k::kMoeLogitsRows && !by_owner) {  // the fifth card's logits to the attention cards
+      // the fifth card's logits to the attention cards. Not in a step by owner: there every card waits for the same
+      // owner share of the MLP mixer before its router, so the fifth card has no head start to give
+      if (c4_route_ && rows <= k::kMoeLogitsRows && !by_owner) {
         const size_t par = static_cast<size_t>(moe_parity_ & 1) * k::kMoeLogitsRows * static_cast<size_t>(lg_n_);
         if (c >= na_)
           for (int d = 0; d < na_; ++d) sc.lg_put[d] = lg_inbox_[d] + par;
@@ -2707,8 +2720,9 @@ void Model::dec_finish() {
   if (dp_.steps >= 512) {  // a server prints its totals every 512 replayed steps (the probe resets per pass, before this)
     const DecProfile d = dec_profile();
     const int cl = nc_ > 2 ? nc_ - 1 : 1;  // the last card (TP5: the fifth, which runs no attention)
-    std::string line = "decode stamps (512 replayed steps, ms per step, card 0 / 1 / " + std::to_string(cl) + "):";
     char b[128];
+    std::snprintf(b, sizeof b, "%.3f", d.ghz);
+    std::string line = "decode stamps (512 replayed steps, GPU clock " + std::string(b) + " GHz, ms per step, card 0 / 1 / " + std::to_string(cl) + "):";
     for (int p = 0; p < StepProfile::kParts; ++p) {
       std::snprintf(b, sizeof b, " %s %.3f / %.3f / %.3f;", StepProfile::name(p), d.ms[0][p] / d.steps, d.ms[1][p] / d.steps, d.ms[cl][p] / d.steps);
       line += b;

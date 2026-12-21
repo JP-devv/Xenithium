@@ -101,8 +101,8 @@ void qsa_prefill_options(const serve::Options &o, const Config &c, ModelOptions 
   if (!kernels::qsa_pf_xmx_fits(s))
     throw serve::OptionError(backend_rule(BackendRule::qsa_prefill_xmx),
                              "--qsa-prefill xmx: the integer-XMX prompt attention is built for --kv int8-v4 at " + std::to_string(kernels::kQsaPfXmxGroup) +
-                             " q heads per kv head on a card without --kv-split tokens, and for --kv int8 with --kv-split tokens on four or five cards (12 q heads "
-                             "per kv head); here --kv " + o.kv + (mo.kv_split == kernels::QsaKvSplit::tokens ? " --kv-split tokens" : "") + ", " + std::to_string(s.lgrp()) +
+                             " q heads per kv head on a card without --kv-split tokens, and for --kv int8 or int8-v4 with --kv-split tokens on four or five cards (12 q "
+                             "heads per kv head); here --kv " + o.kv + (mo.kv_split == kernels::QsaKvSplit::tokens ? " --kv-split tokens" : "") + ", " + std::to_string(s.lgrp()) +
                              " q heads per kv head on a card at --tp " + std::to_string(o.tp) + ": take simd");
   mo.qsa_prefill = kernels::QsaPrefillAttn::xmx;
 }
@@ -278,10 +278,12 @@ memory::Demand demand(const serve::Options &o, const model::ModelConfig &cfg, st
     runtime_gib += kMtpUnsized.gib(split);
   }
   if (!mo.dflash_dir.empty()) {  // the DFlash drafter as its load builds it (no KV pages in the pool)
-    const arch::DFlashVram dv = arch::DFlash::vram(mo.dflash_dir, o.model_dir, c.eos, cards, slot_capacity(mo), dflash_options_of(mo));
+    // (on its cards: TP5's four attention cards; the plan's per-card figures take the fullest of them)
+    const arch::DFlashOptions dop = dflash_options_of(mo, cards);
+    const arch::DFlashVram dv = arch::DFlash::vram(mo.dflash_dir, o.model_dir, c.eos, dop.cards, slot_capacity(mo), dop);
     weights_gib += dv.weights_bytes / G;
     state_gib += (dv.slot_bytes * o.slots + dv.capacity_bytes) / G;
-    runtime_gib += dv.prompt_bytes / G + kDFlashUnsized.gib(split);
+    runtime_gib += (dv.prompt_bytes + dv.wire_bytes) / G + kDFlashUnsized.gib(split);
     // the prefix cache's snapshot stage holds one slot's drafter rings too (Model::snap_bytes; model_vram counts the
     // target's pieces)
     if (mo.snap_gib > 0) runtime_gib += static_cast<double>(dv.snap_ring_bytes) / G;

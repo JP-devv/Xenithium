@@ -332,6 +332,7 @@ struct Model::PfRun {
   std::vector<sycl::event> snap_ple_ev;
   int snap_ple_rows = 0;
   bool snap_mtp = false;
+  bool snap_df = false;  // the DFlash drafter's rings at the position (pf_finish splits its context pass there)
   std::vector<kernels::HcState> cs;  // the chunk's HC state per card
   int start_cur[kMaxCards] = {}, start_lcur[kMaxCards] = {};
   int l = 0;                   // the next layer

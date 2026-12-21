@@ -1690,7 +1690,7 @@ size_t qsa_part_floats(const QsaShape &s, int rows) { return static_cast<size_t>
 size_t qsa_part_floats_tiles(const QsaShape &s, int rows, int tpw) {
   return static_cast<size_t>(rows) * s.hkv() * qsa_part_slots(tpw) * s.attn_grp() * kPartStride;
 }
-bool qsa_pf_xmx_split_fits(const QsaShape &s) { return s.kv == QsaKv::i8 && s.kv_ways() == 2 && s.hkv() == 1 && s.attn_grp() == 12; }
+bool qsa_pf_xmx_split_fits(const QsaShape &s) { return qsa_kv_scaled(s.kv) && s.kv_ways() == 2 && s.hkv() == 1 && s.attn_grp() == 12; }
 bool qsa_pf_xmx_fits(const QsaShape &s) {
   return (s.kv == QsaKv::i8v4 && s.lgrp() == kQsaPfXmxGroup && s.kv_ways() == 1) || qsa_pf_xmx_split_fits(s);
 }
@@ -1938,7 +1938,7 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   const int tpw = pf_tiles();
   const bool split = s.kv_ways() > 1, whole = split && tpw != 1;
   if (rs.prefill_attn == QsaPrefillAttn::xmx && (!qsa_pf_xmx_fits(s) || !rs.xmx_qcodes))
-    throw std::invalid_argument("qsa_rows: the xmx prefill attention takes int8-v4 KV at 8 q heads per kv head without the split by tokens (this card: " +
+    throw std::invalid_argument("qsa_rows: the xmx prefill attention takes int8-v4 KV at 8 q heads per kv head, or int8 / int8-v4 KV in the split by tokens (this card: " +
                                 std::to_string(s.lgrp()) + " q heads per kv head, " + std::to_string(s.kv_ways()) + " KV ways) and its q codes' buffer");
   // the integer-XMX form (qsa_pf_xmx.cpp) at the prefill's tiling: a work-group per row ends the row itself
   const bool xmx = rs.prefill_attn == QsaPrefillAttn::xmx && tpw != 1;
@@ -1975,7 +1975,7 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
     QsaScratch u = batch_of(0);  // the call's rows of q / sel / sel_n
     u.pend = rs.pend, u.pair = rs.pair, u.pair_parity = rs.pair_parity;
     if (xmx)  // the integer-XMX form of the split (qsa_pf_xmx.cpp): the same states to the pair
-      e.attn = traced(QsaStage::attention, qsa_attn_pf_xmx_split(q, m, s.kv_side(), c, all.rec, all.stride, all.seg_rows, u.q, u.sel, u.sel_n, u.pend,
+      e.attn = traced(QsaStage::attention, qsa_attn_pf_xmx_split(q, m, s.kv_side(), s.kv, c, all.rec, all.stride, all.seg_rows, u.q, u.sel, u.sel_n, u.pend,
                                                                  u.pair, u.pair_parity));
     else
       e.attn = traced(QsaStage::attention, attn_kv(q, s, m, c, all, u, kQsaSplitPfTiles));

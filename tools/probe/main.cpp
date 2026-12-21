@@ -100,6 +100,7 @@
 #include "xenithium/rt/card.hpp"
 #include "xenithium/model/bulk_read.hpp"
 #include "xenithium/kernels/gemm/dense.hpp"
+#include "xenithium/kernels/linear_attention/gdn.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
 #include "xenithium/kernels/pack.hpp"
@@ -424,6 +425,236 @@ int cmd_dense(const Options &o) {
     std::printf("%-30s %7d %6d | %9.2f %9.1f %8.2f | %9.2f %9.1f %8.2f\n", s.what, s.n, s.k, res[0][0], res[0][1], res[0][2], res[1][0],
                 res[1][1], res[1][2]);
   }
+  return 0;
+}
+
+// dense-ks: one int8 matrix (--n N --k K, default qwen38's HC down: 336 x 10,240) through dense_gemm at each row count of
+// --rows (1-8) and each k split (the auto split, 4, 8, 16, 32), its 1-8-row loads past L2 (as the model streams the
+// mixers) and through L2. Rotating copies > 96 MiB; floor = bytes / the card's read floor.
+int cmd_dense_ks(const Options &o) {
+  namespace k = xenithium::kernels;
+  using bf16 = sycl::ext::oneapi::bfloat16;
+  const auto loader = xenithium::l0::Loader::open();
+  auto dev = xenithium::Device::open(loader, static_cast<size_t>(o.device));
+  auto &q = dev.compute();
+  const bool shape_set = !(o.n == 1280 && o.k == 2560);  // the Options defaults = the HC down
+  const int n = shape_set ? o.n : 336, kd = shape_set ? o.k : 10240;
+  if (n % 16 || kd % 16) throw std::invalid_argument("dense-ks: --n and --k multiples of 16");
+  std::vector<int> rows_list;
+  for (size_t p = 0; p <= o.rows.size();) {
+    const size_t c = std::min(o.rows.find(',', p), o.rows.size());
+    if (c > p) rows_list.push_back(std::atoi(o.rows.substr(p, c - p).c_str()));
+    p = c + 1;
+  }
+  for (const int r : rows_list)
+    if (r < 1 || r > 8) throw std::invalid_argument("dense-ks: --rows 1..8");
+  const size_t wbytes = static_cast<size_t>(n) * kd, bytes = wbytes + n * 4ull;
+  const int copies = static_cast<int>(std::max<size_t>(1, (96ull << 20) / bytes + 1));
+  std::mt19937 rng(3);
+  std::vector<uint8_t> host(wbytes);
+  std::vector<void *> ws(copies);
+  std::vector<float *> ss(copies);
+  std::vector<float> sc(n);
+  for (auto &v : sc) v = 0.001f * (1 + rng() % 100);
+  for (int c = 0; c < copies; ++c) {
+    for (size_t i = 0; i < host.size(); i += 4) {
+      const uint32_t r = rng();
+      std::memcpy(&host[i], &r, std::min<size_t>(4, host.size() - i));
+    }
+    ws[c] = dev.alloc<uint8_t>(wbytes, xenithium::l0::MemKind::Device);
+    ss[c] = dev.alloc<float>(n, xenithium::l0::MemKind::Device);
+    q.memcpy(ws[c], host.data(), wbytes);
+    q.memcpy(ss[c], sc.data(), n * 4ull).wait();
+  }
+  std::vector<bf16> x(8 * static_cast<size_t>(kd));
+  for (auto &v : x) v = bf16(static_cast<float>(static_cast<int>(rng() % 9) - 4));
+  auto *dx = dev.alloc<bf16>(x.size(), xenithium::l0::MemKind::Device);
+  auto *dy = dev.alloc<float>(8 * static_cast<size_t>(n), xenithium::l0::MemKind::Device);
+  q.memcpy(dx, x.data(), x.size() * sizeof(bf16)).wait();
+  const double floor_gbs = read_floor_gbs(q.get_device());
+  std::printf("dense-ks: int8 n %d k %d (%.2f MiB), auto k split %d, device %d (%s); us (x floor)\n", n, kd, bytes / 1048576.0,
+              k::dense_auto_ksplit(n, kd), o.device, dev.info().pci_bdf().c_str());
+  std::printf("%-6s %-7s", "rows", "loads");
+  const int splits[] = {0, 4, 8, 16, 32};
+  for (const int s : splits) std::printf(" | ks %-2d %12s", s, s ? "" : "(auto)");
+  std::printf("\n");
+  for (const int rows : rows_list)
+    for (const bool stream : {true, false}) {
+      std::printf("%-6d %-7s", rows, stream ? "past L2" : "via L2");
+      for (const int s : splits) {
+        int it = 0;
+        auto launch = [&] {
+          const int c = it++ % copies;
+          k::DenseWeights w;
+          w.kind = k::DenseKind::i8;
+          w.w = ws[c];
+          w.scale = ss[c];
+          w.n = n;
+          w.k = kd;
+          return k::dense_gemm(q, rows, dx, stream ? k::streamed(w) : w, dy, s);
+        };
+        xenithium::probe::warm_for([&] { launch().wait(); });
+        std::vector<double> ms;
+        for (int i = 0; i < o.iters; ++i) {
+          auto e = launch();
+          e.wait_and_throw();
+          ms.push_back(event_ms(e));
+        }
+        const double med = stats(ms).median;
+        std::printf(" | %7.2f (%4.2f)  ", med * 1e3, med / (static_cast<double>(bytes) / (floor_gbs * 1e6)));
+      }
+      std::printf("\n");
+    }
+  for (int c = 0; c < copies; ++c) {
+    dev.release(ws[c]);
+    dev.release(ss[c]);
+  }
+  dev.release(dx);
+  dev.release(dy);
+  return 0;
+}
+
+// launch-floor: what a kernel boundary costs inside a recorded graph. N small kernels (each reads the previous one's
+// output: one load and one store an item) at 1 / 32 / 384 work-groups of 32 items, recorded on one card and replayed;
+// the median replay's GPU span over N. A B70 at 2.8 GHz: ~1.1 us a kernel from 32 work-groups (2-2.8 us at one), so a
+// pass of ~100 launches pays ~0.1 ms of boundaries.
+int cmd_launch_floor(const Options &o) {
+  namespace sx = sycl::ext::oneapi::experimental;
+  const auto loader = xenithium::l0::Loader::open();
+  auto dev = xenithium::Device::open(loader, static_cast<size_t>(o.device));
+  auto &q = dev.compute();
+  float *buf = dev.alloc<float>(1 << 20, xenithium::l0::MemKind::Device);
+  q.memset(buf, 0, (1 << 20) * sizeof(float)).wait();
+  for (int wgs : {1, 32, 384}) {
+    for (int n : {16, 64, 128}) {
+      sx::command_graph<sx::graph_state::modifiable> g(q.get_context(), q.get_device());
+      g.begin_recording(q);
+      for (int k = 0; k < n; ++k) {
+        const int src = (k & 1) * 65536, dst = ((k + 1) & 1) * 65536;
+        q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(wgs) * 32, 32), [=](sycl::nd_item<1> it) {
+          const size_t i = it.get_global_linear_id() % 65536;
+          buf[dst + i] = buf[src + i] * 0.5f + 1.f;
+        });
+      }
+      g.end_recording();
+      auto ex = g.finalize({sx::property::graph::enable_profiling{}});
+      for (int w = 0; w < 5; ++w) q.ext_oneapi_graph(ex).wait();
+      std::vector<double> t;
+      for (int i = 0; i < 50; ++i) {
+        auto e = q.ext_oneapi_graph(ex);
+        e.wait();
+        t.push_back(static_cast<double>(e.get_profiling_info<sycl::info::event_profiling::command_end>() - e.get_profiling_info<sycl::info::event_profiling::command_start>()) * 1e-3);
+      }
+      std::sort(t.begin(), t.end());
+      std::printf("launch-floor: %3d work-groups, %3d kernels: graph %8.2f us, %.2f us a kernel\n", wgs, n, t[t.size() / 2], t[t.size() / 2] / n);
+    }
+  }
+  dev.release(buf);
+  return 0;
+}
+
+// gdn-core: the GDN decode block (gdn_decode) of one qwen38 attention card's heads at four attention cards (4 key and
+// 12 value heads of 128, hidden 2,560) on synthetic values, one sequence, by (rows, replayed rows): the core's median
+// us, and the qkvz / out GEMMs' for scale. The replayed rows are the previous call's (its pending log).
+int cmd_gdn_core(const Options &o) {
+  namespace k = xenithium::kernels;
+  using bf16 = sycl::ext::oneapi::bfloat16;
+  using xenithium::l0::MemKind;
+  const auto loader = xenithium::l0::Loader::open();
+  auto dev = xenithium::Device::open(loader, static_cast<size_t>(o.device));
+  auto &q = dev.compute();
+  const k::GdnShape s{.hidden = 2560, .k_heads = 4, .v_heads = 12, .k_dim = 128, .v_dim = 128, .cards = 1, .card = 0};
+  const int H = s.hidden, QN = s.qkvz_n(), VW = s.val_w(), VH = s.vh(), LR = k::kGdnMaxRows;
+  std::mt19937 rng(5);
+  std::uniform_real_distribution<float> U(-1.f, 1.f);
+  std::vector<void *> held;
+  auto bf16s = [&](size_t n, float scale) {
+    std::vector<bf16> h(n);
+    for (auto &v : h) v = bf16(U(rng) * scale);
+    auto *d = dev.alloc<bf16>(n, MemKind::Device);
+    q.memcpy(d, h.data(), n * sizeof(bf16)).wait();
+    held.push_back(d);
+    return d;
+  };
+  auto f32s = [&](size_t n, float scale) {
+    std::vector<float> h(n);
+    for (auto &v : h) v = U(rng) * scale;
+    auto *d = dev.alloc<float>(n, MemKind::Device);
+    q.memcpy(d, h.data(), n * sizeof(float)).wait();
+    held.push_back(d);
+    return d;
+  };
+  auto i8s = [&](size_t n) {
+    std::vector<int8_t> h(n);
+    for (auto &v : h) v = static_cast<int8_t>(static_cast<int>(rng() % 255) - 127);
+    auto *d = dev.alloc<int8_t>(n, MemKind::Device);
+    q.memcpy(d, h.data(), n).wait();
+    held.push_back(d);
+    return d;
+  };
+  k::GdnWeights w;
+  w.qkvz = {.w = i8s(static_cast<size_t>(QN) * H), .scale = f32s(QN, 1e-4f), .kind = k::DenseKind::i8, .n = QN, .k = H};
+  w.out = {.w = i8s(static_cast<size_t>(H) * VW), .scale = f32s(H, 1e-4f), .kind = k::DenseKind::i8, .n = H, .k = VW};
+  w.a = bf16s(static_cast<size_t>(VH) * H, 0.02f), w.b = bf16s(static_cast<size_t>(VH) * H, 0.02f);
+  w.conv = bf16s(static_cast<size_t>(s.conv_ch()) * k::kGdnTaps, 0.5f);
+  w.a_log = bf16s(VH, 0.5f), w.dt_bias = bf16s(VH, 0.5f), w.norm = bf16s(k::kGdnDim, 1.f);
+  k::GdnState st;
+  st.S = f32s(k::gdn_S_elems(s), 0.01f);
+  for (int p = 0; p < 2; ++p) {
+    st.win[p] = bf16s(k::gdn_win_elems(s), 0.5f);
+    st.y[p] = f32s(static_cast<size_t>(LR) * QN, 0.5f);
+    st.ab[p] = f32s(static_cast<size_t>(LR) * s.ab_n(), 0.5f);
+  }
+  auto *accept = dev.alloc<int32_t>(16, MemKind::Device);
+  held.push_back(accept);
+  st.accept = accept;
+  st.log_rows = LR;
+  k::GdnScratch sc;
+  sc.core = bf16s(static_cast<size_t>(LR) * VW, 0.f);
+  sc.partial = f32s(static_cast<size_t>(LR) * H, 0.f);
+  const bf16 *x = bf16s(static_cast<size_t>(LR) * H, 1.f);
+  bf16 *out = bf16s(static_cast<size_t>(LR) * H, 0.f);
+  struct Case {
+    int rows, replay, accept_max;
+    bool commit;
+  };
+  // plain decode (a committing 1-row step), the 4-row core (MTP's verify), the 8-row core (DFlash 2's verify and every
+  // step after an accept of more than 4 rows); pairs of one (rows, replay) under the bounds 1 / 4 / 8 (the instance the
+  // bound picks: one staged previous row, the 4-row core, the 8-row core)
+  const Case cases[] = {{1, 0, 1, false},  {4, 0, 4, false},  {8, 0, 8, false},  {1, 0, 1, true},   {1, 1, 1, false},  {1, 1, 4, false},  {1, 1, 8, false},  {2, 1, 1, false},  {2, 1, 4, false},
+                        {2, 1, 8, false},  {2, 2, 4, false},  {2, 2, 8, false},  {3, 3, 4, false},  {3, 3, 8, false},  {4, 1, 1, false},
+                        {4, 1, 8, false},  {4, 2, 4, false},  {4, 2, 8, false},  {4, 4, 4, false},  {4, 4, 8, false},  {4, 0, 4, false},
+                        {1, 4, 8, false},  {2, 6, 8, false},  {4, 6, 8, false},  {8, 0, 8, false},  {8, 1, 1, false},  {8, 1, 8, false},
+                        {8, 2, 8, false},  {8, 4, 8, false},  {8, 6, 8, false},  {8, 8, 8, false},  {4, 1, 4, false},  {5, 1, 1, false},
+                        {5, 1, 8, false},  {6, 1, 1, false},  {6, 1, 8, false},  {7, 1, 1, false},  {7, 1, 8, false},  {8, 0, 1, false},
+                        {6, 0, 1, false},  {6, 0, 8, false}};
+  std::printf("gdn-core: one card's GDN heads at TP4 (4 key / 12 value heads, hidden %d), synthetic values, device %d (%s); median us\n", H, o.device,
+              dev.info().pci_bdf().c_str());
+  std::printf("%5s %7s %6s | %8s %8s %8s\n", "rows", "replay", "bound", "core", "qkvz", "out");
+  auto ev_us = [](const sycl::event &e) {
+    return static_cast<double>(e.get_profiling_info<sycl::info::event_profiling::command_end>() -
+                               e.get_profiling_info<sycl::info::event_profiling::command_start>()) * 1e-3;
+  };
+  for (const Case &c : cases) {
+    k::GdnState sc_st = st;
+    sc_st.accept_max = c.accept_max;
+    sc_st.commit = c.commit;
+    q.memcpy(accept, &c.replay, sizeof(int32_t)).wait();
+    int parity = 0;
+    auto call = [&] {
+      parity ^= 1;
+      return k::gdn_decode(q, s, c.rows, x, w, sc_st, parity, sc, nullptr, 0, out);
+    };
+    xenithium::probe::warm_for([&] { call().core.wait(); });
+    std::vector<double> core, qkvz, outp;
+    for (int i = 0; i < o.iters; ++i) {
+      k::GdnEvents e = call();
+      e.reduce.wait_and_throw();
+      core.push_back(ev_us(e.core)), qkvz.push_back(ev_us(e.qkvz)), outp.push_back(ev_us(e.out));
+    }
+    std::printf("%5d %7d %6d | %8.2f %8.2f %8.2f\n", c.rows, c.replay, c.accept_max, stats(core).median, stats(qkvz).median, stats(outp).median);
+  }
+  for (void *p : held) dev.release(p);
   return 0;
 }
 
@@ -1807,7 +2038,7 @@ int main(int argc, char **argv) {
     }
   }
   if (argc < 2) {
-    std::fprintf(stderr, "usage: xenithium-probe devices|bw|w4|dense|pf|load|store|head|hc|moe|gdn|qsa|ple|model|mtp|seqs|serve|tune [--model DIR] [--mtp DIR] [--prompt-len N] [--depth D] [--drafts-ref F] [--mtp-kv-bytes 1|2] [--ppl FILE] [--rows 1,4] [--generate N] [--layers L,L] [--context N] [--seqs N] [--kv-bytes 1|2] [--drafter 0|1] [--hot N] [--verify 0|1] [--routes-out F] [--hot-rank F] [--reserve GIB] [--lp-out DIR] [--lp-ref F,F] [--bf16 PAT,PAT] [--moe-down-bf16 0|1] [--moe-dn-ks N] [--graphs 0|1] [--moe-tp 0|1] [--hidden-out DIR] [--gen-out F] [--pf-chunk N] [--pf-moe-a8 0|1] [--pf-moe-fast 0|1] [--pf-dense-a8 0|1|2] [--pf-wire fp32|bf16] [--dec-moe-a8 0|1] [--kv-pool N] [--kv-scramble 0|1] [--kv-lend 0|1] [--kv-lend-keep N] [--kv-lend-idle 0|1] [--moe-gu-ks N] [--gdn-scan 0|1] [--pf-cold-stage N] [--pf-fetch N] [--pf-graphs 0|1] [--pf-graph-gate N] [--pf-graph-sizes N,N] [--pf-route-trace F] [--pf-time-only 0|1] [--pf-sweep N,N] [--lp-time N] [--step-rows 4|8] [--two-deep 0|1] [--spec-cap F] [--bucket-gate N] [--bucket-pre 0|1] [--p1-kv-gate A,B] [--layer L] [--threads T] [--device N] [--mib M] [--iters I] [--n N] [--k K] [--ksplit S]\n");
+    std::fprintf(stderr, "usage: xenithium-probe devices|bw|w4|dense|dense-ks|gdn-core|launch-floor|pf|load|store|head|hc|moe|gdn|qsa|ple|model|mtp|seqs|serve|tune [--model DIR] [--mtp DIR] [--prompt-len N] [--depth D] [--drafts-ref F] [--mtp-kv-bytes 1|2] [--ppl FILE] [--rows 1,4] [--generate N] [--layers L,L] [--context N] [--seqs N] [--kv-bytes 1|2] [--drafter 0|1] [--hot N] [--verify 0|1] [--routes-out F] [--hot-rank F] [--reserve GIB] [--lp-out DIR] [--lp-ref F,F] [--bf16 PAT,PAT] [--moe-down-bf16 0|1] [--moe-dn-ks N] [--graphs 0|1] [--moe-tp 0|1] [--hidden-out DIR] [--gen-out F] [--pf-chunk N] [--pf-moe-a8 0|1] [--pf-moe-fast 0|1] [--pf-dense-a8 0|1|2] [--pf-wire fp32|bf16] [--dec-moe-a8 0|1] [--kv-pool N] [--kv-scramble 0|1] [--kv-lend 0|1] [--kv-lend-keep N] [--kv-lend-idle 0|1] [--moe-gu-ks N] [--gdn-scan 0|1] [--pf-cold-stage N] [--pf-fetch N] [--pf-graphs 0|1] [--pf-graph-gate N] [--pf-graph-sizes N,N] [--pf-route-trace F] [--pf-time-only 0|1] [--pf-sweep N,N] [--lp-time N] [--step-rows 4|8] [--two-deep 0|1] [--spec-cap F] [--bucket-gate N] [--bucket-pre 0|1] [--p1-kv-gate A,B] [--layer L] [--threads T] [--device N] [--mib M] [--iters I] [--n N] [--k K] [--ksplit S]\n");
     return 2;
   }
   const std::string cmd = argv[1];
@@ -1995,6 +2226,9 @@ int main(int argc, char **argv) {
     if (cmd == "w4") return cmd_w4(o);
     if (cmd == "load") return cmd_load(o);
     if (cmd == "dense") return cmd_dense(o);
+    if (cmd == "dense-ks") return cmd_dense_ks(o);
+    if (cmd == "gdn-core") return cmd_gdn_core(o);
+    if (cmd == "launch-floor") return cmd_launch_floor(o);
     if (cmd == "pf") return cmd_pf(o);
     if (cmd == "head") return cmd_head(o);
     if (cmd == "hc") return cmd_hc(o);

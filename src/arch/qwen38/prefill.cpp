@@ -679,7 +679,7 @@ void Model::pf_ph_report() {
   pf_ph_kind_.clear();
 }
 
-bool Model::pf_par() const { return pf_pool_ && !pf_eprof() && !pf_trace_ && !dflash_; }  // (mode 3 stamps: card 0 between the phases, on this thread)
+bool Model::pf_par() const { return pf_pool_ && !pf_eprof() && !pf_trace_; }  // (mode 3 stamps: card 0 between the phases, on this thread)
 
 template <class F>
 void Model::pf_each(F &&fn) {
@@ -916,16 +916,8 @@ k::PairSplit Model::pf_att_split(const Card &K, const k::PairSplit &sp) const {
 void Model::pf_lane_attention(int lane, int layer) {
   PfRun &R = *pf_run_;
   PfRun::Lane &ln = R.lanes[static_cast<size_t>(lane)];
-  const int H = cfg_.hidden;
-  const size_t at = static_cast<size_t>(ln.r0) * H;
   pf_lane_wait(lane);
-  if (dflash_ && df_feat_at_[static_cast<size_t>(layer)] >= 0)  // each card's columns of every row's feature
-    for (int c = 0; c < nc_; ++c) {
-      const Card &K = *cards_[static_cast<size_t>(c)];
-      const bf16 *rows = df_feature_xa() ? K.pf.xa : K.pf.ya;  // attention input, or the mean pf_lane_mixers shared
-      dflash_->capture(c, fab_.compute(c), df_feat_at_[static_cast<size_t>(layer)], rows + at, ln.m,
-                       dflash_->prefill_features(c) + static_cast<size_t>(ln.r0) * dflash_->feat_cols());
-    }
+  for (int c = 0; c < nc_; ++c) pf_lane_feature(lane, layer, c);
   ln.pend_seq = pf_split_seq_ = k::pair_split_next_seq(pf_split_seq_);
   ln.pend_kind = cfg_.full_attention[layer] ? 1 : 0;
   // The QSA indexer by owner rows: each card scores and selects its own rows of the lane and shares their selection
@@ -937,6 +929,18 @@ void Model::pf_lane_attention(int lane, int layer) {
   for (int c = 0; c < na_; ++c) pf_lane_attention_card(lane, layer, c, sel_owner, sel_seq);  // (TP5: the fifth card is the sums' silent source)
   pf_pair_parity_ ^= 1;
   if (cfg_.full_attention[layer]) pf_kv_parity_ ^= 1;
+}
+
+// A drafter feature layer: card c's columns of the lane's rows of the feature (the attention input, or the streams'
+// mean pf_lane_mixers shared into pf.ya), into the DFlash drafter's prompt features. A card past the drafter's (TP5's
+// fifth) has none.
+void Model::pf_lane_feature(int lane, int layer, int c) {
+  if (!dflash_ || df_feat_at_[static_cast<size_t>(layer)] < 0 || c >= dflash_->cards()) return;
+  const PfRun::Lane &ln = pf_run_->lanes[static_cast<size_t>(lane)];
+  const Card &K = *cards_[static_cast<size_t>(c)];
+  const bf16 *rows = (df_feature_xa() ? K.pf.xa : K.pf.ya) + static_cast<size_t>(ln.r0) * cfg_.hidden;
+  dflash_->capture(c, fab_.compute(c), df_feat_at_[static_cast<size_t>(layer)], rows, ln.m,
+                   dflash_->prefill_features(c) + static_cast<size_t>(ln.r0) * dflash_->feat_cols());
 }
 
 void Model::pf_lanes_attention(int layer) {
@@ -956,6 +960,7 @@ void Model::pf_lanes_attention(int layer) {
     pf_ph_stamp(c, ph, 0);
     for (int j = 0; j < lanes; ++j) {
       pf_lane_wait_card(j, c);
+      pf_lane_feature(j, layer, c);
       if (c < na_) pf_lane_attention_card(j, layer, c, sel_owner[j], sel_seq[j]);
     }
     pf_ph_stamp(c, ph, 1);
@@ -1459,7 +1464,7 @@ void Model::pf_layers(int count) {
       pf_mix_rows(c, blk, hs_.attn[c][l], K.pf.xa);
       if (steer_ && l != ps_.layer && steer_->routes_at(l))  // the last row's streams after the router layer, for its route
         steer_->submit_route_row(fab_.compute(c), cs[static_cast<size_t>(c)].residual(), m - 1);
-      if (dflash_ && df_feat_at_[static_cast<size_t>(l)] >= 0) {  // a drafter feature of every chunk row
+      if (dflash_ && df_feat_at_[static_cast<size_t>(l)] >= 0 && c < dflash_->cards()) {  // a drafter feature of every chunk row
         const int feature = df_feat_at_[static_cast<size_t>(l)];
         if (df_feature_xa())
           dflash_->capture(c, fab_.compute(c), feature, K.pf.xa, m, dflash_->prefill_features(c));
@@ -1907,19 +1912,24 @@ void Model::pf_finish() {
     auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     std::fprintf(stderr, "pf-tail: head + wait %.1f, drafter submit %.1f, drafter drain %.1f ms\n", ms(tf0, tf1), ms(tf1, tf2), ms(tf2, tf3));
   }
-  if (dflash_) {  // every row of the chunk into the drafter's context (its features need no next token);
-    // the chunk's bf16 rows (pf.xa / pf.xm) and pair wire are free after the layers and the head
-    std::vector<arch::DFlash::Lend> lend(static_cast<size_t>(nc_));
-    k::PairRowsWire pw[kMaxCards];
-    for (int c = 0; c < nc_; ++c) {
+  if (dflash_) {  // every row of the chunk into the drafter's context (its features need no next token): the
+    // chunk's bf16 rows (pf.xa / pf.xm) are free after the layers and the head; the sums run on the drafter's own wire
+    // (the target's rows wire may hold fewer rows than the chunk's, and TP5's is a five-card wire)
+    std::vector<arch::DFlash::Lend> lend(static_cast<size_t>(dflash_->cards()));
+    for (int c = 0; c < dflash_->cards(); ++c) {
       Card &K = *cards_[static_cast<size_t>(c)];
-      pw[c] = K.pf.pw;
-      pw[c].split = false;
-      pw[c].send = nullptr;
-      lend[static_cast<size_t>(c)] = {K.pf.xa, K.pf.xm, df_part_[c], df_ykv_[c], wire_of(pw[c])};
+      lend[static_cast<size_t>(c)] = {K.pf.xa, K.pf.xm, df_part_[c], df_ykv_[c], nullptr};
     }
-    dflash_->prefill_ctx(m, pos0, R.slot, lend, pf_pair_parity_);
-    pf_pair_parity_ ^= 1;
+    // A snapshot inside the call (R.snap): the context below the position, the rings into the capture, then the rest
+    const int cut = R.snap >= 0 ? static_cast<int>(R.snap - pos0) : 0;
+    if (cut > 0 && cut < m) {
+      dflash_->prefill_ctx(cut, pos0, R.slot, lend, 0, 0);
+      cap_dflash_rings(R.slot);
+      R.snap_df = true;
+      dflash_->prefill_ctx(m - cut, pos0 + cut, R.slot, lend, 0, cut);
+    } else {
+      dflash_->prefill_ctx(m, pos0, R.slot, lend, 0);
+    }
     pf_mark(6);
   }
   for (int mc = 0; mc < nc_ && (prof || dprof); ++mc) {
@@ -2123,7 +2133,7 @@ void Model::pf_finish() {
   sq.pf_committed = true;  // a snapshot may be taken now
   // The in-call capture, when every piece was written: the PLE ring (the rows before the position are at its entries in
   // order: the position is a multiple of the ring) into every card's buffer; snap_take() stores it.
-  if (R.snap >= 0 && R.snap_ple_rows == k::kPleRing && (!mtp_ || R.snap_mtp)) {
+  if (R.snap >= 0 && R.snap_ple_rows == k::kPleRing && (!mtp_ || R.snap_mtp) && (!dflash_ || R.snap_df)) {
     const size_t ring_bytes = static_cast<size_t>(k::kPleRing) * ps_.shape.width() * sizeof(bf16);
     for (int c = 0; c < nc_; ++c) cap_ev_[c] = fab_.compute(c).memcpy(cap_piece(c, 4, -1), cap_ple_host_, ring_bytes, R.snap_ple_ev);
     capt_ = Capture{true, R.slot, R.snap_par, R.snap, sq.rope_delta, R.snap_ple};

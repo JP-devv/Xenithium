@@ -128,7 +128,8 @@ constexpr Setting kEntries[] = {
          "Takes (4): - all four cards. No CPU expert path (nothing is cold).\n"
          "Gives (5): + decode speed, + prompt reading speed and + KV pool over 4 (the fifth card takes a fifth of every expert off the four "
          "that hold the KV); docs/qwen38-flash-next/five-cards.md has the measurements.\n"
-         "Takes (5): - all five cards. No CPU expert path, no block drafter (DFlash), no steering, no calibration; the KV split by tokens.\n"
+         "Takes (5): - all five cards. No CPU expert path, no steering, no calibration; the KV split by tokens; the block drafter (DFlash) runs "
+         "on the four attention cards with a draft vocabulary.\n"
          "Gives (1): + a free card for a second server.\n"
          "Takes (1): - decode and prompt reading speed (far fewer experts fit in VRAM), - KV pool.\n"
          "Note: each card count keeps its own settings in `models/<id>.tp<N>.env`. Changing this loads that file; `s` saves into it."},

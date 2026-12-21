@@ -180,7 +180,7 @@
 {"key":"XEN_L0_CMDBUF_KB","flag":"","group":"runtime","kind":"integer","default":"64","bounds":{"lo":0,"empty_ok":true},"delivery":"environment","needs":[],"output":"same","hidden":false},
 {"key":"XEN_WARM_STREAMS","flag":"","group":"runtime","kind":"choice","default":"","bounds":{"empty_ok":true,"choices":["","1","0"]},"delivery":"environment","needs":["layer_pipeline"],"output":"same","hidden":false},
 {"key":"XEN_C4_ROUTE","flag":"","group":"runtime","kind":"toggle","default":"1","bounds":{"empty_ok":true},"delivery":"environment","needs":["layer_pipeline"],"output":"same","hidden":false},
-{"key":"XEN_PENTA1_ROWS","flag":"","group":"runtime","kind":"integer","default":"5","bounds":{"lo":0,"hi":5,"empty_ok":true},"delivery":"environment","needs":["layer_pipeline"],"output":"numerics","hidden":false},
+{"key":"XEN_PENTA1_ROWS","flag":"","group":"runtime","kind":"integer","default":"8","bounds":{"lo":0,"hi":8,"empty_ok":true},"delivery":"environment","needs":["layer_pipeline"],"output":"numerics","hidden":false},
 {"key":"XEN_DEC_PF","flag":"","group":"runtime","kind":"integer","default":"","bounds":{"lo":0,"hi":15,"empty_ok":true},"delivery":"environment","needs":["layer_pipeline"],"output":"same","hidden":true},
 {"key":"XEN_DEC_PF_ITEMS","flag":"","group":"runtime","kind":"integer","default":"32","bounds":{"lo":1,"empty_ok":true},"delivery":"environment","needs":["layer_pipeline"],"output":"same","hidden":true},
 {"key":"XEN_DEC_PF_HEAD_MB","flag":"","group":"runtime","kind":"integer","default":"3","bounds":{"lo":0,"empty_ok":true},"delivery":"environment","needs":["layer_pipeline"],"output":"same","hidden":true},

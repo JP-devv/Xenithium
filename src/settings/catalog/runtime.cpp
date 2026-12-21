@@ -93,20 +93,22 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_C4_ROUTE", .label = "Fifth card routes first (five cards)", .group = Group::runtime, .kind = Kind::toggle, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .needs = {Capability::layer_pipeline},
      .default_text = "1",
-     .brief = "qwen38 on five cards, steps of up to 4 rows (one stream, or two at draft depth 1): the fifth card runs no attention, so while the "
+     .brief = "qwen38 on five cards, steps of up to 5 rows (one stream's MTP or DFlash verify, or two streams at draft depth 1; from 6 rows a "
+         "step runs by owner, where the router's input exists only after the mixer's share): the fifth card runs no attention, so while the "
          "four others attend it stages the layer's MLP mixer and router weights in its L2 cache, computes the expert router first and sends "
          "its logits to the four attention cards, which skip their own router GEMM. Empty or `1`: on; `0`: every card computes its own.\n"
          "\n"
          "Gives: + generation speed at one and two streams.\n"
          "Needs: five cards (XEN_Q38_TP 5), bf16 expert activations, no CPU expert path.\n"
          "Output: identical (the same logits bits every card would have computed)."},
-    {.key = "XEN_PENTA1_ROWS", .label = "One-hop five-card sum up to rows", .group = Group::runtime, .kind = Kind::integer, .bounds = {.lo = 0, .hi = 5, .empty_ok = true},
+    {.key = "XEN_PENTA1_ROWS", .label = "One-hop five-card sum up to rows", .group = Group::runtime, .kind = Kind::integer, .bounds = {.lo = 0, .hi = 8, .empty_ok = true},
      .unit = "rows", .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .output = Output::numerics,
-     .default_text = "5",
+     .default_text = "8",
      .brief = "qwen38 on five cards with the 16-bit decode sums (XEN_DEC_WIRE16): steps of up to this many rows sum each layer's partials in one "
-         "hop (every card sends its operand to every other) instead of the three-hop tree. Empty: 5 (the most); `0`: always the tree.\n"
+         "hop (every card sends its operand to every other) instead of the three-hop tree, and steps of 6 rows up to it run every row's mixers "
+         "on every card instead of by owner. Empty: 8 (the most: one stream's DFlash verify); `0`: always the tree.\n"
          "\n"
-         "Gives: + single-stream generation speed.\n"
+         "Gives: + single-stream generation speed (DFlash 2: about 3%).\n"
          "Output: the sum's order is not the tree's (a numerics setting); the checks gave the same text on and off."},
     {.key = "XEN_DEC_PF", .label = "Decode L2 prefetch", .group = Group::runtime, .kind = Kind::integer, .bounds = {.lo = 0, .hi = 15, .empty_ok = true}, .names = kDecPfNames,
      .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,

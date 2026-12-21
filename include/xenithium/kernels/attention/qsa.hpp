@@ -194,8 +194,8 @@ sycl::event qsa_pair_init(sycl::queue &q, uint32_t *inbox, int rows_max, int hq)
 // --qsa-prefill).
 //   simd  K and V codes widened to bf16 before the multiplies: every KV format and head group
 //   xmx   integer XMX (src/kernels/attention/qsa_pf_xmx.cpp): q and P as 24-bit codes against the stored int8 K and
-//         int4 V codes on s8 x s8 and u8 x s4 DPAS. int8-v4 KV at 8 q heads per kv head, or int8 KV split by tokens
-//         (qsa_pf_xmx_fits); another rounding path than simd, not the same bits.
+//         int4 V codes on s8 x s8 and u8 x s4 DPAS (int8 V: u8 x s8). int8-v4 KV at 8 q heads per kv head, or int8 /
+//         int8-v4 KV split by tokens (qsa_pf_xmx_fits); another rounding path than simd, not the same bits.
 enum class QsaPrefillAttn : uint8_t { simd, xmx };
 inline constexpr int kQsaPfXmxGroup = 8;  // the q heads per kv head the xmx kernel is built for
 // q's codes per (row, kv head) the xmx kernel reads (QsaRowsScratch::xmx_qcodes): three int8 digits of 256 dims x 8 heads,
@@ -203,7 +203,8 @@ inline constexpr int kQsaPfXmxGroup = 8;  // the q heads per kv head the xmx ker
 inline constexpr int kQsaPfXmxQcodeBytes = 3 * kQsaDim * kQsaPfXmxGroup + 64;  // 6,208
 // The xmx kernel serves this card's shape: int8-v4 KV, 8 q heads per kv head, no split by tokens.
 bool qsa_pf_xmx_fits(const QsaShape &s);
-// ... or the split by tokens' form: int8 K and V, two cards per kv head, 12 q heads per kv head (Flash-Next on four cards).
+// ... or the split by tokens' form: int8 K and int8 or int4 V (int8 / int8-v4), two cards per kv head, 12 q heads per kv
+// head (Flash-Next on four or five cards).
 bool qsa_pf_xmx_split_fits(const QsaShape &s);
 // Bytes of xmx_qcodes for `rows` rows on this card.
 size_t qsa_pf_xmx_qcode_bytes(const QsaShape &s, int rows);

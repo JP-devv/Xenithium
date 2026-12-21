@@ -118,8 +118,9 @@ int main() {
     CHECK(!q::snap_inside_on(off, 5), "the in-call snapshot: off in calibration");
     off = s5, off.gdn_scan = false;
     CHECK(!q::snap_inside_on(off, 5), "the in-call snapshot: off without the GDN scan");
-    off = s5, off.dflash_dir = "drafter";
-    CHECK(!q::snap_inside_on(off, 4), "the in-call snapshot: off with the DFlash drafter");
+    q::ModelOptions df = s5;
+    df.dflash_dir = "drafter";
+    CHECK(q::snap_inside_on(df, 4) && q::snap_inside_on(df, 5), "the in-call snapshot: on with the DFlash drafter too (its rings are snapshot pieces)");
   }
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
   return g_failures ? 1 : 0;

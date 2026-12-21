@@ -15,6 +15,7 @@
 // bit-identical, each card's attn == the one-card attn of its heads, same selection. Draft-tree steps
 // == chain steps of their paths, and qsa_kv_move (test_trees).
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -1364,6 +1365,19 @@ void test_rows_cards(xenithium::Fabric &f, k::QsaKv kv, int p0, int M, bool spli
   }
   if (pf_env) setenv("XEN_QSA_PF_TILES", pf_keep.c_str(), 1);
   else unsetenv("XEN_QSA_PF_TILES");
+  // XEN_TEST_QSA_BENCH=N: the four cards' call N more times at the prefill's tiling, wall time per call (a figure to
+  // compare kernels by, not a gate)
+  if (const char *bn = std::getenv("XEN_TEST_QSA_BENCH"); bn && std::atoi(bn) > 0) {
+    const int reps = std::atoi(bn);
+    std::vector<Run *> all;
+    for (auto &r : d) all.push_back(&r);
+    chunk(all, false);
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < reps; ++i) chunk(all, false);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / reps;
+    std::printf("BENCH qsa_rows %s KV%s%s: %d rows at %d on %d cards, %.3f ms per call (%.3f us per row)\n", kv_name(kv), split ? ", split by tokens" : "",
+                xmx ? ", xmx" : ", simd", M, p0, C, ms, ms * 1e3 / M);
+  }
   uint32_t err = 0;
   for (int c = 0; c < C; ++c) {
     uint32_t e = 0;
@@ -2079,6 +2093,17 @@ int main() {
       test_rows_cards(f4, k::QsaKv::i8, 2000, 300, true, true);
       test_rows_cards(f4, k::QsaKv::i8, 0, 300, true, true);
       test_rows_cards(f4, k::QsaKv::i8, 3000, 600, true, true);  // past 512 blocks: the selection
+      // the same on int8-v4 KV (int4 V per rotated 32-dim block: the u8 x s4 products, the pair's sum rotated back)
+      test_rows_cards(f4, k::QsaKv::i8v4, 2000, 300, true, true);
+      test_rows_cards(f4, k::QsaKv::i8v4, 0, 300, true, true);
+      test_rows_cards(f4, k::QsaKv::i8v4, 3000, 600, true, true);
+    }
+    if (loader.size() >= 4 && std::getenv("XEN_TEST_QSA_BENCH") && section("splitbench")) {  // XEN_TEST_QSA_BENCH: timings only
+      xenithium::Fabric f4(loader, {0, 1, 2, 3});
+      for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::i8v4}) {
+        test_rows_cards(f4, kv, 3000, 1000, true, true);
+        test_rows_cards(f4, kv, 3000, 1000, true, false);
+      }
     }
     if (section("rows")) {
       const Model im = make_int_model(2560, 23);

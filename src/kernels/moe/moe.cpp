@@ -55,7 +55,7 @@ class MoeDownK;
 // How the combine's launch ends: the card's partial rounded (one card), the two-card exchange, the four-card two-hop
 // sum, or the four-card owner sum (comm/wire.hpp, rows by owner: the card's own rows only).
 // fp32: every row's sum to sc.acc, no exchange (the owner sum by copies follows). one: the five-card sum of 16-bit
-// operands in one hop (mail::penta_one_sum; a 1-5-row step's, in place of quad).
+// operands in one hop (mail::penta_one_sum; a step's of up to XEN_PENTA1_ROWS rows, in place of quad).
 enum class CombineSum { local, pair, quad, owner, fp32, one };
 template <int M, CombineSum SUM>
 class MoeCombineK;
@@ -1867,17 +1867,17 @@ sycl::event combine_by_wire(sycl::queue &q, const MoeShape &s, int rows, const M
   return combine<kM, CombineSum::pair>(q, s, rows, sc, *wire, parity & 1, out);
 }
 
-// ---- TP5: the router's logits from the fifth card (MoeScratch::lg_put / lg_take; the 4-row shape) ---------------------
+// ---- TP5: the router's logits from the fifth card (MoeScratch::lg_put / lg_take; the 4- and 8-row shapes) --------------
 class MoeLogitsPutK;
 class MoeLogitsTakeK;
 inline constexpr auto kUcLine = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>, esimd::cache_hint_L2<esimd::cache_hint::uncached>,
                                                   esimd::alignment<64>};
-// The fifth card: its kMoeLogitsRows x n logits, a 16-word line per work-item, into the four attention cards' inboxes
+// The fifth card: its shape's rows x n logits, a 16-word line per work-item, into the four attention cards' inboxes
 // (a word that is the empty pattern goes as a NaN: never left empty).
-sycl::event logits_put(sycl::queue &q, const float *logits, int n, uint32_t *const *peers) {
+sycl::event logits_put(sycl::queue &q, const float *logits, int rows, int n, uint32_t *const *peers) {
   uint32_t *const p0 = peers[0], *const p1 = peers[1], *const p2 = peers[2], *const p3 = peers[3];
   const uint32_t *src = reinterpret_cast<const uint32_t *>(logits);
-  return q.parallel_for<MoeLogitsPutK>(sycl::nd_range<1>{static_cast<size_t>(kMoeLogitsRows * n / 16), 1}, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+  return q.parallel_for<MoeLogitsPutK>(sycl::nd_range<1>{static_cast<size_t>(rows * n / 16), 1}, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     const size_t at = it.get_global_id(0) * 16;
     esimd::simd<uint32_t, 16> v = esimd::block_load<uint32_t, 16>(src + at);
     v.merge(esimd::simd<uint32_t, 16>(mail::kNanWord), v == kMoeMailEmpty);
@@ -1889,9 +1889,9 @@ sycl::event logits_put(sycl::queue &q, const float *logits, int n, uint32_t *con
 }
 // An attention card: the fifth card's logits from this card's inbox into its own logits (its route reads them there),
 // each line waited for by its own work-item and emptied once taken. A timed-out wait sets the error word (NaN logits).
-sycl::event logits_take(sycl::queue &q, uint32_t *inbox, float *logits, int n, uint32_t *error, uint64_t wait_cycles) {
+sycl::event logits_take(sycl::queue &q, uint32_t *inbox, float *logits, int rows, int n, uint32_t *error, uint64_t wait_cycles) {
   uint32_t *dst = reinterpret_cast<uint32_t *>(logits);
-  return q.parallel_for<MoeLogitsTakeK>(sycl::nd_range<1>{static_cast<size_t>(kMoeLogitsRows * n / 16), 1}, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+  return q.parallel_for<MoeLogitsTakeK>(sycl::nd_range<1>{static_cast<size_t>(rows * n / 16), 1}, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     const size_t at = it.get_global_id(0) * 16;
     esimd::simd<uint32_t, 16> got = esimd::block_load<uint32_t, 16>(inbox + at, kUcLine);
     bool ok = !(got == kMoeMailEmpty).any();
@@ -1918,16 +1918,17 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
                        int parity, bf16 *out, int gu_ksplit, int dn_ksplit, const MoeCpuLink *cpu) {
   MoeEvents e;
   const bool fuse8 = s.a8 && s.a8_fuse;
-  const bool lg = kM == kMoeLogitsRows && !fuse8 && wire && w.router.n % 16 == 0;  // the logits may travel (TP5, the fifth card's)
+  // the logits may travel (TP5, the fifth card's): the 4- and 8-row shapes (each card of the step agrees on the shape)
+  const bool lg = (kM == 4 || kM == 8) && kM <= kMoeLogitsRows && !fuse8 && wire && w.router.n % 16 == 0;
   if (fuse8) {  // x's rotate + quantise in the router's launch
     RotQuantJob j;
     j.src = x, j.dst = sc.xq, j.scl = sc.xs, j.rows = kM, j.cols = s.hidden, j.ld = s.hidden, j.rot = s.rot;
     e.router = dense_gemm_rq(q, rows, x, w.router, sc.logits, j);
   } else if (lg && sc.lg_take) {  // the fifth card's logits in place of this card's router
-    e.router = logits_take(q, sc.lg_take, sc.logits, w.router.n, wire->error, wire->wait_cycles);
+    e.router = logits_take(q, sc.lg_take, sc.logits, kM, w.router.n, wire->error, wire->wait_cycles);
   } else {
     e.router = dense_gemm(q, rows, x, w.router, sc.logits);
-    if (lg && sc.lg_put[0]) logits_put(q, sc.logits, w.router.n, sc.lg_put);
+    if (lg && sc.lg_put[0]) logits_put(q, sc.logits, kM, w.router.n, sc.lg_put);
   }
   if (sc.stamps) stamp(q, sc.stamps);
   const MoeCpuLink link = cpu ? *cpu : MoeCpuLink{};

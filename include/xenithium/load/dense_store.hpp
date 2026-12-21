@@ -60,6 +60,9 @@ struct DenseStoreStats {
 class DenseStore {
  public:
   explicit DenseStore(Fabric &fabric);
+  // Over the fabric's first `cards` cards only (1..fabric.size()): a model on part of the fabric (qwen38 TP5's DFlash
+  // drafter on the four attention cards).
+  DenseStore(Fabric &fabric, int cards);
   DenseStore(const DenseStore &) = delete;
   DenseStore &operator=(const DenseStore &) = delete;
   ~DenseStore();

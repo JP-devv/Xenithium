@@ -258,7 +258,7 @@ memory::Demand demand_of(const serve::Options &opt, const model::ModelConfig &cf
     drafter = arch::DFlash::vram(o.drafter_model, o.model_dir, c.eos, C, slot_capacity(mo), dflash_options_of(mo, llama || flint));
     m.weights_gib += drafter->weights_bytes / G;
     m.state_gib += drafter->slot_bytes * o.slots / G;
-    m.scratch_gib += (drafter->capacity_bytes + drafter->prompt_bytes) / G;
+    m.scratch_gib += (drafter->capacity_bytes + drafter->prompt_bytes + drafter->wire_bytes) / G;
   }
   // The trained page selection (a bank in the environment, read as the load reads it): every slot's block summaries over
   // the max context, the scorer's weights and scratch, allocated at load before the KV (the load's own arithmetic).

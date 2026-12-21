@@ -191,15 +191,15 @@ struct MoeScratch {
   // XEN_DEC_PROFILE, decode only: cycle stamps (comm/wire.hpp stamp) after the router (word 0), the
   // route (1) and the experts (2), so a profile splits the layer into router | route | experts | combine + all-reduce
   uint64_t *stamps = nullptr;
-  // TP5, a step of the 4-row shape (bf16 x): the router's logits from the fifth card, which has them first (no
+  // TP5, a step of the 4- or 8-row shape (bf16 x): the router's logits from the fifth card, which has them first (no
   // attention: it stages its mixer and router weights in L2 meanwhile). lg_put: the four attention cards' logits
-  // inboxes at this layer's parity (the fifth card stores its 4 x router.n logits there after its router GEMM).
-  // lg_take: this card's inbox at that parity (an attention card waits for them instead of running its router).
+  // inboxes at this layer's parity (the fifth card stores its shape's rows x router.n logits there after its router
+  // GEMM). lg_take: this card's inbox at that parity (an attention card waits for them instead of running its router).
   // Each inbox: 2 (parity) x kMoeLogitsRows x router.n words of kMoeMailEmpty. The wire's error word and wait bound.
   uint32_t *lg_put[4] = {};
   uint32_t *lg_take = nullptr;
 };
-inline constexpr int kMoeLogitsRows = 4;
+inline constexpr int kMoeLogitsRows = 8;  // the widest step shape whose logits travel (the 8-row shape)
 // dst[r][c] = bf16(H_n src[r][c..]) per n-block of each row (normalised Walsh-Hadamard, n 64 or 128);
 // rows of `cols` values at stride ld (src == dst allowed).
 sycl::event moe_hadamard_rows(sycl::queue &q, int rows, int cols, int ld, const moe_bf16 *src, moe_bf16 *dst, int n);

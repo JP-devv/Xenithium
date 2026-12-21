@@ -125,7 +125,11 @@ kernels::DenseWeights DeviceTensor::dense() const {
   return w;
 }
 
-DenseStore::DenseStore(Fabric &fabric) : fab_(fabric), cards_(static_cast<int>(fabric.size())), t_(fabric.size()) {}
+DenseStore::DenseStore(Fabric &fabric) : DenseStore(fabric, static_cast<int>(fabric.size())) {}
+
+DenseStore::DenseStore(Fabric &fabric, int cards) : fab_(fabric), cards_(cards), t_(static_cast<size_t>(std::max(cards, 0))) {
+  if (cards < 1 || static_cast<size_t>(cards) > fabric.size()) throw std::invalid_argument("dense store: cards 1..the fabric's");
+}
 
 DenseStore::~DenseStore() {
   for (const uint8_t *w : zp_registered_) kernels::w4_clear_zero_points(w);

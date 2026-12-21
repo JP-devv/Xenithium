@@ -166,7 +166,7 @@ struct PairWire {
   // 32-column group): opt-in. Both cards must agree. Two cards only (refused with quad).
   bool i8 = false;
   // Decode, four / five cards: every card's partial takes the value of its IEEE half (clamped to the half range) on
-  // every path - the 1-5-row tree (fp32 words), the owner sums (the halves packed two per word: half the bytes; the
+  // every path - the one-hop sum and the tree of steps not by owner (fp32 words), the owner sums (the halves packed two per word: half the bytes; the
   // copy path is not taken) - so a row's bits do not depend on the path. A numerics change (11 significant bits per
   // operand before the fp32 sum). Every card and every wire of a model alike.
   bool half16 = false;
@@ -206,6 +206,9 @@ sycl::event owner_share(sycl::queue &q, int rows, int n, sycl::ext::oneapi::bflo
 // The columns one work-item of pair_reduce / pair_reduce_rows exchanges: its slot bytes
 // grow with the rows (64 columns at 1-2 rows, 512 B at 3-5, 1 KiB from 6; halved while n is not a multiple). Both cards
 // compute it from the same (rows, n, wire): their items line up.
+// The rows up to which a five-card decode sum of 16-bit operands (PairWire::half16) runs in one hop, not the three-hop
+// tree (XEN_PENTA1_ROWS; the same bits either way).
+int penta_one_rows();
 int pair_cols(int rows, int n, bool bf16);
 int pair_cols_i8(int rows, int n);  // the int8 wire's (PairWire::i8): 64 columns to 3 rows, 256 to 5, 512 to 19, 1,024 from 20; halved while n is not a multiple
 
