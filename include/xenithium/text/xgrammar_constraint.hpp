@@ -51,11 +51,19 @@ const char *xgrammar_kind_name(XgrammarKind k);
 // True when the text looks like a Lark grammar rather than EBNF (vLLM's grammar_is_likely_lark).
 bool grammar_is_lark(const std::string &grammar);
 
+// A second way to start before start_after (a tool call opened inside the reasoning): `token`, once the model's own tokens
+// after it have gone on as the constrained text for `bytes` bytes. Until then nothing is forced: the token alone may be
+// a mention.
+struct StartWith {
+  int32_t token = -1;  // -1 = none
+  int bytes = 0;
+};
+
 // start_after >= 0: the constraint starts after this token (a thinking chat's </think>); every token is allowed before
-// it. nullptr + err (a message for a 400) when the source does not compile.
+// it. start_with: see StartWith. nullptr + err (a message for a 400) when the source does not compile.
 std::shared_ptr<const core::ConstraintSpec> compile_xgrammar_constraint(const XgrammarVocab &vocab, XgrammarKind kind,
                                                                         const std::string &source, int32_t start_after,
-                                                                        std::string &err);
+                                                                        std::string &err, StartWith start_with = {});
 
 // For the gates: as walk_constraint (json_constraint.hpp).
 struct XgrammarWalk {

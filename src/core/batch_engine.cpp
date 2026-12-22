@@ -712,10 +712,9 @@ int32_t BatchEngine::masked_pick(Req &r, const int32_t *ids, const float *vals, 
 
 bool BatchEngine::constrains(const Req &r, const int32_t *t, int n) {
   if (!r.constraint) return false;
-  const int32_t w = r.constraint->waiting_for();
-  if (w < 0) return true;
+  if (r.constraint->waiting_for() < 0) return true;
   for (int j = 0; j < n; ++j)
-    if (t[j] == w) return true;
+    if (r.constraint->starts_at(t[j])) return true;
   return false;
 }
 

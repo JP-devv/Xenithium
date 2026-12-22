@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <atomic>
 #include <exception>
+#include <optional>
 #include <string_view>
 
 #include "xenithium/util/json.hpp"
@@ -197,10 +198,10 @@ class FreeConstraint final : public core::TokenConstraint {
 
 class XgConstraint final : public core::TokenConstraint {
  public:
-  XgConstraint(const xgrammar::CompiledGrammar &g, int64_t vocab, int32_t start_after, std::shared_ptr<const std::vector<uint64_t>> special)
-      : m_(g), wait_(start_after), words_((vocab + 31) / 32), special_(std::move(special)) {}
-  XgConstraint(xgrammar::GrammarMatcher m, int64_t words, int32_t wait, std::shared_ptr<const std::vector<uint64_t>> special)
-      : m_(std::move(m)), wait_(wait), words_(words), special_(std::move(special)) {}
+  XgConstraint(const xgrammar::CompiledGrammar &g, int64_t vocab, int32_t start_after, StartWith with, std::shared_ptr<const std::vector<uint64_t>> special)
+      : m_(g), info_(g.GetTokenizerInfo()), wait_(start_after), with_(with), words_((vocab + 31) / 32), special_(std::move(special)) {}
+  XgConstraint(xgrammar::GrammarMatcher m, xgrammar::TokenizerInfo info, int64_t words, int32_t wait, StartWith with, std::shared_ptr<const std::vector<uint64_t>> special)
+      : m_(std::move(m)), info_(std::move(info)), wait_(wait), with_(with), words_(words), special_(std::move(special)) {}
 
   const uint64_t *allowed() override {
     if (wait_ >= 0 || failed_ || m_.IsTerminated()) return nullptr;
@@ -225,18 +226,27 @@ class XgConstraint final : public core::TokenConstraint {
     return last_;
   }
 
-  int32_t waiting_for() const override { return wait_; }
+  // while a start_with is watched the engine must follow every token: not waiting, nothing masked
+  int32_t waiting_for() const override { return probe_ ? -1 : wait_; }
+  bool starts_at(int32_t token) const override { return wait_ >= 0 && token >= 0 && (token == wait_ || token == with_.token); }
   bool failed() const override { return failed_; }
 
   std::unique_ptr<core::TokenConstraint> clone() const override {
     std::unique_ptr<XgConstraint> c;
     try {
-      c = std::make_unique<XgConstraint>(m_.Fork(), words_, wait_, special_);
+      c = std::make_unique<XgConstraint>(m_.Fork(), info_, words_, wait_, with_, special_);
     } catch (const std::exception& e) {
       xg_failed("fork", e.what());
       return nullptr;  // the engine selects the rows after without masks
     }
     c->failed_ = failed_;
+    c->probe_left_ = probe_left_;
+    if (probe_) try {
+        c->probe_.emplace(probe_->Fork());
+      } catch (const std::exception& e) {
+        xg_failed("fork", e.what());
+        return nullptr;
+      }
     return c;
   }
 
@@ -255,7 +265,7 @@ class XgConstraint final : public core::TokenConstraint {
 
   void accept(int32_t token) override {
     if (wait_ >= 0) {
-      if (token == wait_) wait_ = -1;
+      wait(token);
       return;
     }
     if (failed_ || m_.IsTerminated()) return;
@@ -288,8 +298,44 @@ class XgConstraint final : public core::TokenConstraint {
   bool complete() const { return wait_ < 0 && !failed_ && (m_.IsTerminated() || m_.IsCompleted()); }
 
  private:
+  // One token before the constraint starts. start_with may only be a mention in the reasoning, so it forces nothing: a
+  // copy of the grammar follows the model's own tokens, and takes over once they are the constrained text for
+  // with_.bytes bytes. A token the copy refuses ends the watch, and the wait goes on.
+  void wait(int32_t token) {
+    try {
+      if (probe_) {
+        const auto &text = info_.GetDecodedVocab();
+        if (token != wait_ && probe_->AcceptToken(token)) {
+          probe_left_ -= token >= 0 && static_cast<size_t>(token) < text.size() ? static_cast<int>(text[static_cast<size_t>(token)].size()) : 0;
+          if (probe_left_ > 0) return;
+          m_ = std::move(*probe_);
+          probe_.reset();
+          wait_ = -1;
+          have_ = false;
+          return;
+        }
+        probe_.reset();
+      }
+      if (token == wait_) {
+        wait_ = -1;
+      } else if (token >= 0 && token == with_.token) {
+        probe_.emplace(m_.Fork());
+        probe_left_ = with_.bytes;
+        if (!probe_->AcceptToken(token)) probe_.reset();
+      }
+    } catch (const std::exception& e) {
+      xg_failed("start", e.what());
+      probe_.reset();
+      if (token == wait_) wait_ = -1;
+    }
+  }
+
   xgrammar::GrammarMatcher m_;
-  int32_t wait_;
+  xgrammar::TokenizerInfo info_;                   // the tokens' texts (shared, not a copy of them)
+  std::optional<xgrammar::GrammarMatcher> probe_;  // the copy that follows a start_with
+  int probe_left_ = 0;                             // the bytes it still has to follow
+  int32_t wait_;  // the token waited for, -1 = none (constraining)
+  StartWith with_;
   bool failed_ = false;
   std::vector<uint64_t> mask_;
   int64_t words_;
@@ -300,7 +346,8 @@ class XgConstraint final : public core::TokenConstraint {
 
 class XgSpec final : public core::ConstraintSpec {
  public:
-  XgSpec(xgrammar::CompiledGrammar g, int64_t vocab, int32_t start_after) : g_(std::move(g)), vocab_(vocab), start_after_(start_after) {
+  XgSpec(xgrammar::CompiledGrammar g, int64_t vocab, int32_t start_after, StartWith start_with)
+      : g_(std::move(g)), vocab_(vocab), start_after_(start_after), start_with_(start_with) {
     auto b = std::make_shared<std::vector<uint64_t>>(static_cast<size_t>((vocab + 63) / 64), 0);
     for (const int32_t t : g_.GetTokenizerInfo().GetSpecialTokenIds())
       if (t >= 0 && static_cast<size_t>(t >> 6) < b->size()) (*b)[static_cast<size_t>(t >> 6)] |= uint64_t{1} << (t & 63);
@@ -308,7 +355,7 @@ class XgSpec final : public core::ConstraintSpec {
   }
   std::unique_ptr<core::TokenConstraint> start() const override {
     try {
-      return std::make_unique<XgConstraint>(g_, vocab_, start_after_, special_);
+      return std::make_unique<XgConstraint>(g_, vocab_, start_after_, start_with_, special_);
     } catch (const std::exception& e) {
       xg_failed("start", e.what());
       return std::make_unique<FreeConstraint>();
@@ -319,6 +366,7 @@ class XgSpec final : public core::ConstraintSpec {
   xgrammar::CompiledGrammar g_;
   int64_t vocab_;
   int32_t start_after_;
+  StartWith start_with_;
   std::shared_ptr<const std::vector<uint64_t>> special_;
 };
 
@@ -326,19 +374,19 @@ class XgSpec final : public core::ConstraintSpec {
 
 std::shared_ptr<const core::ConstraintSpec> compile_xgrammar_constraint(const XgrammarVocab &vocab, XgrammarKind kind,
                                                                         const std::string &source, int32_t start_after,
-                                                                        std::string &err) {
+                                                                        std::string &err, StartWith start_with) {
   auto &m = vocab.impl();
   try {
     switch (kind) {
       case XgrammarKind::regex:
-        return std::make_shared<XgSpec>(m.compiler->CompileRegex(source), m.vocab, start_after);
+        return std::make_shared<XgSpec>(m.compiler->CompileRegex(source), m.vocab, start_after, start_with);
       case XgrammarKind::grammar:
         return std::make_shared<XgSpec>(grammar_is_lark(source) ? m.compiler->CompileLark(source) : m.compiler->CompileGrammar(source, "root"),
-                                        m.vocab, start_after);
+                                        m.vocab, start_after, start_with);
       case XgrammarKind::json_schema:
         // Whitespace runs at most 32 bytes, as the native grammar (a greedy model would otherwise emit it forever).
         return std::make_shared<XgSpec>(m.compiler->CompileJSONSchema(source, true, std::nullopt, std::nullopt, true, 32),
-                                        m.vocab, start_after);
+                                        m.vocab, start_after, start_with);
       case XgrammarKind::structural_tag: {
         json::Value v;
         std::string perr;
@@ -349,7 +397,7 @@ std::shared_ptr<const core::ConstraintSpec> compile_xgrammar_constraint(const Xg
         v = structural_tag_format(v);
         if (!resolve_token_names(v, *m.tok, m.markup, err)) return nullptr;
         auto &c = m.tag_compiler ? *m.tag_compiler : *m.compiler;
-        return std::make_shared<XgSpec>(c.CompileStructuralTag(json::dump(v)), m.vocab, start_after);
+        return std::make_shared<XgSpec>(c.CompileStructuralTag(json::dump(v)), m.vocab, start_after, start_with);
       }
     }
   } catch (const std::exception &e) {
@@ -405,7 +453,7 @@ std::shared_ptr<const XgrammarVocab> XgrammarVocab::build(const Tokenizer &, int
 }
 
 std::shared_ptr<const core::ConstraintSpec> compile_xgrammar_constraint(const XgrammarVocab &, XgrammarKind, const std::string &, int32_t,
-                                                                        std::string &err) {
+                                                                        std::string &err, StartWith) {
   err = kOff;
   return nullptr;
 }

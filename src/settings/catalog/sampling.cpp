@@ -94,7 +94,7 @@ constexpr Setting kEntries[] = {
          "`strict`  also one of the offered tools' names, then that tool's parameters with their names, types and required set\n"
          "`off`  calls as the model writes them\n"
          "\n"
-         "Not covered: a call the model starts inside its reasoning (before </think>), or without <tool_call>. The parser still reads those.\n"
+         "Not covered: a call written without <tool_call>, or one inside the reasoning that does not go on with <function=. The parser still reads those.\n"
          "Gives: + no malformed markup in the calls it covers (syntax); + no unknown tool, misnamed or missing parameter or wrong type (strict). Takes: - a "
          "grammar compile per distinct tool list (cached).\n"
          "Output: changes for tool calls the model would have written malformed."},

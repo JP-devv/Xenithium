@@ -793,7 +793,7 @@ struct Server::Impl final : core::EventSink {
   // An xgrammar constraint (regex, grammar, structural tag, or a JSON schema the native grammar refuses), shared as
   // the native ones by its source text.
   std::shared_ptr<const core::ConstraintSpec> constraint_xg(text::XgrammarKind kind, const std::string& source, int32_t start_after,
-                                                            std::string& err) {
+                                                            std::string& err, text::StartWith start_with = {}) {
     std::shared_ptr<const text::XgrammarVocab> xv;
     {
       std::lock_guard<std::mutex> lk(spec_mu);
@@ -808,8 +808,8 @@ struct Server::Impl final : core::EventSink {
       }
       xv = xvocab;
     }
-    return cached_spec(std::string("x") + text::xgrammar_kind_name(kind) + std::to_string(start_after) + ":" + source,
-                       [&](std::string& e) { return text::compile_xgrammar_constraint(*xv, kind, source, start_after, e); }, err);
+    return cached_spec(std::string("x") + text::xgrammar_kind_name(kind) + std::to_string(start_after) + "," + std::to_string(start_with.token) + ":" + source,
+                       [&](std::string& e) { return text::compile_xgrammar_constraint(*xv, kind, source, start_after, e, start_with); }, err);
   }
 
   std::shared_ptr<const core::ConstraintSpec> constraint_for(const Value& schema, bool raw, int32_t start_after, std::string& err) {
@@ -2788,7 +2788,11 @@ struct Server::Impl final : core::EventSink {
       std::string cerr;
       const int32_t after = chat && thinking ? think_end : -1;
       if (xg.on) {
-        sp.constraint = constraint_xg(xg.kind, xg.source, after, cerr);
+        // the output parser also reads a call opened inside the reasoning: the tool grammar starts there once the model has
+        // written <tool_call> and <function= itself (a <tool_call> alone may be a mention, and is never made into a call)
+        text::StartWith with;
+        if (xg.server_chosen && after >= 0) with = {tok.token_id("<tool_call>"), static_cast<int>(std::string_view("\n<function=").size())};
+        sp.constraint = constraint_xg(xg.kind, xg.source, after, cerr, with);
         sp.constraint_optional = xg.server_chosen;
         // the tool-call grammar is the server's own choice, not the client's: a tool list it cannot compile runs the
         // request unconstrained (reported once) instead of failing it

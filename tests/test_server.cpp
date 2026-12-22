@@ -1573,7 +1573,7 @@ void test_cands() {
 // 0 = one token), the state being the tokens accepted so far; optionally it waits for one token first (a </think>).
 class HashMask final : public core::TokenConstraint {
  public:
-  HashMask(int64_t vocab, int per_mille, int32_t wait) : V_(vocab), pm_(per_mille), wait_(wait), m_(static_cast<size_t>((vocab + 63) / 64)) {}
+  HashMask(int64_t vocab, int per_mille, int32_t wait, int32_t with = -1) : V_(vocab), pm_(per_mille), wait_(wait), with_(with), m_(static_cast<size_t>((vocab + 63) / 64)) {}
   const uint64_t *allowed() override {
     if (wait_ >= 0) return nullptr;
     std::fill(m_.begin(), m_.end(), 0);
@@ -1589,12 +1589,15 @@ class HashMask final : public core::TokenConstraint {
   }
   void accept(int32_t t) override {
     if (wait_ >= 0) {
-      if (t == wait_) wait_ = -1;
-      return;
+      if (!starts_at(t)) return;
+      const bool inside = t != wait_;
+      wait_ = -1;
+      if (!inside) return;
     }
     h_ = util_mix(h_ ^ static_cast<uint64_t>(t + 1));
   }
   int32_t waiting_for() const override { return wait_; }
+  bool starts_at(int32_t t) const override { return wait_ >= 0 && (t == wait_ || t == with_); }
   std::unique_ptr<core::TokenConstraint> clone() const override { return std::make_unique<HashMask>(*this); }
   static uint64_t util_mix(uint64_t x) {
     x ^= x >> 33;
@@ -1607,16 +1610,16 @@ class HashMask final : public core::TokenConstraint {
  private:
   int64_t V_;
   int pm_;
-  int32_t wait_;
+  int32_t wait_, with_;
   uint64_t h_ = 1;
   std::vector<uint64_t> m_;
 };
 struct HashMaskSpec final : core::ConstraintSpec {
   int64_t V;
   int pm;
-  int32_t wait;
-  HashMaskSpec(int64_t v, int p, int32_t w) : V(v), pm(p), wait(w) {}
-  std::unique_ptr<core::TokenConstraint> start() const override { return std::make_unique<HashMask>(V, pm, wait); }
+  int32_t wait, with;
+  HashMaskSpec(int64_t v, int p, int32_t w, int32_t also = -1) : V(v), pm(p), wait(w), with(also) {}
+  std::unique_ptr<core::TokenConstraint> start() const override { return std::make_unique<HashMask>(V, pm, wait, with); }
 };
 
 // The candidate rows of a full row as the fake model's halves (FakeModel::logits_cands), for the sampler-level check.
@@ -1777,7 +1780,7 @@ void test_masked_cands() {
       size_t sent = 0;
       for (size_t i = 0; i < cfgs.size(); ++i)
         for (size_t d = 0; d < densities.size(); ++d)
-          for (int w = 0; w < 2; ++w) {
+          for (int w = 0; w < 3; ++w) {  // 2: waits for a token that never comes, started by the other one
             core::SamplingParams p;
             p.temperature = cfgs[i].t;
             p.top_p = cfgs[i].top_p;
@@ -1787,7 +1790,7 @@ void test_masked_cands() {
             p.seed = 300 + 100 * i + 10 * d + w;
             p.max_tokens = 40;
             p.ignore_eos = densities[d] == 0;  // one allowed token: never the EOS by chance
-            p.constraint = std::make_shared<HashMaskSpec>(V, densities[d], w ? wait_tok : -1);
+            p.constraint = std::make_shared<HashMaskSpec>(V, densities[d], w == 2 ? V : w ? wait_tok : -1, w == 2 ? wait_tok : -1);
             const uint64_t id = 1 + i * 100 + d * 10 + static_cast<uint64_t>(w);
             e.submit(id, w ? prompt_of(0, 9) : prompt_of(static_cast<int>(i * 7 + d), 9), p);
             c.wait(++sent, 60);
@@ -1803,7 +1806,8 @@ void test_masked_cands() {
     std::string where;
     for (const auto &[id, toks] : out[0]) {
       const size_t d = ((id - 1) / 10) % 10;
-      HashMask m(V, densities[d], (id - 1) % 10 ? wait_tok : -1);
+      const auto w = (id - 1) % 10;
+      HashMask m(V, densities[d], w == 2 ? V : w ? wait_tok : -1, w == 2 ? wait_tok : -1);
       for (size_t q = 0; q < toks.size(); ++q) {
         const uint64_t *a = m.allowed();
         if (a && !((a[toks[q] >> 6] >> (toks[q] & 63)) & 1)) {
@@ -1816,8 +1820,8 @@ void test_masked_cands() {
     std::printf("masked cands depth %d: full-row path disallowed %d:%s\n", depth, bad0, where.c_str());
     for (const auto &[id, toks] : out[1]) {
       const size_t i = (id - 1) / 100, d = ((id - 1) / 10) % 10;
-      const bool w = (id - 1) % 10;
-      HashMask m(V, densities[d], w ? wait_tok : -1);
+      const auto w = (id - 1) % 10;
+      HashMask m(V, densities[d], w == 2 ? V : w ? wait_tok : -1, w == 2 ? wait_tok : -1);
       for (int32_t t : toks) {
         const uint64_t *a = m.allowed();
         if (a && !((a[t >> 6] >> (t & 63)) & 1)) ++bad;
@@ -1825,9 +1829,9 @@ void test_masked_cands() {
       }
       (void)i;
     }
-    const size_t want = cfgs.size() * densities.size() * 2;
+    const size_t want = cfgs.size() * densities.size() * 3;
     expect(out[0].size() == want && out[0] == out[1] && bad == 0 && bad0 == 0,
-           "masked cands: " + std::to_string(want) + " constrained requests (greedy + sampled, dense / sparse / one-token masks, waiting for a token) on candidate rows == on full rows, every token allowed, depth " +
+           "masked cands: " + std::to_string(want) + " constrained requests (greedy + sampled, dense / sparse / one-token masks, waiting for a token, started early by another) on candidate rows == on full rows, every token allowed, depth " +
                std::to_string(depth) + " (" + std::to_string(bad) + " disallowed)");
     expect(wait_tok >= 0 && calls[0] == 0 && calls[1] > 0 && full[1] < full[0],
            "masked cands: constrained steps served from the candidates (" + std::to_string(calls[1]) + " calls; full-row fetches " + std::to_string(full[0]) + " -> " +
@@ -3917,6 +3921,45 @@ ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
     const auto r = text::walk_xgrammar(*spec, ids);
     expect(think_end >= 0 && spec && r.first_rejected < 0 && r.complete && text::walk_xgrammar(*spec, bad_ids).first_rejected >= 0,
            label + ": xgrammar: a thinking chat is free until </think>, then constrained");
+  }
+  if (const int32_t te = tok.token_id("</think>"), tc = tok.token_id("<tool_call>"); te >= 0 && tc >= 0) {  // a call opened inside the reasoning
+    json::Value tl;
+    json::parse(R"([{"type":"function","function":{"name":"click","parameters":{"type":"object","properties":{}}}}])", tl);
+    const auto spec = text::compile_xgrammar_constraint(*xv, K::structural_tag, json::dump(text::open_chat_format("qwen4")->tool_call_grammar(tl, true, false)), te, err, {tc, 11});
+    auto first = [&](const char *s) { return spec ? text::walk_xgrammar(*spec, tok.encode(s)).first_rejected : -2; };
+    const char *call = "<tool_call>\n<function=click>\n</function>\n</tool_call>";
+    int ok = 0;
+    std::string why;
+    const std::pair<std::string, bool> cases[] = {  // (text, walks)
+        {std::string("so <function= or anything goes here ") + call, true},
+        {"thinking <tool_call>\n<function=click\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>", false},
+        {"I could write <tool_call> here, but no.</think>Done.", true},
+        {"a <tool_call> and a <tool_call>\n<tool_call>\n<b>", true},
+        {std::string("maybe <tool_call> now? yes: ") + call, true},
+        {"maybe <tool_call> now? yes: <tool_call>\n<function=>\n</function>\n</tool_call>", false},
+        {"I could write <tool_call></think>Now. <tool_call>{\"name\": \"click\"}</tool_call>", false},
+        {std::string("thinking </think>Now. ") + call, true},
+        {"thinking </think>Now. <tool_call>{\"name\": \"click\"}</tool_call>", false}};
+    for (const auto &[d, walks] : cases) {
+      const int f = first(d.c_str());
+      if (f != -2 && (f < 0) == walks) ++ok;
+      else why += " [" + d.substr(0, 60) + ": " + std::to_string(f) + "]";
+    }
+    int forced = 0;  // after a mention nothing is masked, on the state and on a copy of it
+    if (spec) {
+      auto k = spec->start();
+      for (const int32_t t : tok.encode("I could write <tool_call>")) k->accept(t);
+      auto c = k->clone();
+      forced += k->allowed() != nullptr;
+      forced += !c || c->allowed() != nullptr;
+      if (c) {
+        for (const int32_t t : tok.encode("\n<function=")) c->accept(t);
+        forced += c->allowed() == nullptr || c->waiting_for() >= 0;  // the copy took the call; the original still watches
+      }
+      forced += k->allowed() != nullptr;
+    }
+    expect(ok == 9 && forced == 0, label + ": tool grammar and the reasoning: a call opened there is checked, a <tool_call> only mentioned forces nothing (" +
+                                       std::to_string(ok) + "/9, " + std::to_string(forced) + ")" + why + " [" + err + "]");
   }
   {  // a complete document offers only EOS
     const auto spec = text::compile_xgrammar_constraint(*xv, K::regex, "ok", -1, err);

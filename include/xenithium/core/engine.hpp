@@ -48,6 +48,8 @@ class TokenConstraint {
   // The token the constraint waits for before it constrains anything (a thinking chat's </think>), -1 = constraining
   // now. While it waits allowed() is null and the request decodes as an unconstrained one (the engine's fast paths).
   virtual int32_t waiting_for() const { return -1; }
+  // Whether this token ends the wait (waiting_for() >= 0): the awaited one, or another that opens the constrained part.
+  virtual bool starts_at(int32_t token) const { return token == waiting_for(); }
   // The constraint stopped constraining (its grammar library failed, or a token it does not allow was accepted): the
   // rest of the output may not follow the format. The engine ends the request with an error (SamplingParams::constraint_optional).
   virtual bool failed() const { return false; }
