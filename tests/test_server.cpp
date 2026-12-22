@@ -2004,6 +2004,68 @@ ConstrainedRun run_constrained(uint64_t seed0, int prompt0, const std::function<
   return out;
 }
 
+// A constraint that fails after 5 tokens: the request ends with an error, or goes on when its constraint is optional
+// (the server's own tool-call grammar).
+struct FailingSpec final : core::ConstraintSpec {
+  struct C final : core::TokenConstraint {
+    int n = 0;
+    const uint64_t *allowed() override { return nullptr; }
+    void accept(int32_t) override { ++n; }
+    bool failed() const override { return n >= 5; }
+    std::unique_ptr<core::TokenConstraint> clone() const override { return std::make_unique<C>(*this); }
+  };
+  std::unique_ptr<core::TokenConstraint> start() const override { return std::make_unique<C>(); }
+};
+void test_constraint_failure() {
+  struct Sink final : core::EventSink {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::map<uint64_t, int> n;
+    std::map<uint64_t, core::Finish> fin;
+    std::map<uint64_t, std::string> err;
+    void on_events(const core::Event *evs, size_t count) override {
+      std::lock_guard<std::mutex> lk(mu);
+      for (size_t i = 0; i < count; ++i) {
+        n[evs[i].id] += evs[i].n;
+        if (evs[i].finish != core::Finish::none) fin[evs[i].id] = evs[i].finish, err[evs[i].id] = evs[i].error;
+      }
+      cv.notify_all();
+    }
+  };
+  for (const int depth : {0, 3}) {
+    FakeModel fm(4, 4096, 16, 4096);
+    fm.rows_max = 16;
+    fm.rich = true;
+    fm.depth = depth;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    core::BatchEngine e(fm, bc);
+    Sink c;
+    e.start(&c);
+    for (uint64_t id = 1; id <= 4; ++id) {  // 1, 2: the client's; 3, 4: optional; even ones sampled
+      core::SamplingParams p;
+      p.temperature = id % 2 ? 0.0f : 0.8f;
+      p.has_seed = true;
+      p.seed = id;
+      p.max_tokens = 40;
+      p.ignore_eos = true;
+      p.constraint = std::make_shared<FailingSpec>();
+      p.constraint_optional = id > 2;
+      e.submit(id, prompt_of(30, 12), p);
+    }
+    {
+      std::unique_lock<std::mutex> lk(c.mu);
+      c.cv.wait_for(lk, std::chrono::seconds(30), [&] { return c.fin.size() == 4; });
+    }
+    e.stop();
+    bool ok = c.fin.size() == 4;
+    for (uint64_t id = 1; id <= 2; ++id) ok = ok && c.fin[id] == core::Finish::error && c.n[id] == 5 && c.err[id].find("structured output") == 0;
+    for (uint64_t id = 3; id <= 4; ++id) ok = ok && c.fin[id] == core::Finish::length && c.n[id] == 40 && c.err[id].empty();
+    expect(ok, "a constraint that fails mid-request: the client's ends with an error after that token, an optional one runs on (depth " + std::to_string(depth) + ")");
+  }
+}
+
 void test_jump_forward() {
   const int V = 4096;
   auto run = [&](int depth, bool tree, int cand_T, bool jf) {
@@ -8189,6 +8251,7 @@ int main() {
   test_cands();
   test_masked_cands();
   test_masked_trees();
+  test_constraint_failure();
   test_jump_forward();
   test_grammar_draft_pick();
   test_constraint_note();
@@ -8196,6 +8259,7 @@ int main() {
   g_mask_sel = true;  // again, candidates selected under the masks
   test_masked_cands();
   test_masked_trees();
+  test_constraint_failure();
   test_jump_forward();
   test_grammar_draft_pick();
   test_cand_fallback();

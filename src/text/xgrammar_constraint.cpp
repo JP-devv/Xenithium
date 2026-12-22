@@ -178,18 +178,20 @@ json::Value structural_tag_format(const json::Value &in) {
 }
 
 // An xgrammar call that throws (an internal check, an allocation) runs on the engine's step threads, where an
-// exception ends the process. Each call is caught here instead: the request's constraint stops constraining (failed_,
-// as after a rejected token) and the server keeps serving everyone else. Reported once per process.
+// exception ends the process. Each call is caught here instead: the request's constraint stops constraining (failed(),
+// as after a rejected token) and the server keeps serving everyone else. The engine ends a request whose client asked for
+// the format with an error; one under the server's own tool-call grammar goes on. Reported once per process.
 namespace {
 void xg_failed(const char* where, const char* what) {
   static std::atomic<bool> told{false};
-  if (!told.exchange(true)) std::fprintf(stderr, "structured output: xgrammar %s failed (%s); that request continues unconstrained\n", where, what);
+  if (!told.exchange(true)) std::fprintf(stderr, "structured output: xgrammar %s failed (%s); a request with its own format ends with an error, one under the tool-call grammar goes on\n", where, what);
 }
-// a request whose matcher could not be made: nothing masked
+// a request whose matcher could not be made: nothing masked, failed from the start
 class FreeConstraint final : public core::TokenConstraint {
  public:
   const uint64_t* allowed() override { return nullptr; }
   void accept(int32_t) override {}
+  bool failed() const override { return true; }
 };
 }  // namespace
 
@@ -224,6 +226,7 @@ class XgConstraint final : public core::TokenConstraint {
   }
 
   int32_t waiting_for() const override { return wait_; }
+  bool failed() const override { return failed_; }
 
   std::unique_ptr<core::TokenConstraint> clone() const override {
     std::unique_ptr<XgConstraint> c;

@@ -643,6 +643,7 @@ struct Server::Impl final : core::EventSink {
     bool tool_parse_log = false;  // XEN_TOOL_PARSE_LOG=1 and the request has tools the parser returns
     size_t remaining = 0;
     bool expired = false;  // a choice waited past the queue deadline: the answer is a 503
+    std::string error;     // the first choice's engine error (a non-streamed answer's 500)
     // prompt_logprobs (an extension parameter): top alternatives per prompt
     // token (-1 = not asked), and its JSON list once the engine sent it (first choice's first event)
     int prompt_lp = -1;
@@ -2788,6 +2789,7 @@ struct Server::Impl final : core::EventSink {
       const int32_t after = chat && thinking ? think_end : -1;
       if (xg.on) {
         sp.constraint = constraint_xg(xg.kind, xg.source, after, cerr);
+        sp.constraint_optional = xg.server_chosen;
         // the tool-call grammar is the server's own choice, not the client's: a tool list it cannot compile runs the
         // request unconstrained (reported once) instead of failing it
         if (!sp.constraint && xg.server_chosen) {
@@ -3584,6 +3586,7 @@ struct Server::Impl final : core::EventSink {
     }
     const bool engine_error =
         finishing && !stopped && (ev.finish == core::Finish::error || ev.finish == core::Finish::expired);
+    if (engine_error && g.error.empty()) g.error = ev.error;
 
     Conn* c = g.conn;
     if (c && g.responses) {  // Responses events / items
@@ -3732,7 +3735,7 @@ struct Server::Impl final : core::EventSink {
           http::write_head(c->out, 503, "application/json", body.size(), g.keep_alive, cors() + "Retry-After: 1\r\n");
           c->out += body;
           mark_dirty(c);
-        } else if (any_error) send_error(c, {500, "engine error", "InternalServerError"}, g.keep_alive);
+        } else if (any_error) send_error(c, {500, g.error.empty() ? "engine error" : g.error, "InternalServerError"}, g.keep_alive);
         else send_json(c, 200, final_body(g), g.keep_alive);
       }
       c->gen = nullptr;

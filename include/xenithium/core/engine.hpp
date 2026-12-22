@@ -48,6 +48,9 @@ class TokenConstraint {
   // The token the constraint waits for before it constrains anything (a thinking chat's </think>), -1 = constraining
   // now. While it waits allowed() is null and the request decodes as an unconstrained one (the engine's fast paths).
   virtual int32_t waiting_for() const { return -1; }
+  // The constraint stopped constraining (its grammar library failed, or a token it does not allow was accepted): the
+  // rest of the output may not follow the format. The engine ends the request with an error (SamplingParams::constraint_optional).
+  virtual bool failed() const { return false; }
   // The tokens the grammar forces next (jump-forward), at most max, without changing the state: a continuation no
   // other output may take before it, split into the longest allowed tokens. Empty = none (or not known). The engine
   // only proposes them as drafts: a different tokenization of the same text by the model is a rejected draft.
@@ -95,6 +98,7 @@ struct SamplingParams {
   int32_t prompt_logprobs = -1;  // >= 0: the prompt's logprobs (echo) + this many top alternatives
   std::unordered_map<int32_t, float> logit_bias;  // added to the logits before sampling (OpenAI logit_bias)
   std::shared_ptr<const ConstraintSpec> constraint;  // structured output: only allowed tokens are picked
+  bool constraint_optional = false;  // the constraint fails mid-request: true = go on without it, false = Finish::error
   // Prefix cache: a prompt position worth a snapshot of the sequence state (the server sets it to
   // where a chat request's generation prompt starts: the conversation's next turn shares everything before it). -1 = none.
   int32_t prefix_mark = -1;

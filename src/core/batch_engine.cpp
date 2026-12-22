@@ -527,6 +527,10 @@ Finish BatchEngine::emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev) {
   if (r.generated == 0) r.t_first = clock::now();
   ++r.generated;
   r.next = tok;
+  if (r.constraint && !r.params.constraint_optional && r.constraint->failed()) {
+    ev.error = "structured output: the constraint failed during the request; the output may not follow the requested format";
+    return Finish::error;
+  }
   if (is_stop(r, tok)) {
     ev.stop_token = true;
     return Finish::stop;
