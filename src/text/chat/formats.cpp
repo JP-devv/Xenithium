@@ -5,8 +5,11 @@
 // tests/data/chat_golden*.json hold the cases of every rule; comments say why a rule exists, the goldens say that it
 // holds.
 #include <algorithm>
+#include <cctype>
+#include <map>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "xenithium/text/chat_formats.hpp"
 
@@ -27,6 +30,28 @@ namespace {
 // JSON) with their schema's names, types and required set. Reasoning markers stay outside it.
 // The markup alone (XEN_TOOL_GRAMMAR syntax): "<function=" any name ">\n", then any number of "<parameter=" any name
 // ">\n" any text "\n</parameter>\n", then the call's end; the name and the values are the model's.
+// Argument text that may quote whole calls ("<tool_call>\n<function" to "</function>\n</tool_call>"): inside one nothing ends the
+// argument, as in the parser. Beside the plain form, not instead of it: a quote the model leaves open must not hold it.
+Value quoting_text(Value excludes) {
+  auto strings = [](const char *s) {
+    Value v = Value::array();
+    v.push(Value::string(s));
+    return v;
+  };
+  Value any = Value::object(), quote = Value::object(), tags = Value::array(), v = Value::object();
+  any.set("type", Value::string("any_text"));
+  quote.set("type", Value::string("tag"));
+  quote.set("begin", Value::string("<tool_call>\n<function"));
+  quote.set("content", std::move(any));
+  quote.set("end", Value::string("</function>\n</tool_call>"));
+  tags.push(std::move(quote));
+  v.set("type", Value::string("triggered_tags"));
+  v.set("triggers", strings("<tool_call>\n<function"));
+  v.set("tags", std::move(tags));
+  if (!excludes.arr.empty()) v.set("excludes", std::move(excludes));
+  return v;
+}
+
 Value qwen_xml_call_markup() {
   auto rx = [](const char *p) {
     Value v = Value::object();
@@ -50,8 +75,11 @@ Value qwen_xml_call_markup() {
   param.set("begin", Value::string("<parameter="));
   param.set("content", seq(rx("[^<>\\n]+>\\n"), std::move(any)));
   param.set("end", Value::string("\n</parameter>\n"));
+  Value quoting = param;
+  quoting.set("content", seq(rx("[^<>\\n]+>\\n"), quoting_text(Value::array())));
   Value ptags = Value::array();
   ptags.push(std::move(param));
+  ptags.push(std::move(quoting));
   Value params = Value::object();
   params.set("type", Value::string("tags_with_separator"));
   params.set("tags", std::move(ptags));
@@ -107,21 +135,34 @@ Value line_of(Value value) {
   return elements("sequence", std::move(list));
 }
 
-// One parameter of a strict call, with the newline after it. A raw value ends where the format's parser ends it, and
-// cannot hold the markup the parser would cut the call at: the client gets the value the grammar saw.
-Value qwen_xml_parameter(const std::string &name, const Value &schema, const Value &tool_schema, ToolArgs parser) {
-  if (plain_string(schema)) {
-    const bool by_line = parser == ToolArgs::qwen4_detector;  // only a "</parameter>" that starts a line ends a value
-    Value text = typed("any_text"), cuts = Value::array(), tag = typed("tag");
-    cuts.push(Value::string("</function>"));
-    if (!by_line)
-      for (const char *mark : {"<parameter=", "</parameter"}) cuts.push(Value::string(mark));
-    text.set("excludes", std::move(cuts));
-    tag.set("begin", Value::string("<parameter=" + name + ">\n"));
-    tag.set("content", std::move(text));
+// One raw string parameter of a strict call, with the newline after it: `begin`, `name` when that is a format of its
+// own, the text. The text ends where the format's parser ends it, and cannot hold the markup the parser would cut the
+// call at: the client gets the value the grammar saw.
+Value raw_parameter(const std::string &begin, const Value &name, ToolArgs parser) {
+  Value cuts = Value::array(), text = typed("any_text"), forms = Value::array();
+  cuts.push(Value::string("</function>"));
+  if (parser != ToolArgs::qwen4_detector)  // there a "</parameter>" inside a line ends the value too
+    for (const char *mark : {"<parameter=", "</parameter"}) cuts.push(Value::string(mark));
+  text.set("excludes", cuts);
+  for (Value content : {text, quoting_text(cuts)}) {
+    if (name.is_object()) {
+      Value list = Value::array();
+      list.push(name);
+      list.push(std::move(content));
+      content = elements("sequence", std::move(list));
+    }
+    Value tag = typed("tag");
+    tag.set("begin", Value::string(begin));
+    tag.set("content", std::move(content));
     tag.set("end", Value::string("\n</parameter>"));
-    return line_of(std::move(tag));
+    forms.push(std::move(tag));
   }
+  return line_of(elements("or", std::move(forms)));
+}
+
+// One declared parameter of a strict call, with the newline after it.
+Value qwen_xml_parameter(const std::string &name, const Value &schema, const Value &tool_schema, ToolArgs parser) {
+  if (plain_string(schema)) return raw_parameter("<parameter=" + name + ">\n", Value(), parser);
   Value props = Value::object(), required = Value::array(), one = typed("object");
   props.set(name, schema);
   required.push(Value::string(name));
@@ -136,18 +177,53 @@ Value qwen_xml_parameter(const std::string &name, const Value &schema, const Val
   return line_of(std::move(value));
 }
 
+// A pattern for the parameter names that are not in `names`, which all start with the same `depth` characters.
+std::string other_names(const std::vector<std::string> &names, size_t depth = 0) {
+  auto escaped = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_' ? std::string(1, c) : std::string("\\") + c; };
+  std::map<char, std::vector<std::string>> next;
+  bool ends = depth == 0;  // a name ends here (or none has begun): one more character is needed
+  for (const auto &n : names)
+    if (n.size() == depth) ends = true;
+    else next[n[depth]].push_back(n);
+  std::string others = "[^<>\\n", known;
+  for (const auto &[c, tail] : next) {
+    others += escaped(c);
+    known += "|" + escaped(c) + other_names(tail, depth + 1);
+  }
+  return "(" + others + "][^<>\\n]*" + known + ")" + (ends ? "" : "?");
+}
+
+// A parameter the schema does not name (additionalProperties `schema`). Null: a schema this form does not hold.
+Value other_parameter(const Value &props, const Value &schema, ToolArgs parser) {
+  std::vector<std::string> names;
+  for (const auto &kv : props.obj) {
+    if (std::ranges::any_of(kv.first, [](char c) { return static_cast<unsigned char>(c) >= 0x80; })) return Value();
+    names.push_back(kv.first);
+  }
+  Value name = typed("regex");
+  name.set("pattern", Value::string(other_names(names) + ">\\n"));
+  if (schema.is_bool() || (schema.is_object() && schema.obj.empty()) || plain_string(schema)) return raw_parameter("<parameter=", name, parser);
+  const std::string *type = schema.get_string("type");
+  if (!type || *type == "string" || schema.get("$ref")) return Value();
+  Value begin = typed("const_string"), value = typed("json_schema"), end = typed("const_string"), list = Value::array();
+  begin.set("value", Value::string("<parameter="));
+  value.set("json_schema", schema);
+  end.set("value", Value::string("\n</parameter>\n"));
+  for (Value *v : {&begin, &name, &value, &end}) list.push(std::move(*v));
+  return elements("sequence", std::move(list));
+}
+
 // A strict call's parameters: the required ones in the schema's order, the optional ones anywhere between them. A
 // grammar that also fixes where the optional ones go makes a model that wrote a later one first leave the earlier one
 // out, or call again to add it. An optional one may repeat (the last value counts). Null: the schema has rules this
-// form does not hold (additionalProperties, anyOf, ...).
+// form does not hold (anyOf, minProperties, ...).
 Value qwen_xml_parameters(const Value &schema, ToolArgs parser) {
   const std::string *type = schema.get_string("type");
   const Value *props = schema.get_object("properties"), *req = schema.get_array("required");
   if (!type || *type != "object" || !props || !refs_in_defs(schema)) return Value();
   for (const auto &kv : schema.obj) {
     const std::string_view k = kv.first;
-    if (k == "additionalProperties" && kv.second.is_bool() && !kv.second.b) continue;
-    if (k != "type" && k != "properties" && k != "required" && k != "description" && k != "title" && k != "$schema" && k != "$defs" && k != "definitions") return Value();
+    if (k != "additionalProperties" && k != "type" && k != "properties" && k != "required" && k != "description" && k != "title" && k != "$schema" && k != "$defs" && k != "definitions") return Value();
   }
   auto is_required = [&](std::string_view name) {
     return req && std::ranges::any_of(req->arr, [&](const Value &r) { return r.is_string() && r.str == name; });
@@ -159,6 +235,11 @@ Value qwen_xml_parameters(const Value &schema, ToolArgs parser) {
   for (const auto &kv : props->obj) {
     if (kv.first.empty() || kv.first.find_first_of("<>\n") != std::string::npos) return Value();
     if (!is_required(kv.first)) optional.push(qwen_xml_parameter(kv.first, kv.second, schema, parser));
+  }
+  if (const Value *more = schema.get("additionalProperties"); more && !(more->is_bool() && !more->b)) {
+    Value other = other_parameter(*props, *more, parser);
+    if (!other.is_object()) return Value();
+    optional.push(std::move(other));
   }
   Value any_optional;
   if (!optional.arr.empty()) {

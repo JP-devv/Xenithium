@@ -4113,6 +4113,30 @@ ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
       }
       expect(got == "11011000", label + ": strict tool call: a raw value ends where each format's parser ends it (" + got + ")");
     }
+    {  // both levels: an argument may quote whole calls; strict: names beyond the schema where it allows them
+      json::Value more;
+      json::parse(R"([{"type":"function","function":{"name":"w","parameters":{"type":"object","properties":{"text":{"type":"string"},"n":{"type":"integer"}},"required":["text"],"additionalProperties":{"type":"string"}}}}])", more);
+      auto made = [](const std::string &ps) { return "<tool_call>\n<function=w>\n" + ps + "</function>\n</tool_call>"; };
+      const std::string plain = made("<parameter=text>\n1\n</parameter>\n"), n = "<parameter=n>\n5\n</parameter>\n", x = "<parameter=x>\ny\n</parameter>\n";
+      const std::string quoting = "<parameter=text>\nA `<tool_call>`:\n" + plain + "\nand `<tool_call>` again.\n</parameter>\n", open = "<parameter=text>\n<tool_call>\n<function=N>\nand so on\n</parameter>\n";
+      const std::tuple<std::string, bool, bool> cases[] = {{made(quoting), true, true}, {made(quoting + n) + "\n" + plain, true, true}, {made(open) + "\n" + plain, true, true},  // (text, syntax, strict)
+                                                           {made(x + "<parameter=text>\n1\n</parameter>\n" + x + n), true, true}, {made(x + n), true, false},
+                                                           {made("<parameter=text>\n1\n</parameter>\n<parameter=n>\nz\n</parameter>\n"), true, false},
+                                                           {made("<parameter=text>\n1\n</parameter>\n<parameter=nn>\nz\n</parameter>\n<parameter=te>\nz\n</parameter>\n"), true, true}};
+      int right = 0;
+      std::string qwhy;
+      for (const char *format : {"qwen4", "qwen38"})
+        for (const bool strict : {false, true}) {
+          const auto spec = text::compile_xgrammar_constraint(*xv, K::structural_tag, json::dump(text::open_chat_format(format)->tool_call_grammar(more, true, strict)), -1, terr);
+          if (!spec) qwhy += " [" + terr + "]";
+          for (const auto &[d, syntax_ok, strict_ok] : cases) {
+            const bool walks = spec && text::walk_xgrammar(*spec, tok.encode(d)).first_rejected < 0;
+            if (walks == (strict ? strict_ok : syntax_ok)) ++right;
+            else qwhy += std::string(" [") + format + (strict ? " strict" : " syntax") + (walks ? " accepted: " : " refused: ") + d.substr(0, 90) + "]";
+          }
+        }
+      expect(right == 28, label + ": tool-call grammar: quoted calls and further names, " + std::to_string(right) + "/28 judged right" + qwhy);
+    }
     // syntax (the XEN_TOOL_GRAMMAR default): any name and any values pass, so a client still sees them; broken markup does not
     const json::Value stag = text::open_chat_format("qwen4")->tool_call_grammar(tools, true, false);
     const auto ss = stag.is_object() ? text::compile_xgrammar_constraint(*xv, K::structural_tag, json::dump(stag), -1, terr) : nullptr;
