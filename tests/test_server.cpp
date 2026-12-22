@@ -4,6 +4,7 @@
 // A small byte-level tokenizer.json is written to a temp dir, so the gate needs no checkpoint.
 #include <algorithm>
 #include <atomic>
+#include <future>
 #include <chrono>
 #include <array>
 #include <cmath>
@@ -36,6 +37,7 @@
 #include "xenithium/server/responses.hpp"
 #include "xenithium/server/request_timings.hpp"
 #include "xenithium/server/server.hpp"
+#include "xenithium/server/spec_cache.hpp"
 #include "xenithium/util/random_hex.hpp"
 #include "xenithium/text/chat.hpp"
 #include "xenithium/text/json_constraint.hpp"
@@ -2218,6 +2220,61 @@ void test_waiting_constraint_not_copied() {
          "constraint: one that still waits is not copied while drafting (" + std::to_string(HashMask::clones) + " copies)");
 }
 
+// The compiled constraints' cache: one compile per key, failures kept, and one client grammar at a time with a bounded wait.
+void test_spec_cache() {
+  using xenithium::server::SpecCache;
+  using Lane = SpecCache::Lane;
+  using namespace std::chrono_literals;
+  const auto spec = std::make_shared<HashMaskSpec>(64, 300, -1);
+  SpecCache cache(50ms);
+  std::atomic<int> compiles{0};
+  const auto good = [&](std::string &) -> SpecCache::Spec { ++compiles; return spec; };
+  const auto bad = [&](std::string &err) -> SpecCache::Spec { ++compiles; err = "no"; return nullptr; };
+  const auto oom = [&](std::string &) -> SpecCache::Spec { ++compiles; throw std::bad_alloc(); };
+  const bool hit = cache.get("a", Lane::open, good).spec == spec && cache.get("a", Lane::single, good).spec == spec && compiles == 1;
+  const bool failed = cache.get("b", Lane::open, bad).err == "no" && cache.get("b", Lane::open, bad).err == "no" && compiles == 2;
+  cache.get("c", Lane::open, oom);
+  const bool again = cache.get("c", Lane::open, good).spec == spec && compiles == 4;
+  expect(hit && failed && again, "spec cache: a key compiles once, a failure is kept, one of memory is not");
+
+  std::promise<void> started, release;
+  std::thread slow([&] {
+    cache.get("slow", Lane::single, [&](std::string &) -> SpecCache::Spec {
+      started.set_value();
+      release.get_future().wait();
+      return spec;
+    });
+  });
+  started.get_future().wait();
+  const auto other = cache.get("other", Lane::single, good), same = cache.get("slow", Lane::single, good);
+  const bool open = cache.get("schema", Lane::open, good).spec == spec, cached = cache.get("a", Lane::single, good).spec == spec;
+  release.set_value();
+  slow.join();
+  expect(other.busy && !other.spec && same.busy && open && cached,
+         "spec cache: while a client's grammar compiles, another is told to retry; schemas and cached grammars are served");
+  expect(cache.get("other", Lane::single, good).spec == spec && cache.get("slow", Lane::single, good).spec == spec,
+         "spec cache: once it is done the others compile, and it is cached");
+}
+
+// tool_grammar and constraint_in_prompt reach the chat request from /v1/responses and /v1/messages.
+void test_structured_fields_pass() {
+  std::string err, param;
+  json::Value req, chat;
+  std::vector<std::string> left_out;
+  const std::string fields = "\"tool_grammar\":\"strict\",\"constraint_in_prompt\":false";
+  const auto passed = [&] {
+    const std::string *g = chat.get_string("tool_grammar");
+    const json::Value *n = chat.get("constraint_in_prompt");
+    return g && *g == "strict" && n && n->is_bool() && !n->b;
+  };
+  json::parse("{\"input\":\"x\"," + fields + "}", req, &err);
+  const bool responses = xenithium::server::responses::to_chat(req, chat, err, param, &left_out) && passed();
+  chat = {};
+  json::parse("{\"max_tokens\":4,\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]," + fields + "}", req, &err);
+  const bool messages = xenithium::server::messages::to_chat(req, chat, err, param, true) && passed();
+  expect(responses && messages, "server: tool_grammar and constraint_in_prompt pass through /v1/responses and /v1/messages");
+}
+
 // Constrained requests verify draft trees (each walked row under the mask its path left): == plain decoding, with and
 // without candidate rows, and the trees are verified (not cut to chains).
 void test_masked_trees() {
@@ -3920,7 +3977,7 @@ ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
       {K::structural_tag,
        R"({"type":"structural_tag","format":{"type":"triggered_tags","triggers":["<f>"],"tags":[{"type":"tag","begin":"<f>","content":{"type":"json_schema","json_schema":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}},"end":"</f>"}]}})",
        {"just text", "call <f>{\"a\": 1}</f> done"}, {"call <f>{\"a\": \"x\"}</f>", "call <f>{\"b\": 1}</f>"}},
-      {K::structural_tag,  // vLLM's older form
+      {K::structural_tag,  // the older form
        R"({"structures":[{"begin":"<f>","schema":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]},"end":"</f>"}],"triggers":["<f>"]})",
        {"x <f>{\"a\": 2}</f>"}, {"x <f>{\"a\": true}</f>"}},
   };
@@ -4129,7 +4186,7 @@ ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
     std::vector<int32_t> tb = tok.encode("Sure. ");
     tb.push_back(tc);
     for (int32_t t : tok.encode(R"({"nam": 1})")) tb.push_back(t);
-    // the trigger spelled as plain text is still the tag's begin (matched by bytes, as vLLM's vocabulary does)
+    // the trigger spelled as plain text is still the tag's begin (matched by bytes)
     std::vector<int32_t> tsp = tok.encode("Sure. ");
     for (int32_t t : tok.encode_data("<tool_call>")) tsp.push_back(t);
     for (int32_t t : tok.encode(R"({"nam": 1})")) tsp.push_back(t);
@@ -6374,9 +6431,17 @@ void test_server(const std::string &tokdir) {
     expect(st == 400, "server: an invalid guided_regex answers 400");
     post(r.base + "/v1/completions", "{\"prompt\":\"x\",\"guided_grammar\":5}", &st);
     expect(st == 400, "server: a guided_grammar that is not a string answers 400");
-    const json::Value two = post(r.base + "/v1/completions", "{\"prompt\":\"x\",\"guided_regex\":\"a\",\"guided_json\":{\"type\":\"string\"}}", &st);
+    const json::Value two = post(r.base + "/v1/completions", "{\"prompt\":\"x\",\"guided_regex\":\"a\",\"guided_grammar\":\"root ::= \\\"a\\\"\"}", &st);
     const std::string two_s = json::dump(two);
     expect(st == 400 && two_s.find("only one kind") != std::string::npos, "server: two kinds of structured output in one request answer 400 (" + two_s.substr(0, 160) + ")");
+    for (const char* both : {"\"guided_json\":{\"type\":\"string\"},\"guided_choice\":[\"a\"]", "\"guided_json\":{\"type\":\"string\"},\"guided_regex\":\"a\"",
+                             "\"guided_regex\":\"a\",\"structured_outputs\":{\"json\":{\"type\":\"string\"}}",
+                             "\"guided_choice\":[\"a\"],\"structured_outputs\":{\"json\":{\"type\":\"string\"}}"}) {
+      post(r.base + "/v1/completions", std::string("{\"prompt\":\"x\",\"max_tokens\":4,") + both + "}", &st);
+      expect(st == 200, std::string("server: a schema or choices next to another guided field is served, as before regex and grammars (") + both + ": " + std::to_string(st) + ")");
+    }
+    const std::string long_s = json::dump(post(r.base + "/v1/completions", "{\"prompt\":\"x\",\"guided_regex\":\"" + std::string(300000, 'a') + "\"}", &st));
+    expect(st == 400 && long_s.find("longer than 262144 bytes") != std::string::npos, "server: a guided_regex past the size limit answers 400 (" + long_s.substr(0, 160) + ")");
     post(r.base + "/v1/completions", "{\"prompt\":\"x\",\"max_tokens\":4,\"guided_regex\":\"a\",\"response_format\":{\"type\":\"text\"}}", &st);
     expect(st == want, "server: response_format text next to a guided field is no second kind (" + std::to_string(st) + ")");
     post(r.base + "/v1/completions", "{\"prompt\":\"x\",\"max_tokens\":4,\"guided_json\":{\"type\":\"string\"},\"response_format\":{\"type\":\"json_object\"}}", &st);
@@ -9024,6 +9089,8 @@ int main() {
   test_masked_trees();
   test_constraint_failure();
   test_jump_forward();
+  test_spec_cache();
+  test_structured_fields_pass();
   test_foreign_draft_cands();
   test_waiting_constraint_not_copied();
   test_grammar_draft_pick();

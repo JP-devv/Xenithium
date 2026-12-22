@@ -46,6 +46,7 @@
 #include "xenithium/server/request_log.hpp"
 #include "xenithium/server/request_timings.hpp"
 #include "xenithium/server/responses.hpp"
+#include "xenithium/server/spec_cache.hpp"
 #include "xenithium/text/json_constraint.hpp"
 #include "xenithium/text/xgrammar_constraint.hpp"
 #include "xenithium/util/env.hpp"
@@ -133,6 +134,7 @@ json::Value with_constraint_note(const json::Value& messages, const std::string&
 namespace {
 
 constexpr size_t kMaxChoices = 128;  // OpenAI's `n` bound
+constexpr size_t kMaxGrammarBytes = 256 * 1024;  // a client's regex, grammar, structural tag or schema for xgrammar
 
 // The console's endpoints (docs/engine-endpoints.md): the events stream's tick interval (asked values are clamped),
 // its heartbeat, how many streams one server feeds; drain's deadline; a client name's length.
@@ -345,6 +347,7 @@ struct XgRequest {
   text::XgrammarKind kind = text::XgrammarKind::regex;
   std::string source, param;
   bool server_chosen = false;  // the server's own grammar (tool calls): one it cannot compile runs unconstrained
+  bool client_text = true;     // the source holds text a client wrote (SpecCache::Lane::single)
 };
 
 // `response_format` (OpenAI) and the guided_json / guided_choice extensions become a JSON schema
@@ -354,18 +357,23 @@ bool parse_response_format(const Value& r, Value& schema, bool& have, bool& raw,
   have = false;
   raw = false;
   xg = {};
-  {  // one kind of guided constraint per request (vLLM's rule): two would silently drop one. response_format is not
-     // counted: a guided field next to it takes precedence, as before these fields were checked
-    std::vector<std::string> given;
-    for (const char* k : {"guided_json", "guided_choice", "guided_regex", "guided_grammar"})
-      if (const Value* v = r.get(k); v && !v->is_null()) given.push_back(k);
-    if (const Value* so = r.get("structured_outputs"); so && so->is_object())
-      for (const char* k : {"json", "choice", "regex", "grammar", "structural_tag", "json_object"})
-        if (const Value* v = so->get(k); v && !v->is_null() && !(v->is_bool() && !v->b)) given.push_back(std::string("structured_outputs.") + k);
-    if (given.size() > 1) {
+  // A schema or a choice list wins over every other field, as it did when it was the only kind served; two of the
+  // other kinds without one are refused, since one of them would be dropped silently.
+  const Value* so_kinds = r.get_object("structured_outputs");
+  const auto given = [](const Value* o, const char* k) {
+    const Value* v = o ? o->get(k) : nullptr;
+    return v && !v->is_null() && !(v->is_bool() && !v->b);
+  };
+  if (!given(&r, "guided_json") && !r.get_array("guided_choice") && !given(so_kinds, "json") && !given(so_kinds, "choice")) {
+    std::vector<std::string> kinds;
+    for (const char* k : {"guided_regex", "guided_grammar"})
+      if (given(&r, k)) kinds.push_back(k);
+    for (const char* k : {"regex", "grammar", "structural_tag", "json_object"})
+      if (given(so_kinds, k)) kinds.push_back(std::string("structured_outputs.") + k);
+    if (kinds.size() > 1) {
       std::string list;
-      for (const auto& g : given) list += (list.empty() ? "" : ", ") + g;
-      err = {400, "only one kind of structured output per request (given: " + list + ")", "BadRequestError", given[1]};
+      for (const auto& k : kinds) list += (list.empty() ? "" : ", ") + k;
+      err = {400, "only one kind of structured output per request (given: " + list + ")", "BadRequestError", kinds[1]};
       return false;
     }
   }
@@ -389,8 +397,6 @@ bool parse_response_format(const Value& r, Value& schema, bool& have, bool& raw,
     have = true;
     return true;
   };
-  if (const Value* g = r.get("guided_regex"); g && !g->is_null()) return take(text::XgrammarKind::regex, *g, "guided_regex");
-  if (const Value* g = r.get("guided_grammar"); g && !g->is_null()) return take(text::XgrammarKind::grammar, *g, "guided_grammar");
   if (const Value* g = r.get("guided_json"); g && !g->is_null()) {
     if (g->is_object()) {
       schema = *g;
@@ -425,7 +431,7 @@ bool parse_response_format(const Value& r, Value& schema, bool& have, bool& raw,
     raw = true;  // guided_choice emits the choice text itself
     return true;
   }
-  if (const Value* so = r.get_object("structured_outputs")) {
+  if (const Value* so = so_kinds; so && (given(so, "json") || given(so, "choice") || (!given(&r, "guided_regex") && !given(&r, "guided_grammar")))) {
     if (const Value* j = so->get("json"); j && !j->is_null()) {
       Value pick = Value::object();
       pick.set("guided_json", *j);
@@ -450,6 +456,8 @@ bool parse_response_format(const Value& r, Value& schema, bool& have, bool& raw,
     err = {400, "structured_outputs supports json, regex, choice, grammar, json_object and structural_tag", "BadRequestError", "structured_outputs"};
     return false;
   }
+  if (const Value* g = r.get("guided_regex"); g && !g->is_null()) return take(text::XgrammarKind::regex, *g, "guided_regex");
+  if (const Value* g = r.get("guided_grammar"); g && !g->is_null()) return take(text::XgrammarKind::grammar, *g, "guided_grammar");
   const Value* rf = r.get("response_format");
   if (!rf || rf->is_null()) return true;
   if (!rf->is_object()) {
@@ -780,8 +788,7 @@ struct Server::Impl final : core::EventSink {
   // Structured output: the vocabulary trie is built on first use; compiled grammars are
   // shared by schema text (and the token they start after), up to 64.
   std::shared_ptr<const text::ConstraintVocab> cvocab;
-  std::unordered_map<std::string, std::shared_ptr<const core::ConstraintSpec>> specs;
-  std::unordered_map<std::string, std::string> failed_specs;  // key -> the compile's error (the same source fails the same way)
+  SpecCache specs;  // the compiled constraints by kind, start and source
   int32_t think_end = -1, think_begin = -1;
   std::vector<int32_t> parser_markup;  // special tokens a chat output parser reads as text (Detokenizer::keep_special)
   int32_t im_start = -1;  // a chat prompt's last message header (<|im_start|>, flint: <|assistant|>) = the prefix cache's mark
@@ -789,13 +796,15 @@ struct Server::Impl final : core::EventSink {
 
   std::mutex left_out_mu;  // left_out_seen: the prepare threads share it
   std::unordered_set<std::string> left_out_seen;  // the tool types log_left_out_tools has named
-  std::mutex spec_mu;  // cvocab, xvocab and specs: the prepare threads share them
+  std::mutex spec_mu;  // cvocab and xvocab: the prepare threads share them
   std::shared_ptr<const text::XgrammarVocab> xvocab;  // xgrammar's view of the vocabulary, built on first use
   std::string xvocab_err;  // why it could not be (built without xgrammar, ...): every such request answers it
   // An xgrammar constraint (regex, grammar, structural tag, or a JSON schema the native grammar refuses), shared as
-  // the native ones by its source text.
-  std::shared_ptr<const core::ConstraintSpec> constraint_xg(text::XgrammarKind kind, const std::string& source, int32_t start_after,
-                                                            std::string& err, text::StartWith start_with = {}) {
+  // the native ones by its source text. lane: single for a source a client wrote.
+  SpecCache::Result constraint_xg(text::XgrammarKind kind, const std::string& source, int32_t start_after, SpecCache::Lane lane,
+                                  text::StartWith start_with = {}) {
+    if (lane == SpecCache::Lane::single && source.size() > kMaxGrammarBytes)
+      return {.spec = nullptr, .err = "longer than " + std::to_string(kMaxGrammarBytes) + " bytes (" + std::to_string(source.size()) + ")"};
     std::shared_ptr<const text::XgrammarVocab> xv;
     {
       std::lock_guard<std::mutex> lk(spec_mu);
@@ -804,17 +813,14 @@ struct Server::Impl final : core::EventSink {
         xvocab = text::XgrammarVocab::build(tok, v, cfg.eos_ids, parser_markup, xvocab_err);
         if (!xvocab && xvocab_err.empty()) xvocab_err = "xgrammar could not be set up";
       }
-      if (!xvocab) {
-        err = xvocab_err;
-        return nullptr;
-      }
+      if (!xvocab) return {.spec = nullptr, .err = xvocab_err};
       xv = xvocab;
     }
-    return cached_spec(std::string("x") + text::xgrammar_kind_name(kind) + std::to_string(start_after) + "," + std::to_string(start_with.token) + ":" + source,
-                       [&](std::string& e) { return text::compile_xgrammar_constraint(*xv, kind, source, start_after, e, start_with); }, err);
+    return specs.get(std::string("x") + text::xgrammar_kind_name(kind) + std::to_string(start_after) + "," + std::to_string(start_with.token) + ":" + source,
+                     lane, [&](std::string& e) { return text::compile_xgrammar_constraint(*xv, kind, source, start_after, e, start_with); });
   }
 
-  std::shared_ptr<const core::ConstraintSpec> constraint_for(const Value& schema, bool raw, int32_t start_after, std::string& err) {
+  SpecCache::Result constraint_for(const Value& schema, bool raw, int32_t start_after) {
     std::shared_ptr<const text::ConstraintVocab> cv;
     {
       std::lock_guard<std::mutex> lk(spec_mu);
@@ -824,60 +830,8 @@ struct Server::Impl final : core::EventSink {
       }
       cv = cvocab;
     }
-    return cached_spec((raw ? "c" : "s") + std::to_string(start_after) + ":" + json::dump(schema),
-                       [&](std::string& e) { return text::compile_json_constraint(schema, raw, cv, start_after, e); }, err);
-  }
-
-  // A compiled grammar by its key: from the cache, or compiled here outside spec_mu (a big grammar takes tens of ms:
-  // the other prepare threads go on); a request for a key already compiling waits for that compile (once per key).
-  struct SpecSlot {
-    std::shared_ptr<const core::ConstraintSpec> spec;
-    std::string err;
-    bool done = false;
-  };
-  std::unordered_map<std::string, std::shared_ptr<SpecSlot>> compiling;  // spec_mu
-  std::condition_variable spec_cv;
-  std::shared_ptr<const core::ConstraintSpec> cached_spec(std::string key, const std::function<std::shared_ptr<const core::ConstraintSpec>(std::string&)>& make,
-                                                          std::string& err) {
-    std::unique_lock<std::mutex> lk(spec_mu);
-    if (const auto it = specs.find(key); it != specs.end()) return it->second;
-    if (const auto it = failed_specs.find(key); it != failed_specs.end()) {
-      err = it->second;
-      return nullptr;
-    }
-    if (const auto it = compiling.find(key); it != compiling.end()) {
-      const auto slot = it->second;
-      spec_cv.wait(lk, [&] { return slot->done; });
-      if (!slot->spec) err = slot->err;
-      return slot->spec;
-    }
-    const auto slot = std::make_shared<SpecSlot>();
-    compiling.emplace(key, slot);
-    lk.unlock();
-    std::string e;
-    std::shared_ptr<const core::ConstraintSpec> spec;
-    try {
-      spec = make(e);
-    } catch (const std::exception& x) {
-      e = x.what();
-    } catch (...) {
-      e = "the grammar could not be compiled";
-    }
-    lk.lock();
-    slot->spec = spec;
-    slot->err = e;
-    slot->done = true;
-    compiling.erase(key);
-    if (spec) {
-      if (specs.size() >= 64) specs.clear();
-      specs.emplace(std::move(key), spec);
-    } else if (e.find("bad_alloc") == std::string::npos) {  // out of memory may pass: compiled again next time
-      if (failed_specs.size() >= 64) failed_specs.clear();
-      failed_specs.emplace(std::move(key), e);
-    }
-    spec_cv.notify_all();
-    if (!spec) err = e;
-    return spec;
+    return specs.get((raw ? "c" : "s") + std::to_string(start_after) + ":" + json::dump(schema), SpecCache::Lane::open,
+                     [&](std::string& e) { return text::compile_json_constraint(schema, raw, cv, start_after, e); });
   }
 
   ~Impl() override {
@@ -2807,6 +2761,7 @@ struct Server::Impl final : core::EventSink {
             xg.source = json::dump(tag);
             xg.param = "tools";
             xg.server_chosen = true;
+            xg.client_text = level == 2;  // the offered tools' schemas; syntax is one fixed text
             constrained = true;
           }
       }
@@ -2868,34 +2823,39 @@ struct Server::Impl final : core::EventSink {
           }
     }
     if (constrained) {  // a thinking chat is constrained after its reasoning ends (</think>)
-      std::string cerr;
       const int32_t after = chat && thinking ? think_end : -1;
+      auto refuse = [&](const SpecCache::Result& c, const std::string& param) {
+        ApiError e{c.busy ? 503 : 400, "structured output: " + c.err, c.busy ? "ServiceUnavailableError" : "BadRequestError", param};
+        if (c.busy) e.retry_after_s = 1;
+        return send_error(e);
+      };
       if (xg.on) {
         // the output parser also reads a call opened inside the reasoning: the tool grammar starts there once the model has
         // written <tool_call> and <function= itself (a <tool_call> alone may be a mention, and is never made into a call)
         text::StartWith with;
         if (xg.server_chosen && after >= 0) with = {tok.token_id("<tool_call>"), static_cast<int>(std::string_view("\n<function=").size())};
-        sp.constraint = constraint_xg(xg.kind, xg.source, after, cerr, with);
+        const SpecCache::Result c = constraint_xg(xg.kind, xg.source, after, xg.client_text ? SpecCache::Lane::single : SpecCache::Lane::open, with);
+        sp.constraint = c.spec;
         sp.constraint_optional = xg.server_chosen;
         // the tool-call grammar is the server's own choice, not the client's: a tool list it cannot compile runs the
         // request unconstrained (reported once) instead of failing it
         if (!sp.constraint && xg.server_chosen) {
           static std::once_flag told;
-          std::call_once(told, [&] { std::fprintf(stderr, "server: tool-call grammar not compiled (%s); such requests run unconstrained\n", cerr.c_str()); });
+          std::call_once(told, [&] { std::fprintf(stderr, "server: tool-call grammar not compiled (%s); such requests run unconstrained\n", c.err.c_str()); });
         } else if (!sp.constraint) {
-          return send_error({400, "structured output: " + cerr, "BadRequestError", xg.param});
+          return refuse(c, xg.param);
         }
       } else {
         const Value& s = raw_choice ? *constraint_schema.get("enum") : constraint_schema;
-        sp.constraint = constraint_for(s, raw_choice, after, cerr);
+        SpecCache::Result c = constraint_for(s, raw_choice, after);
         // A schema the native grammar cannot express (pattern, if/then/else, ...): xgrammar, when it is built in.
-        if (!sp.constraint && !raw_choice && text::xgrammar_available()) {
-          std::string xerr;
-          sp.constraint = constraint_xg(text::XgrammarKind::json_schema, json::dump(s), after, xerr);
-          if (!sp.constraint) cerr += " (xgrammar: " + xerr + ")";
+        if (!c.spec && !raw_choice && text::xgrammar_available()) {
+          SpecCache::Result x = constraint_xg(text::XgrammarKind::json_schema, json::dump(s), after, SpecCache::Lane::single);
+          if (!x.spec) x.err = c.err + " (xgrammar: " + x.err + ")";
+          c = std::move(x);
         }
-        if (!sp.constraint)
-          return send_error({400, "structured output: " + cerr, "BadRequestError", raw_choice ? "guided_choice" : "response_format"});
+        sp.constraint = c.spec;
+        if (!sp.constraint) return refuse(c, raw_choice ? "guided_choice" : "response_format");
       }
     }
     bool& echo = p.echo;
