@@ -3886,14 +3886,16 @@ ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
     const char *src = R"({"type":"structural_tag","format":{"type":"json_schema","json_schema":{"const":{"token":"abc"}}}})";
     std::string e1, e2;
     const auto s1 = text::compile_xgrammar_constraint(*xv, K::structural_tag, src, -1, e1);
-    const auto good = s1 ? text::walk_xgrammar(*s1, tok.encode(R"({"token": "abc"})")) : text::XgrammarWalk{0, false};
-    const auto bad = s1 ? text::walk_xgrammar(*s1, tok.encode(R"({"token": 5})")) : text::XgrammarWalk{};
+    // a const is matched as its compact JSON text
+    const auto good = s1 ? text::walk_xgrammar(*s1, tok.encode(R"({"token":"abc"})")) : text::XgrammarWalk{0, false};
+    const auto bad = s1 ? text::walk_xgrammar(*s1, tok.encode(R"({"token":5})")) : text::XgrammarWalk{};
     json::Value tl;
     json::parse(R"([{"type":"function","function":{"name":"login","parameters":{"type":"object","properties":{"auth":{"type":"object","properties":{"token":{"type":"string"}},"default":{"token":"no such token"}}},"required":["auth"]}}}])", tl);
     const json::Value tag = text::open_chat_format("qwen4")->tool_call_grammar(tl, true, true);
     const auto s2 = text::compile_xgrammar_constraint(*xv, K::structural_tag, json::dump(tag), -1, e2);
     expect(s1 && good.first_rejected < 0 && good.complete && bad.first_rejected >= 0 && s2,
-           label + ": a schema's own \"token\" keys stay as sent (const, a strict tool's default) [" + e1 + "] [" + e2 + "]");
+           label + ": a schema's own \"token\" keys stay as sent (const: refused at " + std::to_string(good.first_rejected) + " / " +
+               std::to_string(bad.first_rejected) + "; a strict tool's default) [" + e1 + "] [" + e2 + "]");
   }
   {  // errors are messages, not crashes
     std::string e1, e2, e3;
