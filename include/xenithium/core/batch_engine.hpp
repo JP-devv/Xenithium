@@ -624,7 +624,7 @@ class BatchEngine final : public Engine {
     // how often its allowed candidates could not decide a row (an average: a miss counts 1); above kCandMiss the
     // request asks for full rows, with a step on candidates every kCandProbe to see whether that changed
     mutable float cand_miss = 0.0f;
-    mutable uint32_t cand_probe = 0;  // the drafts are the grammar's forced tokens (BatchConfig::jump_forward)
+    mutable uint32_t cand_probe = 0;  // the steps it asked for full rows since (kCandProbe)
     bool lay_draft = false;  // drafting in pick_layout's last layout (kept unless another leads by kLayStick)
     bool lay_deep = false;  // in pick_deep's deeper class (kept likewise)
     std::vector<float> conf;  // its drafts' probabilities under the drafter (StepModel::draft_probs; empty: unknown)
@@ -645,6 +645,28 @@ class BatchEngine final : public Engine {
   void loop();
   bool is_stop(const Req &r, int32_t tok) const;
   bool jump_forward(Req &r);
+  // One request's drafts against its grammar (jump_forward).
+  struct DraftWalk {
+    DraftCands cands{};  // the drafter's candidates per position
+    bool tree = false;   // the drafts came as a tree
+    int rejected = 0;    // drafts ruled out: from the first to the chain's end, or a tree's dropped nodes
+    int picked = 0;      // of those, replaced by a candidate
+    bool forced = false;  // the grammar's forced tokens were put in
+  };
+  static constexpr int kLogForced = 4;  // the forced tokens XEN_GRAMMAR_DRAFT_LOG looks ahead
+  // The candidate of that rank (0 = best), or -1 when it is outside the vocabulary: a mask has no bit for it and a
+  // verify row no embedding.
+  int32_t draft_cand(const DraftCands &c, int pos, int rank) const;
+  void log_rejected(Req &r, const DraftWalk &w, int pos, const uint64_t *mask, TokenConstraint &c);
+  // Puts the best candidate c allows at the ruled-out draft (c accepts it); false = none.
+  bool pick_draft(Req &r, const DraftWalk &w, int pos, TokenConstraint &c) const;
+  // r's chain on c (the state before its first draft), at most `rows` drafts after it.
+  void walk_chain(Req &r, DraftWalk &w, TokenConstraint &c, int rows);
+  // A constraint that cannot copy itself: the first draft only, against its mask.
+  void check_first_draft(Req &r, DraftWalk &w);
+  // Which nodes of r's tree the grammar allows (index 0 = the root, always kept); a dropped node takes those under it.
+  static std::vector<char> allowed_nodes(const Req &r, std::unique_ptr<TokenConstraint> root);
+  void walk_tree(Req &r, DraftWalk &w, std::unique_ptr<TokenConstraint> root);
   static constexpr float kCandMiss = 0.15f;
   static constexpr uint32_t kCandProbe = 16;
   static void cand_observe(const Req &r, bool decided);
