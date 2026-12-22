@@ -1,7 +1,6 @@
 // Xenithium · the server's compiled output constraints (structured output) by their source, compiled once per key on the
-// prepare threads. A compile cannot be interrupted and a short client grammar can take very long, so at most one
-// grammar a client wrote compiles at a time: the others wait a bounded time, then are told to retry, and the other
-// prepare threads keep serving.
+// prepare threads. At most one grammar a client wrote compiles at a time: the others wait a bounded time, then are
+// told to retry, and the other prepare threads keep serving.
 #pragma once
 
 #include <chrono>
@@ -11,6 +10,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -27,10 +27,14 @@ class SpecCache {
     open,    // compiles at once
     single,  // a client's grammar: one at a time, a bounded wait
   };
+  // Thrown by a compile that could not judge its source: the result is `busy` and nothing is kept.
+  struct Retry : std::runtime_error {
+    using std::runtime_error::runtime_error;
+  };
   struct Result {
     Spec spec;         // null: err says why
     std::string err;
-    bool busy = false;  // the wait ran out (Lane::single): the same request may work later
+    bool busy = false;  // the wait ran out (Lane::single) or a Retry: the same request may work later
   };
 
   explicit SpecCache(std::chrono::milliseconds max_wait = std::chrono::seconds(2)) : max_wait_(max_wait) {}

@@ -643,5 +643,10 @@ required / named) and prompt logprobs (`prompt_logprobs`, echo + logprobs) are o
 error (500, or an error event in a stream).
 A schema (`guided_json`, `structured_outputs` json) or a choice list wins over the other guided fields of its request; two
 of the other kinds without one answer 400. A grammar for xgrammar is at most 256 KiB, and one a client wrote compiles at
-a time: a request that waits 2 s for another's compile answers 503 with Retry-After. The compile itself has no time or
-memory limit. `/v1/responses` and `/v1/messages` take `tool_grammar` and `constraint_in_prompt` too.
+a time: a request that waits 2 s for another's compile answers 503 with Retry-After. It is compiled in a
+process of its own first (`xenithium-grammar-check`, beside the server): one that takes over 5 s or 4 GiB answers 400. `/v1/responses` and `/v1/messages` take `tool_grammar` and `constraint_in_prompt` too.
+
+Without xgrammar, a JSON schema or a choice list is still served faster than token by token: its token mask is applied
+on the card, its draft trees are verified under the mask, and `XEN_JUMP_FORWARD` and `XEN_GRAMMAR_DRAFT_PICK` apply. The
+tokens are those the mask over the full row gives. What changes a reply is `XEN_CONSTRAINT_IN_PROMPT` (the prompt); and a
+schema whose constraint fails mid-request now ends the request with an error instead of going on unconstrained.

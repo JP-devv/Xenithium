@@ -170,6 +170,9 @@ struct Config {
   // Structured output: the logits row length the token masks cover (0 = the tokenizer's
   // ids) and the ids that may end a constrained document.
   int64_t vocab = 0;
+  // The program that compiles a client's grammar before the server does (server/grammar_checker.hpp), with its model
+  // arguments; the server adds the vocabulary's. Empty: not checked.
+  std::vector<std::string> grammar_check;
   std::vector<int32_t> eos_ids;
   // Threads that parse, render and tokenize generation requests, so a long prompt or a
   // first grammar compile does not stall the loop's streams. 0 = on the loop thread. Requests with image or video

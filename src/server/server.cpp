@@ -40,6 +40,7 @@
 #include "xenithium/server/alerts.hpp"
 #include "xenithium/server/api_keys.hpp"
 #include "xenithium/server/engine_api.hpp"
+#include "xenithium/server/grammar_checker.hpp"
 #include "xenithium/server/local_caller.hpp"
 #include "xenithium/server/messages.hpp"
 #include "xenithium/server/placeholder_literals.hpp"
@@ -789,6 +790,7 @@ struct Server::Impl final : core::EventSink {
   // shared by schema text (and the token they start after), up to 64.
   std::shared_ptr<const text::ConstraintVocab> cvocab;
   SpecCache specs;  // the compiled constraints by kind, start and source
+  std::unique_ptr<GrammarChecker> checker;  // made with xvocab; null: cfg.grammar_check is empty
   int32_t think_end = -1, think_begin = -1;
   std::vector<int32_t> parser_markup;  // special tokens a chat output parser reads as text (Detokenizer::keep_special)
   int32_t im_start = -1;  // a chat prompt's last message header (<|im_start|>, flint: <|assistant|>) = the prefix cache's mark
@@ -812,12 +814,33 @@ struct Server::Impl final : core::EventSink {
         const int64_t v = cfg.vocab > 0 ? cfg.vocab : tok.vocab_size();
         xvocab = text::XgrammarVocab::build(tok, v, cfg.eos_ids, parser_markup, xvocab_err);
         if (!xvocab && xvocab_err.empty()) xvocab_err = "xgrammar could not be set up";
+        if (xvocab && !cfg.grammar_check.empty()) checker = std::make_unique<GrammarChecker>(checker_command(v), GrammarChecker::Limits{});
       }
       if (!xvocab) return {.spec = nullptr, .err = xvocab_err};
       xv = xvocab;
     }
     return specs.get(std::string("x") + text::xgrammar_kind_name(kind) + std::to_string(start_after) + "," + std::to_string(start_with.token) + ":" + source,
-                     lane, [&](std::string& e) { return text::compile_xgrammar_constraint(*xv, kind, source, start_after, e, start_with); });
+                     lane, [&](std::string& e) -> SpecCache::Spec {
+                       if (lane == SpecCache::Lane::single && checker) {
+                         const GrammarChecker::Verdict v = checker->check(text::xgrammar_kind_name(kind), source);
+                         if (v.outcome == GrammarChecker::Outcome::unavailable) throw SpecCache::Retry(v.err);
+                         if (v.outcome == GrammarChecker::Outcome::refused) return e = v.err, nullptr;
+                       }
+                       return text::compile_xgrammar_constraint(*xv, kind, source, start_after, e, start_with);
+                     });
+  }
+
+  // cfg.grammar_check with the vocabulary xvocab was built with
+  std::vector<std::string> checker_command(int64_t vocab) const {
+    auto list = [](const std::vector<int32_t>& ids) {
+      std::string s;
+      for (const int32_t id : ids) s += (s.empty() ? "" : ",") + std::to_string(id);
+      return s;
+    };
+    std::vector<std::string> c = cfg.grammar_check;
+    for (std::string a : {std::string("--vocab"), std::to_string(vocab), std::string("--eos"), list(cfg.eos_ids), std::string("--markup"), list(parser_markup)})
+      c.push_back(std::move(a));
+    return c;
   }
 
   SpecCache::Result constraint_for(const Value& schema, bool raw, int32_t start_after) {

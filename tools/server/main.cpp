@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -37,6 +38,7 @@
 #include "xenithium/server/server.hpp"
 #include "xenithium/text/chat.hpp"
 #include "xenithium/text/tokenizer.hpp"
+#include "xenithium/text/xgrammar_constraint.hpp"
 #include "xenithium/util/cards.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/host_mem.hpp"
@@ -371,6 +373,11 @@ int server_main(int argc, char **argv) {
   scfg.constraint_in_prompt = o.constraint_in_prompt != 0;
   scfg.tool_grammar = o.tool_grammar == "off" ? 0 : o.tool_grammar == "strict" ? 2 : 1;
   scfg.eos_ids = eos;
+  if (text::xgrammar_available()) {
+    std::error_code ec;
+    const auto self = std::filesystem::read_symlink("/proc/self/exe", ec);
+    scfg.grammar_check = {(self.parent_path() / "xenithium-grammar-check").string(), "--model", o.model_dir};
+  }
   scfg.vocab = vocab;  // token masks cover the logits row (structured output); 0 with the stub
   scfg.media = backend ? backend->media() : nullptr;  // Image input (--vision 1)
   if (backend) {  // What the model runs on (GET /v1/models): its cards, their count the TP width

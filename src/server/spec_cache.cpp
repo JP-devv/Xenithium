@@ -33,6 +33,9 @@ SpecCache::Result SpecCache::get(const std::string &key, Lane lane, const Compil
   } catch (const std::bad_alloc &) {
     out_of_memory = true;
     r.err = "out of memory";
+  } catch (const Retry &e) {
+    r.busy = true;
+    r.err = e.what();
   } catch (const std::exception &e) {
     r.err = e.what();
   } catch (...) {
@@ -46,7 +49,7 @@ SpecCache::Result SpecCache::get(const std::string &key, Lane lane, const Compil
   if (r.spec) {
     if (specs_.size() >= kMaxEntries) specs_.clear();
     specs_.emplace(key, r.spec);
-  } else if (!out_of_memory) {
+  } else if (!out_of_memory && !r.busy) {
     if (failed_.size() >= kMaxEntries) failed_.clear();
     failed_.emplace(key, r.err);
   }

@@ -36,6 +36,7 @@
 #include "xenithium/server/messages.hpp"
 #include "xenithium/server/responses.hpp"
 #include "xenithium/server/request_timings.hpp"
+#include "xenithium/server/grammar_checker.hpp"
 #include "xenithium/server/server.hpp"
 #include "xenithium/server/spec_cache.hpp"
 #include "xenithium/util/random_hex.hpp"
@@ -2236,6 +2237,8 @@ void test_spec_cache() {
   cache.get("c", Lane::open, oom);
   const bool again = cache.get("c", Lane::open, good).spec == spec && compiles == 4;
   expect(hit && failed && again, "spec cache: a key compiles once, a failure is kept, one of memory is not");
+  const auto retry = cache.get("d", Lane::single, [](std::string &) -> SpecCache::Spec { throw SpecCache::Retry("later"); });
+  expect(retry.busy && retry.err == "later" && cache.get("d", Lane::single, good).spec == spec, "spec cache: a source that could not be judged is tried again");
 
   std::promise<void> started, release;
   std::thread slow([&] {
@@ -2254,6 +2257,37 @@ void test_spec_cache() {
          "spec cache: while a client's grammar compiles, another is told to retry; schemas and cached grammars are served");
   expect(cache.get("other", Lane::single, good).spec == spec && cache.get("slow", Lane::single, good).spec == spec,
          "spec cache: once it is done the others compile, and it is cached");
+}
+
+// The grammar checker's child, played by a shell: answers, the time limit, the memory limit, a child that dies or cannot start.
+void test_grammar_checker() {
+  using xenithium::server::GrammarChecker;
+  using Outcome = GrammarChecker::Outcome;
+  using namespace std::chrono_literals;
+  // one source per loop: its text picks what the child does; $$ tells one child from the next
+  const std::string child =
+      "echo ready; while read kind n; do s=$(head -c $n); case $s in "
+      "good) echo '{\"ok\":true}';; pid) echo \"{\\\"ok\\\":false,\\\"err\\\":\\\"$$\\\"}\";; slow) exec sleep 60;; "
+      "big) head -c 300000000 /dev/zero | tail -c 300000000 >/dev/null && echo '{\"ok\":true}' || exit 1;; die) exit 1;; "
+      "*) echo \"{\\\"ok\\\":false,\\\"err\\\":\\\"$kind $n\\\"}\";; esac; done";
+  GrammarChecker c({"/bin/sh", "-c", child}, {.compile = 2s, .start = 5s, .memory_bytes = uint64_t{100} << 20});
+  const auto good = c.check("regex", "good"), bad = c.check("grammar", std::string(200000, 'x'));
+  const std::string first = c.check("regex", "pid").err, again = c.check("regex", "pid").err;
+  expect(good.outcome == Outcome::ok && bad.outcome == Outcome::refused && bad.err == "grammar 200000" && !first.empty() && first == again,
+         "grammar checker: one child answers source after source (\"" + bad.err + "\")");
+  const auto t0 = std::chrono::steady_clock::now();
+  const auto slow = c.check("regex", "slow");
+  const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  const std::string after = c.check("regex", "pid").err;
+  expect(slow.outcome == Outcome::refused && slow.err.find("longer than 2000 ms") != std::string::npos && s < 4 && !after.empty() && after != first,
+         "grammar checker: a compile past the time limit is killed and refused (" + std::to_string(s) + " s), a new child serves the next");
+  const auto big = c.check("regex", "big"), die = c.check("regex", "die"), then = c.check("regex", "good");
+  expect(big.outcome == Outcome::refused && die.outcome == Outcome::refused && then.outcome == Outcome::ok,
+         "grammar checker: one past the memory limit or that ends the child is refused, the next is served (" + big.err + ")");
+  GrammarChecker none({"/nonexistent/checker"}, {}), mute({"/bin/sh", "-c", "echo no tokenizer; exit 1"}, {.compile = 1s, .start = 5s});
+  const auto n = none.check("regex", "a"), m = mute.check("regex", "a");
+  expect(n.outcome == Outcome::unavailable && m.outcome == Outcome::unavailable && m.err.find("no tokenizer") != std::string::npos,
+         "grammar checker: one that cannot start says so (" + n.err + "; " + m.err + ")");
 }
 
 // tool_grammar and constraint_in_prompt reach the chat request from /v1/responses and /v1/messages.
@@ -9089,6 +9123,7 @@ int main() {
   test_masked_trees();
   test_constraint_failure();
   test_jump_forward();
+  test_grammar_checker();
   test_spec_cache();
   test_structured_fields_pass();
   test_foreign_draft_cands();
