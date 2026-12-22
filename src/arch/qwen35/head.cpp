@@ -197,7 +197,7 @@ void Head::lm_run(size_t c, int rows, const bf16 *x, float *logits) {
     e.rescore = kernels::dense_gemm_tiles(q, rows, x, lm8_[c], logits, k.tiles, tiles_ * kernels::head_select_parts(vpc_));
   }
   // after every GEMM (including the rescore patch) and before the pick
-  e.soft = softcap(q, logits, rows * vpc_, soft_cap_, soft_mult_);
+  if (soft_cap_ > 0.f || soft_mult_ != 1.f) e.soft = softcap(q, logits, rows * vpc_, soft_cap_, soft_mult_);
 }
 
 void Head::lm_pick(int rows) {
