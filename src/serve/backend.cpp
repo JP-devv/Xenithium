@@ -134,7 +134,8 @@ std::vector<size_t> cards_for(const l0::Loader &loader, int tp, int card, std::s
   char b[160];
   if (tp == 4) {  // qwen38 at TP4 (devices 0-3)
     if (!tp4_ok) {
-      std::snprintf(b, sizeof b, "--tp 4: %.*s runs on one or two cards (TP4: qwen38 only)", static_cast<int>(arch.size()), arch.data());
+      std::snprintf(b, sizeof b, "--tp 4: %.*s runs on %s (TP4: qwen38 only)", static_cast<int>(arch.size()), arch.data(),
+                    tp1_ok ? "one or two cards" : "two cards only");
       throw OptionError(settings::engine_rule(settings::EngineRule::cards), b);
     }
     if (loader.size() < 4) {
