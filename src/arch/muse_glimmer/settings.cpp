@@ -22,7 +22,12 @@ st::Profile settings_profile(const model::ModelConfig *) {
   std::erase_if(p.refuses_unread, [](const st::Unread &r) { return r.key == "XEN_DECODE_ATTN"; });
   // the W4A8 prefill GEMMs (oneDNN, wide or every matrix) are shape-generic: Muse's projections are aligned too
   std::erase_if(p.refuses_unread, [](const st::Unread &r) { return r.key == "XEN_PREFILL_GEMM"; });
-  p.rules.insert(p.rules.begin(), st::Rule{.id = "mtp-depth.no-mtp-layer", .keys = {"XEN_MTP_DEPTH"}, .when = st::never(), .why = "no MTP layer"});
+  const st::Rule own[] = {
+      {.id = "drafter.needs-block-drafter", .keys = {"XEN_DRAFTER"}, .when = st::set("XEN_DRAFTER_MODEL"),
+       .why = "muse_glimmer has no MTP layer: needs a DFlash drafter (XEN_DRAFTER_MODEL)"},
+      {.id = "mtp-depth.no-mtp-layer", .keys = {"XEN_MTP_DEPTH"}, .when = st::never(), .why = "no MTP layer"},
+  };
+  p.rules.insert(p.rules.begin(), std::begin(own), std::end(own));
   return p;
 }
 

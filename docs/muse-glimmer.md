@@ -42,16 +42,15 @@ Muse has no MTP layer. Its block drafter is a separate `DFlash2DraftModel` check
 (`meta-models/Muse-Glimmer-1.5-30B-assistant`): hidden 6656, 5 layers, 32q/8kv × head_dim 128,
 vocab 202048, block 16, target layers 1/13/25/37/49. The arch profile enables the block
 drafter; the runtime clears `mtp_from`, draft trees, the wide path and `draft_vocab`, so the
-drafter runs alone as an 8-row chain with int4 matrices and the target's full lm_head.
+drafter runs alone as a chain of up to 16 rows with int4 matrices and the target's full lm_head.
+Without `XEN_DRAFTER_MODEL` the server runs without a drafter.
+
+The preset `models/presets/muse-glimmer-30b.env` holds these settings (two cards, 8 slots, 4,096-token prefill
+chunks, the drafter and image input):
 
 ```bash
-XEN_MODEL=/path/to/muse-glimmer-1.5-30B-gptq-int4-g128 \
-XEN_TP=2 XEN_SERVED_NAME=muse-glimmer XEN_CHAT_TEMPLATE=jinja \
-XEN_VISION=1 XEN_SLOTS=8 XEN_KV_POOL_TOKENS=auto \
-XEN_PREFIX_CACHE=1 XEN_PREFILL_CHUNK=4096 \
-XEN_DRAFTER=1 XEN_DRAFTER_MODEL=/path/to/muse-glimmer-1.5-30B-assistant \
-XEN_SEG_ROWS=8 XEN_DRAFTER_TREE=0 XEN_DRAFT_VOCAB=0 XEN_DRAFTER_INT4=1 \
-scripts/start-server.sh
+XEN_MODEL_ENV=muse-glimmer-30b XEN_MODEL=/path/to/muse-glimmer-1.5-30B-gptq-int4-g128 \
+XEN_DRAFTER_MODEL=/path/to/muse-glimmer-1.5-30B-assistant scripts/start-server.sh
 ```
 
 `XEN_STEP_ROWS=64` is refused for Muse; 8 slots share 32-row steps. The auto KV pool sizes to
@@ -64,7 +63,15 @@ prompt took 26 s instead of 15 s, so 4096 is the better setting. The prefix cach
 API clients, so disable it where clients must not infer each other's prompt prefixes.
 
 The server accepts top-level `enable_thinking` and `thinking.type` as well as
-`chat_template_kwargs`. Disabling thinking also drops `reasoning_effort`.
+`chat_template_kwargs`. Disabling thinking also drops `reasoning_effort`. A request without tools then starts
+the answer to the user at once; with tools the model still picks the recipient itself and may write a
+message to itself first, which is not shown.
+
+## Images
+
+An image over `XEN_VISION_MAX_PIXELS` is scaled down to fit it. Images are encoded in parts between the
+other streams' steps. An image sent again (a chat repeats its images every turn) keeps its rows while the
+pool holds them, so it is not encoded twice and its prompt prefix can be reused.
 
 For native Muse messages the parser uses the recipient before `<|message|>` to route each
 body as it arrives. `to=self` goes to `reasoning` when thinking is enabled and is suppressed
@@ -112,7 +119,8 @@ DFlash 2 + vision enabled; 125 requests, 0 failures.
 The many-row prefill attention runs on the FA body (`gqa_fa.cpp`, `fa_muse`: group 16 at
 head_dim 128, the sliding window / ring and the Muse gate, int8 q·k on the int8 KV) — before
 that port the prefill used the batch body and read 1,736 / 1,045 / 625 tok/s at 2K / 8K / 32K
-(32K cold TTFT 49.6 s; now 6.5 s). The decode attention runs the int8 q·k numerics on the
+(32K cold TTFT 49.6 s; now 6.5 s). Cards with a lower power limit read slower: at 140 W per card the same
+prompt path gives 3,357 to 3,724 tok/s on prompts of 1,741 to 16,384 tokens. The decode attention runs the int8 q·k numerics on the
 group-16 decode kernel (`attn_seg128`, `XEN_DECODE_ATTN=auto` → `int8-fast` on the int8 KV) —
 with exact decode attention the 32K decode was 88 tok/s and the short-context mix 209 tok/s.
 

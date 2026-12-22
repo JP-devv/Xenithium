@@ -52,7 +52,8 @@ serve::Options resolve(serve::Options o, std::string_view arch_id) {
   const bool llama = arch_id == "llama", flint = arch_id == "flint", muse = arch_id == "muse_glimmer";
   o.ple_read_ahead = false;  // (qwen38's n-gram table: these archs have none to read)
   // Muse has no MTP layer: its block drafter runs alone, drafts chains (the tree verify is built for
-  // the dense 27B's heads, not group 16) over the whole lm_head, and the decode attention is exact.
+  // the dense 27B's heads, not group 16) over the whole lm_head. Without a drafter checkpoint it serves without drafts.
+  if (muse && o.drafter_model.empty()) o.drafter = 0;
   if (muse && o.drafter != 0 && !o.drafter_model.empty())
     o.drafter_tree = 0, o.drafter_tree_seqs = 1, o.drafter_tree_noise = "off", o.drafter_wide = 0,
     o.drafter_mtp_from = 0, o.draft_vocab = 0;
@@ -467,7 +468,7 @@ class Backend final : public serve::Backend {
     if (!o_.lora.empty())  // a bad adapter ends the start here (exit 2), before the cards are opened
       lora_vram(o_, c, mo.mlp_columns, mo.prefill_chunk);
     loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
-    const bool pf_prof = std::getenv("XEN_PF_PROFILE") != nullptr;  // diagnostic: profiling queues + the per-stage prefill times
+    const bool pf_prof = util::env_flag("XEN_PF_PROFILE");  // diagnostic: profiling queues + the per-stage prefill times
     fab_ = std::make_unique<Fabric>(*loader_, serve::cards_for(*loader_, o_.tp, o_.card, arch_id, true), pf_prof);  // queue profiling only for XEN_PF_PROFILE
     mo.loader = loader_.get();
     mo.later_bytes = muse ? mvp.bytes : vp.bytes;  // the tower loads after the model: its VRAM stays free in the load's KV checks

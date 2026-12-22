@@ -779,13 +779,12 @@ struct Server::Impl final : core::EventSink {
 
   Impl(Config c, core::Engine& e, const text::Tokenizer& t, const text::ChatFormat* f)
       : cfg(std::move(c)), engine(e), tok(t), chat_fmt(f) {
-    const char* fallback = std::getenv("XEN_MUSE_ANSWER_FALLBACK");
     if (cfg.arch == "muse_glimmer") {
       // The native parser needs the boundaries even when each delimiter is a special token.
       // Never infer an answer from prose in a framed self message.
       for (const char* m : {"<|start|>", "<|message|>", "<|eom|>", "<|eot|>"})
         if (const int32_t id = tok.token_id(m); id >= 0 && tok.is_special(id)) parser_markup.push_back(id);
-      muse_answer_fallback = tok.token_id("<|message|>") < 0 && !(fallback && std::strcmp(fallback, "0") == 0);
+      muse_answer_fallback = tok.token_id("<|message|>") < 0 && util::env_unless_zero("XEN_MUSE_ANSWER_FALLBACK");
     }
     if (!cfg.media) cfg.limits.max_body_bytes = std::min(cfg.limits.max_body_bytes, kTextOnlyBodyBytes);
     fingerprint = "fp_" + random_hex(16);
