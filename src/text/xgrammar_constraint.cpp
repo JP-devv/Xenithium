@@ -101,6 +101,7 @@ namespace {
 
 // Token names in a structural tag ("token", "exclude_tokens", "trigger_tokens") -> this tokenizer's ids: special
 // tokens are not in the vocabulary xgrammar sees, so it could not resolve them by name.
+// An embedded JSON schema is the client's data, not tag syntax: left as sent (its "token" may be a property, a const).
 // A special token outside `markup` is not in the vocabulary the tag compiles against: an error, not a tag that can
 // never match.
 bool resolve_token_names(json::Value &v, const Tokenizer &tok, const std::vector<int32_t> &markup, std::string &err) {
@@ -136,6 +137,7 @@ bool resolve_token_names(json::Value &v, const Tokenizer &tok, const std::vector
       if (!resolve_token_names(x, tok, markup, err)) return false;
   } else if (v.is_object()) {
     for (auto &kv : v.obj) {
+      if (kv.first == "json_schema") continue;
       if (kv.first == "token") {
         if (!id_of(kv.second)) return false;
       } else if ((kv.first == "exclude_tokens" || kv.first == "trigger_tokens") && kv.second.is_array()) {
