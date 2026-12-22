@@ -289,6 +289,7 @@ struct ModelOptions {
   int dflash_dense_bytes = 1;     // its matrices: 1 = int8 per row, 2 = bf16
   int dflash_ctx_defer = 64;      // DFlashOptions::ctx_defer: a context-only pass's rows wait in a per-slot backlog
   double dflash_conf_cut = 0.02;  // DFlashOptions::conf_cut: one sequence keeps drafts while their confidence product holds
+  const arch::DraftFit *dflash_fit = nullptr;  // DFlashOptions::fit
   bool dflash_profile = false;    // DFlashOptions::profile (diagnostic: stage waits, no pass graphs)
   // Draft trees: DFlashOptions::tree (best-first tree nodes per pass, 1..7: a tree of the drafter's 8-row block; 0 =
   // chains), tree_cut, tree_seqs (sequences of a pass that draft trees), tree_temp (0 = by drafter). The verify then
@@ -560,9 +561,9 @@ struct ModelVram {
 [[nodiscard]] ModelVram model_vram(const Config &cfg, const ModelOptions &opt, int cards);
 
 // The pipelined prefill's stages (pipeline.cpp): layers [first, first + layers) of `cfg` as a config of their own, and the
-// VRAM the largest stage takes on its card, in GiB (0: the options ask for none).
+// VRAM a stage takes on its card, in GiB (-1: the largest; 0 GiB: the options ask for none, or the load builds none).
 [[nodiscard]] Config stage_config(Config cfg, int first, int layers);
-[[nodiscard]] double prefill_stage_gib(const model::Checkpoint &ck, const model::Arch &arch, const Config &cfg, const ModelOptions &opt, int cards);
+[[nodiscard]] double prefill_stage_gib(const model::Checkpoint &ck, const model::Arch &arch, const Config &cfg, const ModelOptions &opt, int cards, int stage = -1);
 
 // What a load with these options sets aside per card out of the hot experts' VRAM when cold_total experts stay cold
 // before the set-aside (runtime_vram.hpp ColdBytes): `blobs` expert blobs of the card's blob_bytes each (the prompt
@@ -774,6 +775,10 @@ class Model {
   // Each of the slot's last DFlash chain drafts' probability under the drafter (arch::DFlash::draft_probs; empty after
   // a tree or without the drafter).
   std::vector<float> draft_probs(int slot) const;
+  // one stream's drafts end where the fit says a row is no longer worth it: the block drafter drafts that step, by the
+  // fit, and the cut is of the size the fit's chances take (0.16; the drafter's own scores take 0.02, which cuts next to
+  // nothing here, so the adaptive depth stays)
+  [[nodiscard]] bool draft_cut_fitted() const { return dflash_ && opt_.dflash_fit && opt_.dflash_conf_cut >= 0.1 && !mtp_drafts(1); }
   const std::vector<int32_t> &draft_cands(int slot) const {
     static const std::vector<int32_t> none;
     return dflash_ ? dflash_->draft_cands(slot) : none;
@@ -815,6 +820,11 @@ class Model {
   // images or a YaRN tier past the trained positions. prefill_bulk_warm_up: one read of `tokens`, repeated, so the first
   // request does not pay the first launches.
   int64_t prefill_bulk_end(const int32_t *tokens, int64_t n) const;
+  // prefill_bulk_stop: the last position up to `pos` where a read towards `end` can stop for a snapshot and go on (0: none
+  // worth it). prefill_bulk_restart: the read of all of tokens[0, n) (in YaRN tier `tier`) takes less time than ordinary
+  // calls from a cached prefix of `cached` tokens on.
+  int64_t prefill_bulk_stop(int64_t pos, int64_t end) const;
+  bool prefill_bulk_restart(const int32_t *tokens, int64_t n, int64_t cached, int tier) const;
   int64_t prefill_bulk(const int32_t *tokens, int64_t end, const std::function<bool()> &stop = {});
   void prefill_bulk_warm_up(std::span<const int32_t> tokens);
   bool prefill_advance(int layers);
@@ -1129,7 +1139,7 @@ class Model {
   struct PfRun;  // a prefill call between its parts (prefill.cpp)
   struct Pipe;   // the pipelined prefill's stages (pipeline.cpp)
   std::shared_ptr<Pipe> pipe_;
-  void pipe_init();
+  void pipe_init(double onednn_gib);  // (beside what the oneDNN route keeps free on a card)
   void stage_begin();  // on a stage's model: an empty sequence on its slot
   void pipe_hand_over(int stage, int slot, int64_t from, int64_t n, int gdn_parity);  // a stage's KV [from, n) and state onto the decode cards' slot
   void pf_start(const int32_t *tokens, int m, int row_base, const std::function<void(int, int)> &on_rows, int32_t next_after);
@@ -1497,6 +1507,7 @@ class Model {
     MropeState mrope;        // Seq::mrope at the snapshot
     int gdn_par = 0;
     kernels::PleContext ple;
+    int64_t df_from = 0;     // Seq::df_from
     bool used = false;
     void *host[kMaxCards] = {};
   };
@@ -1517,6 +1528,7 @@ class Model {
     int slot = 0, gdn_par = 0;
     int64_t pos = 0, rope_delta = 0;
     kernels::PleContext ple;
+    int64_t df_from = 0;
   };
   Capture capt_;
   // a piece of card c's capture: kind 0 = a GDN layer's S, 1 / 2 = its window 0 / 1, 3 = a QSA layer's ring, 4 = the PLE ring,
@@ -1545,6 +1557,7 @@ class Model {
     bool pf_committed = false;        // the last call on the slot was a prefill call (a snapshot may follow)
     bool broken = false;              // a prefill call of the slot was aborted (no live resume)
     uint64_t bulk = 0;                // the pipelined read its rows came from (Pipe::read; 0: none)
+    int64_t df_from = 0;              // the first position whose context row the DFlash drafter's ring holds (a pipelined read writes none)
   };
   std::vector<Seq> seqs_;
   int slot_ = 0;

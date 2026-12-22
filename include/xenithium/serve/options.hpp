@@ -128,6 +128,7 @@ struct Options {
   std::string drafter_model;  // qwen35: a DFlash 2 checkpoint
   int drafter_defer = 64;
   double drafter_cut = 0.02;
+  int drafter_fit = 0;  // qwen38: guesses picked and cut by the fitted chance that they are accepted (DFlashOptions::fit)
   int drafter_tree = 7;  // DDTree: qwen35's DFlash 2 tree nodes per pass, one greedy stream (0 = the chain)
   int drafter_tree_seqs = 2;  // trees in steps of up to this many sequences (1 = one stream only)
   // auto | on | off: a sampled request's DSpine tree scores carry its draws (DFlashOptions::tree_noise: by_temperature,

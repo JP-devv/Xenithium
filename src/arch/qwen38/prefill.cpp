@@ -159,7 +159,7 @@ std::vector<int32_t> Model::draft_after_prefill(int32_t first, int depth, int se
   // the prompt is in the drafter's context; the block starts at the position after it
   const Seq &sq = seqs_[static_cast<size_t>(slot_)];
   if (!sq.pf_committed) throw std::logic_error("qwen38 model: draft_after_prefill follows a prefill");
-  return dflash_drafts({arch::DFlash::Seg{slot_, sq.pos, sq.pos, first}}, 0, depth, seqs)[0];  // the step's sequences
+  return dflash_drafts({arch::DFlash::Seg{slot_, sq.pos, sq.pos, first, sq.df_from}}, 0, depth, seqs)[0];  // the step's sequences
 }
 
 namespace {
@@ -2305,7 +2305,7 @@ void Model::pf_finish() {
   if (R.snap >= 0 && R.snap_ple_rows == k::kPleRing && (!mtp_ || R.snap_mtp) && (!dflash_ || R.snap_df)) {
     const size_t ring_bytes = static_cast<size_t>(k::kPleRing) * ps_.shape.width() * sizeof(bf16);
     for (int c = 0; c < nc_; ++c) cap_ev_[c] = fab_.compute(c).memcpy(cap_piece(c, 4, -1), cap_ple_host_, ring_bytes, R.snap_ple_ev);
-    capt_ = Capture{true, R.slot, R.snap_par, R.snap, sq.rope_delta, R.snap_ple};
+    capt_ = Capture{true, R.slot, R.snap_par, R.snap, sq.rope_delta, R.snap_ple, sq.df_from};
   }
   if (steer_ && next_after < 0) steer_->track.prompt_row(R.slot, {steer_->route_pin, static_cast<size_t>(W)});  // (the head's wait is behind)
   pf_run_.reset();

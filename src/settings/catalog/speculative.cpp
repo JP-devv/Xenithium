@@ -13,7 +13,7 @@ constexpr Choice kDrafterModelNames[] = {{"", "MTP layer"}};
 constexpr Choice kDrafterFeatureChoices[] = {{"stream-mean"}, {"attention-input"}};
 constexpr Choice kDrafterMtpFromChoices[] = {{"0", "DFlash alone"}, {"5"}, {"9"}, {"13"}};
 constexpr Choice kDrafterDeferChoices[] = {{"0", "off"}, {"32"}, {"64"}, {"128"}};
-constexpr Choice kDrafterCutChoices[] = {{"0", "off"}, {"0.01"}, {"0.02"}, {"0.05"}};
+constexpr Choice kDrafterCutChoices[] = {{"0", "off"}, {"0.01"}, {"0.02"}, {"0.05"}, {"0.16", "0.16 (with the draft fit)"}};
 constexpr Choice kDrafterTreeChoices[] = {{"0", "off"}, {"3"}, {"5"}, {"7"}};
 constexpr Choice kDrafterTreeSeqsChoices[] = {{"1"}, {"2"}, {"4"}};
 constexpr Choice kDrafterTreeNoiseChoices[] = {{"auto"}, {"on"}, {"off"}};
@@ -135,6 +135,17 @@ constexpr Setting kEntries[] = {
          "\n"
          "Gives: + decode speed at one stream.\n"
          "Takes: - nothing.\n"
+         "Output: the same."},
+    {.key = "XEN_DRAFTER_FIT", .flag = "--drafter-fit", .label = "DFlash draft fit", .group = Group::speculative, .kind = Kind::toggle,
+     .bind = bind<&serve::Options::drafter_fit>(), .value_hint = "0|1", .needs = {Capability::arch_listed},
+     .brief = "Pick and cut the drafter's guesses by how likely the model is to accept them (a small model fitted on served steps) instead of by the "
+         "drafter's own probabilities. Set `XEN_DRAFTER_CUT` to 0.16 with it (below 0.1 the adaptive depth stays in charge).\n"
+         "\n"
+         "`off`  the drafter's own probabilities, the default\n"
+         "\n"
+         "Gives: + decode speed at one stream (more guesses right, fewer wasted rows).\n"
+         "Takes: - nothing.\n"
+         "Applies: Qwen4-35B-A3B with its DFlash 2 drafter (other models: no fit exists, no change).\n"
          "Output: the same."},
     {.key = "XEN_DRAFTER_TREE", .flag = "--drafter-tree", .label = "DFlash draft tree", .group = Group::speculative, .kind = Kind::integer,
      .bounds = {.lo = 0, .hi = 7, .choices = kDrafterTreeChoices}, .bind = bind<&serve::Options::drafter_tree>(), .unit = "nodes", .value_hint = "N",

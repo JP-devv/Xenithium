@@ -145,7 +145,8 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_MOE_DOWN_PAIR5", .label = "Expert down GEMM in tile pairs from rows", .group = Group::runtime, .kind = Kind::integer, .bounds = {.lo = 0, .empty_ok = true},
      .unit = "rows", .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
      .default_text = "9",
-     .brief = "qwen38 on five cards: from how many rows the experts' down GEMM runs its 128 columns as tile pairs in 64-k halves. Empty: 9; `0`: "
+     .brief = "qwen38 where a card holds 128 expert columns (Qwen3.8-Flash-Next on five cards, Qwen4-35B-A3B on four): from how many rows the "
+         "experts' down GEMM runs them as tile pairs in 64-k halves. Empty: 9; `0`: "
          "never.\n"
          "\n"
          "Gives: + generation speed with 8 and 16 streams.\n"

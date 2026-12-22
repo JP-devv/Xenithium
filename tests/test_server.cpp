@@ -855,6 +855,13 @@ class FakeModel final : public core::StepModel {
   int bulk_tail = 0;
   std::vector<Bulk> bulk_log;
   LoopHold bulk_hold;  // passed after each 16 tokens
+  int64_t bulk_from = 0;      // the first position a read stops at for a snapshot (prefill_bulk_stop)
+  bool bulk_restart = false;  // a cached prefix under a third of the prompt is worth a read of all of it
+  int64_t prefill_bulk_stop(int64_t pos, int64_t end) const override {
+    const int64_t at = pos / 16 * 16;
+    return bulk_tail > 0 && at >= bulk_from && end - at >= 16 ? at : 0;
+  }
+  bool prefill_bulk_restart(const int32_t *, int64_t n, int64_t cached, int) const override { return bulk_restart && cached < n / 3; }
   int64_t prefill_bulk_end(int s, const int32_t *, int64_t n) override {
     if (bulk_tail <= 0) return 0;
     const int64_t at = static_cast<int64_t>(hist_.at(static_cast<size_t>(s)).size()), end = (n - bulk_tail) / 16 * 16;
@@ -7122,6 +7129,84 @@ void test_prefill_bulk() {
   }
 }
 
+// The model's own read of a prompt with a shared head (prefix_mark_head): it stops at the head for its snapshot and goes on,
+// so another prompt with that head continues from there; a head too short for a stop ends nothing, the read goes to its
+// end; and a cached head that the model calls too short to continue from is read again with the rest. The same replies.
+void test_prefill_bulk_head() {
+  constexpr int64_t kRest = 400, kTail = 40;
+  struct Case {
+    int head;
+    bool restart;
+    const char *what;
+    bool busy = false;  // another request generates when the second prompt comes
+  };
+  for (const Case &cs : {Case{160, false, "stops at the shared head and goes on, the next prompt continues from the head"},
+                         Case{40, false, "passes over a head too short to stop at"},
+                         Case{160, true, "covers the whole next prompt again when its cached head is too short to continue from"},
+                         Case{160, true, "leaves the next prompt its cached head, however short, while another request generates", true}}) {
+    const auto head = prompt_of(900, cs.head);
+    std::vector<std::vector<int32_t>> prompts;
+    for (int k = 0; k < 2; ++k) {
+      prompts.push_back(head);
+      const auto own = prompt_of(901 + k, static_cast<int>(kRest));
+      prompts.back().insert(prompts.back().end(), own.begin(), own.end());
+    }
+    auto run = [&](int64_t tail, std::span<const std::vector<int32_t>> prs, FakeModel &fm, uint64_t &hits) {
+      fm.snap_cap = 16;
+      fm.align = 8;
+      fm.bulk_tail = static_cast<int>(tail);
+      fm.bulk_from = 64;
+      fm.bulk_restart = cs.restart;
+      core::BatchConfig bc;
+      bc.eos_ids = {0};
+      bc.log_interval_s = 0;
+      bc.prefix_min_tokens = 16;
+      bc.prefix_mark_min = 16;
+      bc.prefix_mark_last = true;
+      bc.prefix_slot_reserve = true;
+      bc.prefix_mark_head = true;
+      core::BatchEngine e(fm, bc);
+      Collect c;
+      e.start(&c);
+      uint64_t id = 0;
+      for (const auto &pr : prs) {
+        core::SamplingParams p;
+        p.temperature = 0.0f;
+        p.ignore_eos = true;
+        if (cs.busy && id == 1) {
+          p.max_tokens = 900;
+          e.submit(100, prompt_of(950, 20), p);
+        }
+        p.max_tokens = 6;
+        p.prefix_mark = static_cast<int32_t>(pr.size()) - 3;
+        p.prefix_head = cs.head;
+        e.submit(++id, pr, p);
+        if (!c.wait(static_cast<size_t>(id), 30)) ++fm.errors;
+      }
+      e.stop();
+      hits = e.stats().prefix_hits;
+      std::vector<std::vector<int32_t>> out;
+      for (uint64_t i = 1; i <= id; ++i) out.push_back(c.toks[i]);
+      return out;
+    };
+    FakeModel own(4, 1024, 64, kVocab), first(4, 1024, 64, kVocab), second(4, 1024, 64, kVocab);
+    uint64_t hits = 0, none = 0;
+    const auto got = run(kTail, prompts, own, hits);
+    const auto a = run(0, std::span(prompts).first(1), first, none), b = run(0, std::span(prompts).last(1), second, none);
+    const int64_t cut = (cs.head + kRest - 3) / 8 * 8, end = (cut - kTail) / 16 * 16;  // (the next turn's snapshot, then the tail)
+    std::vector<std::pair<int64_t, int64_t>> want, reads;
+    const bool stops = cs.head >= 64, again = cs.restart && !cs.busy;  // (the second prompt read whole)
+    for (int k = 0; k < (stops && !again ? 1 : 2); ++k) {
+      if (stops) want.push_back({0, cs.head});
+      want.push_back({stops ? cs.head : 0, end});
+    }
+    for (const auto &l : own.bulk_log) reads.push_back({l.from, l.to});
+    expect(own.errors == 0 && first.errors == 0 && second.errors == 0 && reads == want && got.size() == 2 && got[0] == a[0] && got[1] == b[0] &&
+               hits == (stops && !again ? static_cast<uint64_t>(cs.head) : 0),
+           std::string("prefill bulk: the read ") + cs.what + " (" + std::to_string(reads.size()) + " reads, " + std::to_string(hits) + " cached tokens); the same replies");
+  }
+}
+
 // Two chats with one system prompt take turns. Continuing from the shared head's snapshot must not cost the other chat
 // the snapshots its own next turn continues from: with a second slot every later turn continues where it does without the
 // head mark; on one slot the chats have to share it. The replies are the same in every case.
@@ -9413,6 +9498,7 @@ int main() {
   test_prefix_head();
   test_prefix_reserve_small_store();
   test_prefill_bulk();
+  test_prefill_bulk_head();
   test_prefix_head_two_chats();
   test_prefill_fit();
   test_part_follows_step();

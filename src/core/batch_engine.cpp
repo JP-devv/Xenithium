@@ -1498,7 +1498,7 @@ void BatchEngine::drafts_in_vocab(Req &r) {
 // drafts depth_max.
 int BatchEngine::pick_depth(const std::vector<size_t> &going, int depth_max) {
   const int N = static_cast<int>(going.size());
-  if (!cfg_.adaptive_depth || depth_max <= 0 || N > kSeqMax) return depth_max;
+  if (!cfg_.adaptive_depth || depth_max <= 0 || N > kSeqMax || (N == 1 && m_.cut_sets_depth())) return depth_max;
   depth_max = std::min(depth_max, kDepthMax);
   int &cur = cur_depth_[N];
   if (cur < 0 || cur > depth_max) cur = depth_max;
@@ -2064,11 +2064,11 @@ bool BatchEngine::is_free(int slot) const { return std::find(free_slots_.begin()
 // down to snap_align, and at least snap_align rows before the prompt's end (on the dense 27B the rows of a call under 64
 // rows differ in the last bits from the same rows inside a longer call; 64+ rows at multiples of 64 are bit-identical),
 // so both sides of the cut keep a cold prefill's numerics. -1: no cut.
-int64_t BatchEngine::pc_cut(const Req &r) const {
-  if (!pc_on_ || r.params.prefix_mark < 0 || r.params.prefix_mark < cfg_.prefix_mark_min) return -1;
-  const int64_t al = std::max(1, m_.snap_align()), TN = static_cast<int64_t>(r.prompt.size());
-  const int64_t mk = std::min<int64_t>(r.params.prefix_mark, TN - 1);
-  const int64_t a = std::min<int64_t>(r.params.prefix_mark / al * al, (TN - al) / al * al);
+int64_t BatchEngine::pc_cut(int64_t mark, int64_t TN) const {
+  if (!pc_on_ || mark < 0 || mark < cfg_.prefix_mark_min) return -1;
+  const int64_t al = std::max(1, m_.snap_align());
+  const int64_t mk = std::min<int64_t>(mark, TN - 1);
+  const int64_t a = std::min<int64_t>(mark / al * al, (TN - al) / al * al);
   // prefix_mark_last: the mark's aligned position when it is the cold run's last call start (a call ends there anyway)
   if (cfg_.prefix_mark_last) {
     const int64_t ch = std::max(1, m_.prefill_chunk()), a2 = mk / al * al;
@@ -2099,14 +2099,25 @@ bool BatchEngine::pc_inside(const Req &r) const {
   return cfg_.prefix_inside && m_.snap_inside() && !(r.params.prompt_logprobs >= 0 && !r.resumed);
 }
 
-// The model's own read ends far enough before the first position a snapshot is wanted at (the request's cut, a waiting
-// request's, the shared head's), as before the prompt's end.
-int64_t BatchEngine::bulk_end(const Req &r) const {
+// The model's own read ends far enough before the next position a snapshot is wanted at (the request's cut, a waiting
+// request's), as before the prompt's end. The shared head's snapshot is taken on the way, at the last position below the
+// head where the read can stop and go on; a head too short for that has none from this read.
+int64_t BatchEngine::bulk_end(const Req &r, bool *head) const {
+  if (head) *head = false;
   if (r.params.prompt_logprobs >= 0 && !r.resumed) return 0;  // its rows' logprobs come with ordinary calls
+  const int64_t p = static_cast<int64_t>(r.prefilled);
   int64_t end = static_cast<int64_t>(r.prompt.size());
-  for (const int64_t cut : {pc_cut(r), r.share_cut, pc_head(r)})
-    if (cut > 0) end = std::min(end, cut);
-  return m_.prefill_bulk_end(r.slot, r.prompt.data(), end);
+  for (const int64_t cut : {pc_cut(r), r.share_cut})
+    if (cut > p) end = std::min(end, cut);
+  end = m_.prefill_bulk_end(r.slot, r.prompt.data(), end);
+  if (const int64_t h = pc_head(r); h > p && end > p) {
+    const int64_t at = m_.prefill_bulk_stop(h, end);
+    if (at > p && at < end) {
+      if (head) *head = true;
+      return at;
+    }
+  }
+  return end;
 }
 
 // The request whose prompt the model reads its own way next, when that is what active_[best] would get. One such read
@@ -2480,7 +2491,7 @@ BatchEngine::Req *BatchEngine::pc_leader(const std::vector<int32_t> &T, int tier
   return lead;
 }
 
-int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cache, int64_t &start, int tier) {
+int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cache, int64_t &start, int tier, int64_t mark) {
   start = 0;
   if (free_slots_.empty()) return -1;
   if (!pc_on_) {  // the last free slot, a fresh sequence
@@ -2496,6 +2507,12 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
   // 1. the longest usable cached prefix: a parked slot's live state or any slot's snapshot
   PcCand best = use_cache ? pc_find(T, tier) : PcCand{};
   const int64_t TN = static_cast<int64_t>(T.size());
+  // A long prompt with a short cached prefix on an idle engine: the model's own read of all of it up to its cut (bulk_end)
+  // is the faster one. Another request, also one still in its prompt, may decode before that read runs, and keeps it off.
+  if (best.src >= 0 && active_.empty()) {
+    const int64_t cut = pc_cut(mark, TN);
+    if (m_.prefill_bulk_restart(T.data(), cut > 0 ? cut : TN, best.R, tier)) best = PcCand{};
+  }
   // XEN_PC_LCP_LOG=1 (diagnostic): per placement, every slot's common prefix with the prompt and its snapshots
   // (position, m = a mark), so a re-prefill can be told apart: the snapshot gone (evicted) or the prompt differing earlier
   static const bool lcp_log = util::env_flag("XEN_PC_LCP_LOG");
@@ -2753,7 +2770,7 @@ void BatchEngine::loop() {
       int64_t start = 0;
       const bool lps = !r.resumed && r.params.prompt_logprobs >= 0;  // preempted inside its prompt: every row's logprobs again
       const int tier = tier_for(static_cast<int64_t>(r.prompt.size()), r.params.max_tokens - r.generated);
-      const int slot = place(r.prompt, pf_need(r.prompt.size()), !lps, start, tier);
+      const int slot = place(r.prompt, pf_need(r.prompt.size()), !lps, start, tier, r.params.prefix_mark);
       if (slot < 0) {
         kv_blocked = true;
         break;
@@ -2826,7 +2843,7 @@ void BatchEngine::loop() {
             stats_.prefix_holds++;
             continue;
           }
-          slot = place(w.prompt, pf_need(w.prompt.size()), w.params.prompt_logprobs < 0, start, tier);
+          slot = place(w.prompt, pf_need(w.prompt.size()), w.params.prompt_logprobs < 0, start, tier, w.params.prefix_mark);
           if (slot < 0) break;  // waits for pages (the pick stays first)
         }
       }
@@ -3085,7 +3102,9 @@ void BatchEngine::loop() {
         // call. A new request, a cancel or the stop ends it between two chunks, as they come between two calls below
         Req &r = *bulk;
         const auto t0 = clock::now();
-        const int64_t at = m_.prefill_bulk(r.slot, r.prompt.data(), bulk_end(r), [this] {
+        bool head = false;
+        const int64_t to = bulk_end(r, &head);
+        const int64_t at = m_.prefill_bulk(r.slot, r.prompt.data(), to, [this] {
           const std::lock_guard<std::mutex> lk(mu_);
           return stop_ || !submits_.empty() || !cancels_.empty();
         });
@@ -3093,7 +3112,7 @@ void BatchEngine::loop() {
         r.prefilled = static_cast<size_t>(at);
         r.pos = at;
         // the read's end is a snapshot as an ordinary call's end is: another question about the same document goes on there
-        if (pc_on_ && at >= cfg_.prefix_min_tokens && at % std::max(1, m_.snap_align()) == 0) pc_snapshot(r.slot, at, false);
+        if (pc_on_ && at >= cfg_.prefix_min_tokens && at % std::max(1, m_.snap_align()) == 0) pc_snapshot(r.slot, at, head && at == to);
         computed_add += static_cast<uint64_t>(n);
         if (const size_t hi = std::min(r.prefilled, r.prompt_len); hi > r.prompt_counted) {
           prompt_add += static_cast<uint64_t>(hi - r.prompt_counted);

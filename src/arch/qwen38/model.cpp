@@ -158,7 +158,7 @@ arch::DFlashOptions dflash_options_of(const ModelOptions &opt, int cards) {
   dop.profile = opt.dflash_profile;
   dop.ctx_defer = opt.dflash_ctx_defer;
   dop.ctx_wire = true;  // the prompt's context pass lends no wire (Model::prefill: the target's is five cards wide at TP5)
-  dop.conf_cut = opt.dflash_conf_cut;
+  dop.conf_cut = opt.dflash_conf_cut, dop.fit = opt.dflash_fit;
   dop.tree = opt.dflash_tree, dop.tree_cut = opt.dflash_tree_cut;
   dop.tree_seqs = std::max(1, opt.dflash_tree_seqs), dop.tree_temp = opt.dflash_tree_temp, dop.tree_noise = opt.dflash_tree_noise;
   return dop;
@@ -300,6 +300,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     cfg_ = stage_config(std::move(cfg_), opt.stage_first, opt.stage_layers);
   }
   if (const auto why = experts_option_conflict(cfg_, opt)) throw std::invalid_argument("qwen38 model: " + *why);
+  if (na_ == kAttnCardsMax && opt.kv_split != k::QsaKvSplit::tokens && !k::qsa_heads_built(qsa_shape(cfg_, na_, opt.kv, opt.kv_split)))
+    throw std::invalid_argument("qwen38 model: this model on four cards needs the KV split by tokens (--kv-split tokens): the split by heads leaves " +
+                                std::to_string(cfg_.q_heads / na_) + " query heads a card, which the attention kernels are not built for");
   if (nc_ == 5) {  // what the five-card layout does not run (attention on four cards, experts on five)
     const char *no = !opt.steering.empty()                      ? "steering"
                      : opt.moe_cpu.mode != "off"                ? "the MoE CPU path (--moe-cpu off)"
@@ -938,7 +941,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   }
 
   vram_trace("drafters");
-  pipe_init();  // the pipelined prefill's stages (pipeline.cpp), before the KV pool takes the rest
+  // the pipelined prefill's stages (pipeline.cpp), before the KV pool takes the rest
+  pipe_init(opt.prefill_pipeline && !opt.calib ? onednn_cap_gib(*dense_, nc_) : 0);
   vram_trace("prefill stages");
   // ---- the KV pool's pages: after everything but the routed experts, so an auto pool (kv_pool_fill) takes the VRAM
   // every expert leaves ----
@@ -3422,7 +3426,7 @@ std::vector<std::vector<int32_t>> Model::dflash_after_commit(const std::vector<i
     const Seq &sq = seqs_[static_cast<size_t>(run_slots_[static_cast<size_t>(i)])];
     if (sq.pending || keep[static_cast<size_t>(i)] < 1 || keep[static_cast<size_t>(i)] > sq.run_rows)
       throw std::logic_error("qwen38 model: dflash_after_commit keep / commit");
-    segs.push_back({run_slots_[static_cast<size_t>(i)], sq.run_pos, sq.run_pos + keep[static_cast<size_t>(i)], anchor[i]});
+    segs.push_back({run_slots_[static_cast<size_t>(i)], sq.run_pos, sq.run_pos + keep[static_cast<size_t>(i)], anchor[i], sq.df_from});
     rows[static_cast<size_t>(i)] = sq.run_rows, row0[static_cast<size_t>(i)] = total, total += sq.run_rows;
   }
   std::vector<int> drafting, plain;

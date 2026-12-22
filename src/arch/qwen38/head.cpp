@@ -193,7 +193,7 @@ void Head::lm_pick(int rows, const kernels::SteerRowBias *bias) {
   for (size_t c = 0; c < C; ++c) {
     auto &q = fab_.compute(c);
     Card &k = cards_[c];
-    if (!rescore_) {
+    if (!rescore_ || rows > kernels::kStepRows32) {  // (the int4 score kernel takes up to 32 rows)
       ev_[c].lm = kernels::dense_gemm(q, rows, k.out, lm_[c], k.logits);
       continue;
     }

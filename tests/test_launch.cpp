@@ -679,6 +679,16 @@ void test_validate(const std::string &root) {
     u["XEN_DRAFTER_MODEL"] = "/m/dflash";
     const bool on = unused_reason(*cat.find("XEN_DRAFTER_DEFER"), "qwen35", u).empty() && unused_reason(*cat.find("XEN_DRAFTER_CUT"), "qwen35", u).empty() &&
                     unused_reason(*cat.find("XEN_DRAFTER_MTP_FROM"), "qwen35", u).empty() && unused_reason(*cat.find("XEN_DRAFTER_INT4"), "qwen35", u).empty();
+    {  // the draft fit goes with the block drafter, and only qwen38 has one
+      Values q = u;
+      const bool with = unused_reason(*cat.find("XEN_DRAFTER_FIT"), "qwen38", q).empty(), other = !unused_reason(*cat.find("XEN_DRAFTER_FIT"), "qwen35", q).empty();
+      q["XEN_DRAFTER_MODEL"] = "";
+      expect(with && other && !unused_reason(*cat.find("XEN_DRAFTER_FIT"), "qwen38", q).empty(), "drafter fit: qwen38 with a DFlash drafter model");
+      q["XEN_Q38_TP"] = "4";
+      const bool four = unused_reason(*cat.find("XEN_MOE_DOWN_PAIR5"), "qwen38", q).empty();
+      q["XEN_Q38_TP"] = "2";
+      expect(four && !unused_reason(*cat.find("XEN_MOE_DOWN_PAIR5"), "qwen38", q).empty(), "expert down pairs: four and five cards");
+    }
     u["XEN_DRAFTER"] = "0";
     const bool none = !unused_reason(*cat.find("XEN_DRAFTER_DEFER"), "qwen35", u).empty();
     expect(off && on && defer_mtp && none, "drafter cut / MTP-from / int4: shown only with a DFlash drafter model; defer with any drafter");

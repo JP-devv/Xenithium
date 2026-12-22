@@ -249,8 +249,8 @@ constexpr Setting kEntries[] = {
          "Gives: + short prompt speed.\n"
          "Output: identical."},
     {.key = "XEN_PREFILL_PIPELINE", .label = "Long prompts layer by layer over the cards", .group = Group::prompt, .kind = Kind::toggle, .bounds = {.empty_ok = true},
-     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .moves_memory = true,
-     .brief = "qwen38 on four and five cards: a long prompt that nothing is cached of is read layer by layer over the cards (each card runs its own "
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .output = Output::numerics, .moves_memory = true,
+     .brief = "qwen38 on four and five cards: a long prompt of which nothing or little is cached is read layer by layer over the cards (each card runs its own "
          "whole layers, chunk after chunk) instead of every card working on every layer. Runs while no other request is generating. Off when empty.\n"
          "\n"
          "Gives: + reading speed of long new prompts.\n"

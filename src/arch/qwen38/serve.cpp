@@ -207,6 +207,9 @@ ModelOptions model_options_at(const serve::Options &o, const model::ModelConfig 
     else mo.mtp_dir.clear();
     mo.dflash_ctx_defer = o.drafter_defer;
     mo.dflash_conf_cut = o.drafter_cut;
+    if (o.drafter_fit != 0 && dc.kind == arch::DFlashConfig::Kind::dflash2) mo.dflash_fit = arch::draft_fit_for(tc.hidden, tc.layers);
+    if (o.drafter_fit != 0 && !mo.dflash_fit)
+      std::fprintf(stderr, "server: --drafter-fit: no fit was made for this model's drafter; its own scores stay\n");
     // draft trees (XEN_DRAFTER_TREE / _SEQS); chains beside the MTP layer (its pass 1 writes KV over the verify's rows)
     mo.dflash_tree = mo.mtp_dir.empty() ? o.drafter_tree : 0;
     mo.dflash_tree_seqs = o.drafter_tree_seqs;

@@ -77,7 +77,8 @@ struct DraftNoiseRec {
   uint64_t key = 0;
   uint64_t pos = 0;
   float inv_t = 0;
-  float pad_[3] = {0, 0, 0};
+  float pair = 1;  // df_select only: the weight of the selector's pair term (arch::DraftFit; 1 = the checkpoint's own score)
+  float pad_[2] = {0, 0};
 };
 // In place before greedy_pick on a drafter pass's logits [rows][ld] (n columns of this card, column c's token id =
 // cv < sub_k ? cv: cv - sub_k + sub_s0 with cv = col_base + c; sub_k 0 = cv itself): row r of a slot with inv_t > 0

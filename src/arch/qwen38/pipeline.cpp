@@ -19,6 +19,7 @@
 #include <exception>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -39,7 +40,7 @@ constexpr int kPipeChunk = 1024;             // rows of a stage's call (2,048: 3
 constexpr int kPipeResume = 4 * kPipeChunk;  // the fewest rows a stopped read goes on for (the stages fill and hand over again)
 constexpr int kPipeTail = 2176;              // rows left to the ordinary calls: the block drafter's window of 2,048 and a lane cut
 constexpr int kPipeKvPages = 128;            // pages of one KV hand-over
-constexpr double kPipePoolKeepGib = 4.0;     // refused when a card would keep less than this for its KV pool
+constexpr double kPipePoolKeepGib = 4.0;     // refused when a card would keep less than this (or one context) for a KV pool that takes what is left
 
 // A stage's load options: one slot of the stages' context, no drafter, no cache, whole experts, all of them in VRAM.
 ModelOptions stage_options(const ModelOptions &opt, const Config &cfg, int64_t cap) {
@@ -65,6 +66,19 @@ ModelOptions stage_options(const ModelOptions &opt, const Config &cfg, int64_t c
   return o;
 }
 
+// The first layer of stage c (c == cards: past the last): even runs, the first ones a layer longer when they do not divide.
+int stage_first(int layers, int cards, int c) { return layers / cards * c + std::min(c, layers % cards); }
+
+// Why a load with these options runs without the pipelined prefill, whatever room its cards have (nullopt: it may have
+// it). The plan (prefill_stage_gib) books no stages where the load builds none.
+std::optional<std::string> pipe_refusal(const Config &cfg, const ModelOptions &opt, int cards) {
+  if (cards < kAttnCardsMax || opt.kv_split != k::QsaKvSplit::tokens) return "it needs four or five cards and the KV split by tokens (--kv-split tokens)";
+  if (!opt.mtp_dir.empty()) return "the MTP drafter reads every prompt row of the ordinary calls (a block drafter reads its window)";
+  if (!opt.steering.empty()) return "activation steering runs in the ordinary calls";
+  if (cfg.ple_layer < 0 || cfg.ple_layer >= stage_first(cfg.layers, cards, 1)) return "the n-gram layer is not in the first stage";
+  return std::nullopt;
+}
+
 // The largest state one stage hands to one decode card: its GDN states, index-key rings and the n-gram ring.
 size_t stage_state_bytes(const k::GdnShape &gdn, size_t ple_elems, int layers) {
   const size_t L = static_cast<size_t>(layers);
@@ -82,11 +96,17 @@ Config stage_config(Config cfg, int first, int layers) {
   return cfg;
 }
 
-double prefill_stage_gib(const model::Checkpoint &ck, const model::Arch &arch, const Config &cfg, const ModelOptions &opt, int cards) {
-  if (!opt.prefill_pipeline || cards < kAttnCardsMax || !opt.mtp_dir.empty()) return 0;
-  ModelOptions o = stage_options(opt, cfg, opt.context);
-  o.stage_layers = cfg.layers / cards + (cfg.layers % cards ? 1 : 0);
-  const Config c = stage_config(cfg, 0, o.stage_layers);
+double prefill_stage_gib(const model::Checkpoint &ck, const model::Arch &arch, const Config &cfg, const ModelOptions &opt, int cards, int stage) {
+  if (!opt.prefill_pipeline || pipe_refusal(cfg, opt, cards)) return 0;
+  if (stage < 0) {  // the largest: a run of layers may hold one attention layer more than the others
+    double most = 0;
+    for (int c = 0; c < cards; ++c) most = std::max(most, prefill_stage_gib(ck, arch, cfg, opt, cards, c));
+    return most;
+  }
+  ModelOptions o = stage_options(opt, cfg, slot_capacity(opt));
+  o.stage_first = stage_first(cfg.layers, cards, stage);
+  o.stage_layers = stage_first(cfg.layers, cards, stage + 1) - o.stage_first;
+  const Config c = stage_config(cfg, o.stage_first, o.stage_layers);
   const ModelVram mv = model_vram(c, o, 1);
   const k::QsaShape s = qsa_shape(c, 1, o.kv, o.kv_split);
   const size_t page = k::qsa_page_kv_bytes(s) + k::qsa_page_v_bytes(s) + (k::qsa_page_scale_floats(s) + k::qsa_page_vscale_floats(s)) * 4 + k::qsa_page_kc_elems() * 2;
@@ -156,47 +176,48 @@ struct Model::Pipe {
   }
 };
 
-void Model::pipe_init() {
+void Model::pipe_init(double onednn_gib) {
   if (!opt_.prefill_pipeline || opt_.stage_layers > 0 || opt_.calib) return;
   auto off = [](const std::string &why) { std::fprintf(stderr, "qwen38: pipelined prefill off: %s\n", why.c_str()); };
-  if (na_ != kAttnCardsMax || opt_.kv_split != k::QsaKvSplit::tokens) return off("it needs four or five cards and the KV split by tokens (--kv-split tokens)");
-  if (mtp_) return off("the MTP drafter reads every prompt row of the ordinary calls (a block drafter reads its window)");
-  if (steer_) return off("activation steering runs in the ordinary calls");
+  if (const auto why = pipe_refusal(cfg_, opt_, nc_)) return off(*why);
   const auto t0 = std::chrono::steady_clock::now();
   const int L = cfg_.layers;
   ModelOptions o = stage_options(opt_, cfg_, cap_);
   o.stage_embed = head_->embed_table(0);
 
-  // the layers in even runs, and whether each card has the room beside its own experts and a KV pool
-  std::vector<int> first(static_cast<size_t>(nc_) + 1, 0);
-  for (int c = 0; c < nc_; ++c) first[static_cast<size_t>(c) + 1] = first[static_cast<size_t>(c)] + L / nc_ + (c < L % nc_ ? 1 : 0);
-  {
-    const std::vector<double> vram_free = vram_free_per_card(*loader_, fab_, nc_);
-    const auto own = expert_card_strides(cfg_, ms_.shape), whole = expert_card_strides(cfg_, model_moe_shape(cfg_, o, 1));
-    for (int c = 0; c < nc_ && !vram_free.empty(); ++c) {
-      const double mine = static_cast<double>(own[static_cast<size_t>(c)]) * L * cfg_.experts;
-      const double stage = static_cast<double>(whole[0]) * (first[static_cast<size_t>(c) + 1] - first[static_cast<size_t>(c)]) * cfg_.experts;
-      const double left = (vram_free[static_cast<size_t>(c)] - mine - stage) / kGiB - opt_.reserve_gib;
-      if (left < kPipePoolKeepGib) {
-        char m[200];
-        std::snprintf(m, sizeof m, "card %d has no room for its stage's experts (%.1f GiB) beside the model's (%.1f GiB) and a KV pool", c, stage / kGiB, mine / kGiB);
+  // each card's room for its whole stage (prefill_stage_gib, the plan's figure) beside what the load places after it:
+  // the model's own experts, the KV pool asked for and what the pool's sizing sets aside (kv_pool_pages_for)
+  if (const std::vector<double> vram_free = vram_free_per_card(*loader_, fab_, nc_); !vram_free.empty()) {
+    const auto arch = model::open_arch(model::ModelConfig::load(ck_.dir()));
+    const auto own = expert_card_strides(cfg_, ms_.shape);
+    const bool fill = opt_.kv_pool_fill && kvp_.shared();
+    const double aside = opt_.reserve_gib + onednn_gib + (fill ? pool_fill_keep_gib(cap_) + drafter_warm_up_gib(opt_) : 0);
+    for (int c = 0; c < nc_; ++c) {
+      const double mine = static_cast<double>(own[static_cast<size_t>(c)]) * L * cfg_.experts / kGiB;
+      const double stage = prefill_stage_gib(ck_, *arch, cfg_, opt_, nc_, c);
+      // a pool that takes what is left may end under its least down to one context (kv_pool_pages_for); a set one may not
+      const double pages = static_cast<double>(fill ? cap_ / k::kQsaPage : kvp_.pool_pages()) * static_cast<double>(kv_page_bytes(c)) / kGiB;
+      const double pool = c >= na_ ? 0 : fill ? std::max(pages, kPipePoolKeepGib) : pages;
+      if (vram_free[static_cast<size_t>(c)] / kGiB < mine + stage + pool + aside) {
+        char m[240];
+        std::snprintf(m, sizeof m, "card %d has %.1f GiB free, too little for its stage (%.1f GiB) beside the model's experts (%.1f), the KV pool (%.1f) and the reserve (%.1f)",
+                      c, vram_free[static_cast<size_t>(c)] / kGiB, stage, mine, pool, aside);
         return off(m);
       }
     }
   }
-  if (ps_.layer < first[0] || ps_.layer >= first[1]) return off("the n-gram layer is not in the first stage");
   auto pipe = std::make_shared<Pipe>(fab_);
   pipe->cap = o.context / kPipeChunk * kPipeChunk;
   pipe->stages.resize(static_cast<size_t>(nc_));
   for (int c = 0; c < nc_; ++c) {
     Pipe::Stage &s = pipe->stages[static_cast<size_t>(c)];
-    s.first = first[static_cast<size_t>(c)];
-    s.layers = first[static_cast<size_t>(c) + 1] - s.first;
+    s.first = stage_first(L, nc_, c);
+    s.layers = stage_first(L, nc_, c + 1) - s.first;
     s.fab = std::make_unique<Fabric>(fab_, static_cast<size_t>(c));
     o.stage_first = s.first, o.stage_layers = s.layers;
     s.model = std::make_unique<Model>(*loader_, *s.fab, ck_.dir(), o);
     if (s.model->experts_->hot_total(0) != static_cast<int64_t>(s.layers) * cfg_.experts)
-      throw std::runtime_error("qwen38 model: pipelined prefill: card " + std::to_string(c) + " could not hold every expert of its stage in VRAM");
+      return off("card " + std::to_string(c) + " could not hold every expert of its stage in VRAM");  // (the stages built so far are released)
   }
   // the hand-overs: the larger of a stage's state for one card and kPipeKvPages pages of a QSA layer
   const size_t state = stage_state_bytes(gs_.shape_of(0), cards_[0]->ple_st.slot_elems, L / nc_ + 1);
@@ -243,6 +264,20 @@ int64_t Model::prefill_bulk_end(const int32_t *tokens, int64_t n) const {
     if (tier_base_[t] == sq.rope_delta && tier_factor_[t] != 1.0) return 0;  // its positions are scaled: the stages' are the trained ones
   if (std::any_of(tokens, tokens + n, [this](int32_t t) { return t >= cfg_.vocab; })) return 0;  // image rows
   return end;
+}
+
+int64_t Model::prefill_bulk_stop(int64_t pos, int64_t end) const {
+  const int64_t at = pos / kPipeChunk * kPipeChunk;
+  return pipe_ && at >= opt_.prefill_pipeline_from && end - at >= kPipeResume ? at : 0;
+}
+
+// Measured on five / four cards: the read takes 0.16 / 0.14 s + 25 / 31 us a token, ordinary calls 43 / 46 us a token;
+// it wins while the cached prefix is under 0.42 / 0.34 of the prompt less 3,700 / 3,000 tokens.
+bool Model::prefill_bulk_restart(const int32_t *tokens, int64_t n, int64_t cached, int tier) const {
+  if (!pipe_ || n < std::max<int64_t>(opt_.prefill_pipeline_from, kPipeTail + kPipeChunk)) return false;
+  if (static_cast<size_t>(tier) < tier_factor_.size() && tier_factor_[static_cast<size_t>(tier)] != 1.0) return false;
+  if (cached >= std::min<int64_t>(n, pipe_->cap) / 3 - 4 * kPipeChunk) return false;
+  return std::none_of(tokens, tokens + n, [this](int32_t t) { return t >= cfg_.vocab; });  // (image rows)
 }
 
 void Model::prefill_bulk_warm_up(std::span<const int32_t> tokens) {
@@ -425,6 +460,7 @@ int64_t Model::prefill_bulk(const int32_t *tokens, int64_t n, const std::functio
   sq = Seq{};
   sq.pos = at;
   sq.bulk = read;
+  sq.df_from = at;  // no drafter rows below: its window starts here until the ordinary calls have filled it
   P.at = at;
   sq.rope_delta = rope_delta;
   sq.gdn_par = 0;

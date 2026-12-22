@@ -221,7 +221,7 @@ sycl::event attn_e(sycl::queue &q, int rows, int sr, const int32_t *rec, int hq,
       const int g0 = static_cast<int>(it.get_group(0)), lid = static_cast<int>(it.get_local_id(0));
       const int qc = g0 % QC, kvh = (g0 / QC) % hkv, seg = g0 / QC / hkv;
       const int32_t *w = rec + seg * kSegRec;
-      const int start = w[kDfRecStart], slot = w[kDfRecSlot];
+      const int start = w[kDfRecStart], from = w[kDfRecFrom], slot = w[kDfRecSlot];
       const int nr = std::min(sr, rows - seg * sr);
       // the queries of this group into SLM, [call][q][16 d]
       if (lid < kQ) {
@@ -248,12 +248,12 @@ sycl::event attn_e(sycl::queue &q, int rows, int sr, const int32_t *rec, int hq,
           b0 = 0;
           nb = (nr + 15) / 16;
         } else {
-          lo = jq + (start - window + 1);
+          lo = esimd::max<int, kQ>(jq + (start - window + 1), esimd::simd<int, kQ>(from));
           hi = start - 1;
           // the segment's visible 16-key blocks split over the chunk items (by the blocks it has, not by the window's, so
           // a context shorter than the window still spreads over every item)
-          const int base = std::max(0, start - window + 1), first0 = base / 16, last = (start - 1) / 16;
-          const int nblk = start > 0 ? last - first0 + 1 : 0, bpc = (nblk + kCtxChunks - 1) / kCtxChunks, first = first0 + c * bpc;
+          const int base = std::max(from, start - window + 1), first0 = base / 16, last = (start - 1) / 16;
+          const int nblk = start > from ? last - first0 + 1 : 0, bpc = (nblk + kCtxChunks - 1) / kCtxChunks, first = first0 + c * bpc;
           b0 = first;
           nb = std::max(0, std::min(bpc, last - first + 1));
         }
@@ -387,10 +387,10 @@ sycl::event df_attn(sycl::queue &q, int rows, int seg_rows, const int32_t *rec, 
       const int c = g % NC, kvh = (g / NC) % hkv, seg = g / NC / hkv;
       const int qb0 = qt * kDfMaxQ, Qt = sycl::min(kDfMaxQ, Q - qb0);  // this tile's queries [qb0, qb0 + Qt)
       const int32_t *w = rec + seg * kSegRec;
-      const int start = w[kDfRecStart], slot = w[kDfRecSlot];
+      const int start = w[kDfRecStart], from = w[kDfRecFrom], slot = w[kDfRecSlot];
       const int nr = sycl::min(sr, rows - seg * sr);  // live rows of this segment
       const bool blk = c == NC - 1;
-      const int base = sycl::max(0, start - window + 1);
+      const int base = sycl::max(from, start - window + 1);
       const int k0 = base + c * kDfChunk;  // ctx chunk: first key position
       const int nk = blk ? nr : sycl::max(0, sycl::min(kDfChunk, start - k0));
       float *pp = part + ((static_cast<size_t>(seg) * hkv + kvh) * NC + c) * static_cast<size_t>(Q) * kPartStride + static_cast<size_t>(qb0) * kPartStride;
@@ -503,7 +503,7 @@ sycl::event df_attn(sycl::queue &q, int rows, int seg_rows, const int32_t *rec, 
 }
 
 void df_attn_ref(int seg_rows, int start, int hq, int hkv, const uint16_t *q, const uint16_t *kb, const uint16_t *vb, const uint16_t *ring_k,
-                 const uint16_t *ring_v, int ring, int window, uint16_t *out, bool causal) {
+                 const uint16_t *ring_v, int ring, int window, uint16_t *out, bool causal, int from) {
   const int D = kDfDim, grp = hq / hkv;
   const double scale = 1.0 / std::sqrt(static_cast<double>(D));
   std::vector<double> s;
@@ -512,7 +512,7 @@ void df_attn_ref(int seg_rows, int start, int hq, int hkv, const uint16_t *q, co
       const int kvh = h / grp;
       const uint16_t *qr = q + (static_cast<size_t>(j) * hq + h) * D;
       std::vector<const uint16_t *> ks, vs;
-      for (int kp = std::max(0, start + j - window + 1); kp < start; ++kp) {
+      for (int kp = std::max(from, start + j - window + 1); kp < start; ++kp) {
         ks.push_back(ring_k + (static_cast<size_t>(kp % ring) * hkv + kvh) * D);
         vs.push_back(ring_v + (static_cast<size_t>(kp % ring) * hkv + kvh) * D);
       }
@@ -694,7 +694,7 @@ void df_topk_ref(const float *row, int n, int col_base, uint64_t *keys) {
 
 // ---- selector -------------------------------------------------------------------------------------
 sycl::event df_select(sycl::queue &q, int segs, int seg_rows, const uint64_t *keys, const float *hp, int rank, const df_bf16 *pred_cb, const df_bf16 *succ_cb,
-                      const int32_t *anchors, int sub_k, int sub_s0, int32_t *drafts, const DraftNoiseRec *noise) {
+                      const int32_t *anchors, int sub_k, int sub_s0, int32_t *drafts, const DraftNoiseRec *noise, float *scores) {
   constexpr int kParts = 16, kItems = kDfTopK * kParts;
   if (segs < 1 || seg_rows < 2 || segs * seg_rows > kMaxRows || rank % kParts) throw std::invalid_argument("df_select: shape");
   const int per = rank / kParts;
@@ -726,7 +726,9 @@ sycl::event df_select(sycl::queue &q, int segs, int seg_rows, const uint64_t *ke
           const uint64_t kl = keys[static_cast<size_t>(row) * kDfTopK + lid];
           const uint32_t o = static_cast<uint32_t>(kl >> 32);
           const uint16_t bb = (o & 0x8000) ? static_cast<uint16_t>(o & 0x7fff) : static_cast<uint16_t>(~o & 0xffff);
-          float sc = sycl::bit_cast<float>(static_cast<uint32_t>(bb) << 16) + t;
+          const float logit = sycl::bit_cast<float>(static_cast<uint32_t>(bb) << 16);
+          float sc = logit + nz.pair * t;
+          if (scores) scores[static_cast<size_t>(row) * kDfTopK + lid] = logit + t;
           if (nz.inv_t > 0.0f) {
             const int32_t vl = static_cast<int32_t>(0xFFFFFFFEu - static_cast<uint32_t>(kl));
             const int32_t tl = sub_k > 0 && vl >= sub_k ? vl - sub_k + sub_s0 : vl;
@@ -752,7 +754,7 @@ sycl::event df_select(sycl::queue &q, int segs, int seg_rows, const uint64_t *ke
 }
 
 void df_select_ref(int seg_rows, const uint64_t *keys, const float *hp, int rank, const uint16_t *pred_cb, const uint16_t *succ_cb, int32_t anchor, int sub_k,
-                   int sub_s0, int32_t *drafts, const DraftNoiseRec *noise) {
+                   int sub_s0, int32_t *drafts, const DraftNoiseRec *noise, float *scores) {
   auto tok_of = [&](uint64_t key) {
     const auto v = static_cast<int32_t>(df_key_index(key));
     return sub_k > 0 && v >= sub_k ? v - sub_k + sub_s0 : v;
@@ -769,7 +771,8 @@ void df_select_ref(int seg_rows, const uint64_t *keys, const float *hp, int rank
       for (int i = 0; i < rank; ++i)
         a += static_cast<double>(bf16_value(bf16_bits(bf16_value(pred_cb[static_cast<size_t>(pred) * rank + i]) * bf16_value(bf16_bits(hr[i]))))) *
              bf16_value(succ_cb[static_cast<size_t>(t) * rank + i]);
-      double sc = df_key_value(kr[b]) + a;
+      if (scores) scores[j * kDfTopK + b] = static_cast<float>(df_key_value(kr[b]) + a);
+      double sc = df_key_value(kr[b]) + (noise ? static_cast<double>(noise->pair) : 1.0) * a;
       if (noise && noise->inv_t > 0.0f)  // the device's fp32 form (score x inv_t + noise)
         sc = static_cast<float>(static_cast<float>(sc) * noise->inv_t) + util::gumbel(noise->key, noise->pos + static_cast<uint64_t>(j - 1), t);
       if (sc > best) best = sc, bt = t;

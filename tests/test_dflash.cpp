@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "xenithium/arch/common/draft_fit.hpp"
 #include "xenithium/kernels/drafter/dflash.hpp"
 #include "xenithium/kernels/drafter/dspine.hpp"
 #include "xenithium/kernels/head/head.hpp"
@@ -157,7 +158,7 @@ struct Ring {
   std::vector<uint16_t> k, v;
 };
 
-void test_prep_attn(xenithium::Device &dev, const std::vector<int> &starts, int sr, unsigned seed, bool causal = false, int window = 2048) {
+void test_prep_attn(xenithium::Device &dev, const std::vector<int> &starts, int sr, unsigned seed, bool causal = false, int window = 2048, int from = 0) {
   const int hq = 16, hkv = 4, D = k::kDfDim, R = window + 512, slots = 2, P = window > 2048 ? 16384 : 8192;
   const int ns = static_cast<int>(starts.size()), rows = ns * sr;
   std::mt19937 rng(seed);
@@ -174,6 +175,7 @@ void test_prep_attn(xenithium::Device &dev, const std::vector<int> &starts, int 
   for (int i = 0; i < ns; ++i) {
     rec[static_cast<size_t>(i) * k::kSegRec + k::kDfRecStart] = starts[static_cast<size_t>(i)];
     rec[static_cast<size_t>(i) * k::kSegRec + k::kDfRecCtx] = starts[static_cast<size_t>(i)] - sr;  // the verify's rows before the block
+    rec[static_cast<size_t>(i) * k::kSegRec + k::kDfRecFrom] = from;  // the ring rows below hold no context (random here)
     rec[static_cast<size_t>(i) * k::kSegRec + k::kDfRecSlot] = i % slots;
   }
   auto *d_cs = up(dev, cs), *d_sn = up(dev, sn), *d_qn = up(dev, qn), *d_kn = up(dev, kn), *d_rk = up(dev, ring.k), *d_rv = up(dev, ring.v);
@@ -224,11 +226,11 @@ void test_prep_attn(xenithium::Device &dev, const std::vector<int> &starts, int 
   for (int s = 0; s < ns; ++s) {
     const size_t so = static_cast<size_t>(s % slots) * R * hkv * D;
     k::df_attn_ref(sr, starts[static_cast<size_t>(s)], hq, hkv, &gq[static_cast<size_t>(s) * sr * hq * D], &gk[static_cast<size_t>(s) * sr * hkv * D],
-                   &gv[static_cast<size_t>(s) * sr * hkv * D], &grk[so], &grv[so], R, window, &ref[static_cast<size_t>(s) * sr * hq * D], causal);
+                   &gv[static_cast<size_t>(s) * sr * hkv * D], &grk[so], &grv[so], R, window, &ref[static_cast<size_t>(s) * sr * hq * D], causal, from);
   }
   const auto got = down(dev, d_out, ref.size());
   const Cmp ca = compare(got, ref, D);
-  expect(ok2(ca), "df_attn " + tag + " (window " + std::to_string(window) + ", ring " + std::to_string(R) + (causal ? ", causal block" : "") + "): " + text(ca));
+  expect(ok2(ca), "df_attn " + tag + " (window " + std::to_string(window) + ", ring " + std::to_string(R) + (causal ? ", causal block" : "") + (from > 0 ? ", context from " + std::to_string(from) : "") + "): " + text(ca));
   for (void *p : {(void *)d_cs, (void *)d_sn, (void *)d_qn, (void *)d_kn, (void *)d_rk, (void *)d_rv, (void *)d_yq, (void *)d_ykv, (void *)d_ykc, (void *)d_rec,
                   (void *)d_qo, (void *)d_kb, (void *)d_vb, (void *)d_part, (void *)d_out})
     dev.release(p);
@@ -601,6 +603,51 @@ void test_select(xenithium::Device &dev, int segs, int sr, int sub_k) {
     }
   expect(got_n == want_n && argmax_kept && off > 0, "df_select " + std::to_string(segs) + " x " + std::to_string(sr) + " rows, coupled noise on even segments: drafts == the host walk (" +
                                                         std::to_string(off) + " picks moved), odd segments keep the argmax picks");
+  // the draft fit's records (arch::DraftFit::pick: a pair weight, a scale) and the scores the host reads the confidences
+  // from: the drafts == the host walk's, the scores == its sums, and every pick is the candidate the fit thinks likeliest
+  // (a small pair weight: the selector terms here are ~10x a real checkpoint's, and the fit must move a pick)
+  const xenithium::arch::DraftFit fit = {.joint = 0.05f, .alone = 0.95f, .draw = 0.5f, .one = -3.f, .place = 0.05f, .entropy = 1.5f, .peak = 1.f, .first = -0.5f};
+  std::vector<k::DraftNoiseRec> own = nz, fz(nz.size());
+  for (size_t s = 0; s < fz.size(); ++s) fz[s] = fit.pick(own[s]);
+  dev.compute().memcpy(d_n, fz.data(), fz.size() * sizeof(k::DraftNoiseRec)).wait();
+  auto *d_sc = dev.alloc<float>(static_cast<size_t>(rows) * k::kDfTopK, MK::Device);
+  k::df_select(dev.compute(), segs, sr, d_k, d_h, rank, reinterpret_cast<const bf16 *>(d_p), reinterpret_cast<const bf16 *>(d_s), d_a, sub_k, sub_s0, d_o, d_n, d_sc).wait_and_throw();
+  const auto got_f = down(dev, d_o, static_cast<size_t>(segs) * (sr - 1));
+  const auto sc = down(dev, d_sc, static_cast<size_t>(rows) * k::kDfTopK);
+  std::vector<int32_t> want_f(got.size());
+  std::vector<float> want_sc(sc.size());
+  for (int s = 0; s < segs; ++s)
+    k::df_select_ref(sr, &keys[static_cast<size_t>(s) * sr * k::kDfTopK], &hp[static_cast<size_t>(s) * sr * rank], rank, pred.data(), succ.data(), anchors[static_cast<size_t>(s)],
+                     sub_k, sub_s0, &want_f[static_cast<size_t>(s) * (sr - 1)], &fz[static_cast<size_t>(s)], &want_sc[static_cast<size_t>(s) * sr * k::kDfTopK]);
+  double off_sc = 0, mass = 0;
+  int likeliest = 0, shifted = 0;
+  for (int s = 0; s < segs; ++s)
+    for (int j = 1; j < sr; ++j) {
+      const size_t at = (static_cast<size_t>(s) * sr + j) * k::kDfTopK, i = static_cast<size_t>(s) * (sr - 1) + j - 1;
+      float logit[k::kDfTopK];
+      int32_t tok[k::kDfTopK];
+      for (int b = 0; b < k::kDfTopK; ++b) {
+        off_sc = std::max(off_sc, std::fabs(static_cast<double>(sc[at + b]) - want_sc[at + b]));
+        logit[b] = k::df_key_value(keys[at + b]);
+        const auto v = static_cast<int32_t>(k::df_key_index(keys[at + b]));
+        tok[b] = sub_k > 0 && v >= sub_k ? v - sub_k + sub_s0 : v;
+      }
+      double sum = 0;
+      float best = -1;
+      int32_t bt = -1;
+      for (int b = 0; b < k::kDfTopK; ++b) {
+        const float p = fit.probability(logit, &sc[at], tok, j - 1, own[static_cast<size_t>(s)], b);
+        sum += p;
+        if (p > best) best = p, bt = tok[b];
+      }
+      mass = std::max(mass, sum);
+      likeliest += bt == got_f[i];
+      shifted += got_f[i] != got_n[i];
+    }
+  expect(got_f == want_f && off_sc < 1e-3 && likeliest == segs * (sr - 1) && mass < 1.0 + 1e-5 && shifted > 0,
+         "df_select " + std::to_string(segs) + " x " + std::to_string(sr) + " rows with the draft fit: drafts == the host walk (" + std::to_string(shifted) +
+             " picks moved), scores within " + std::to_string(off_sc) + ", " + std::to_string(likeliest) + " of " + std::to_string(segs * (sr - 1)) + " picks the fit's likeliest");
+  dev.release(d_sc);
   dev.release(d_n);
   for (void *p : {(void *)d_p, (void *)d_s, (void *)d_h, (void *)d_k, (void *)d_a, (void *)d_o}) dev.release(p);
 }
@@ -699,6 +746,9 @@ int main() {
     test_prep_attn(dev, {100, 3000}, 4, 2u);  // two segments: one clipped at position 0
     test_prep_attn(dev, {9, 2600, 4097, 70}, 2, 3u);
     test_prep_attn(dev, {2}, 2, 4u);  // a context of 2 tokens
+    test_prep_attn(dev, {5000}, 8, 8u, false, 2048, 4901);        // a prompt read without the drafter up to 4,901: 99 rows of context
+    test_prep_attn(dev, {3000, 4097}, 4, 9u, false, 2048, 3000);  // ... up to the block itself: none; and 1,097 rows
+    test_prep_attn(dev, {3000}, 16, 10u, true, 2048, 2950);
     test_prep_attn(dev, {5000}, 8, 5u, true);  // DSpine: causal inside the block
     test_prep_attn(dev, {9000, 300}, 4, 6u, true, 8192);  // DSpine's window 8,192 (one segment wraps the ring)
     test_prep_attn(dev, {3000}, 16, 7u, true);  // DSpine's 16-row block: two query tiles per kv head

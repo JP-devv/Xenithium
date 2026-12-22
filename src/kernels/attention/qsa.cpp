@@ -1694,8 +1694,7 @@ void decode_middle(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights
 // alike, its bits do not depend on the group's other heads); the split by tokens attends with all 12 (Qwen4: 8) q heads of
 // the kv head. Qwen4 on four cards takes the split by tokens only (the heads split's 4 q heads per card are not built).
 void check_heads(const QsaShape &s, const char *who) {
-  const bool built = s.split_ok() && (s.kv_ways() > 1 ? s.grp() == 12 || s.grp() == 8 : s.lgrp() == 12 || s.lgrp() == 8 || s.lgrp() == 6);
-  if (!built)
+  if (!qsa_heads_built(s))
     throw std::invalid_argument(std::string(who) + ": heads must split over the cards (whole kv heads per card, or a kv head's q heads over its cards); "
                                 "the attention kernel is built for 12, 8 or 6 q heads per card and kv head (the KV split by tokens: 12 or 8 per kv head)");
 }
@@ -1738,6 +1737,9 @@ size_t qsa_score_words(int max_tokens, int rows) {
 size_t qsa_part_floats(const QsaShape &s, int rows) { return static_cast<size_t>(rows) * s.hkv() * kT * s.attn_grp() * kPartStride; }
 size_t qsa_part_floats_tiles(const QsaShape &s, int rows, int tpw) {
   return static_cast<size_t>(rows) * s.hkv() * qsa_part_slots(tpw) * s.attn_grp() * kPartStride;
+}
+bool qsa_heads_built(const QsaShape &s) {
+  return s.split_ok() && (s.kv_ways() > 1 ? s.grp() == 12 || s.grp() == 8 : s.lgrp() == 12 || s.lgrp() == 8 || s.lgrp() == 6);
 }
 bool qsa_pf_xmx_fits(const QsaShape &s) {
   if (s.kv != QsaKv::i8 && s.kv != QsaKv::i8v4) return false;

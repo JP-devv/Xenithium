@@ -70,6 +70,8 @@ class StepModelAdapter final : public core::StepModel {
     m_.use_slot(slot);
     return m_.prefill_bulk_end(tokens, n);
   }
+  int64_t prefill_bulk_stop(int64_t pos, int64_t end) const override { return m_.prefill_bulk_stop(pos, end); }
+  bool prefill_bulk_restart(const int32_t *tokens, int64_t n, int64_t cached, int tier) const override { return m_.prefill_bulk_restart(tokens, n, cached, tier); }
   int64_t prefill_bulk(int slot, const int32_t *tokens, int64_t end, const std::function<bool()> &stop) override {
     m_.use_slot(slot);
     return m_.prefill_bulk(tokens, end, stop);
@@ -155,6 +157,7 @@ class StepModelAdapter final : public core::StepModel {
   // count matter (the pick compares layouts of one step).
   double conf_update_ms(int n, int rows) const override;
   std::vector<float> draft_probs(int slot) const override { return m_.draft_probs(slot); }
+  [[nodiscard]] bool cut_sets_depth() const override { return m_.draft_cut_fitted(); }
   core::DraftCands draft_cands(int slot) const override { return {m_.draft_cands(slot), kernels::kDfTopK}; }
   void want_draft_cands(int slot, bool on) override { m_.want_draft_cands(slot, on); }
   // Every (rows, segment word) conf_layouts gives at 1..slots streams, for the warm-up to record (Model::record_layout_graphs).

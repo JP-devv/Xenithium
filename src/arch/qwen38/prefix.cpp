@@ -98,6 +98,7 @@ int Model::snap_save(int slot) {
   r.mrope = sq.mrope;
   r.gdn_par = sq.gdn_par;
   r.ple = sq.ple_ctx;
+  r.df_from = sq.df_from;
   r.used = true;
   if (dflash_) dflash_->settle(slot, std::numeric_limits<int64_t>::max());  // its deferred rows into the rings first
   snap_copy(slot, r, true);
@@ -171,6 +172,7 @@ int Model::snap_take() {
   r.rope_delta = capt_.rope_delta;
   r.gdn_par = capt_.gdn_par;
   r.ple = capt_.ple;
+  r.df_from = capt_.df_from;
   r.used = true;
   for (int c = 0; c < nc_; ++c) {  // after the call's kernels (the capture's writes) and the PLE ring's copy
     auto &q = fab_.compute(c);
@@ -217,6 +219,7 @@ void Model::snap_restore(int slot, int id) {
   sq.gdn_par = r.gdn_par;
   sq.last_rows = 0;  // as after a prefill call: committed, nothing to replay
   sq.ple_ctx = r.ple;
+  sq.df_from = r.df_from;
   sq.pf_committed = true;
   batch_slots_.erase(std::remove(batch_slots_.begin(), batch_slots_.end(), slot), batch_slots_.end());
 }

@@ -52,7 +52,8 @@ constexpr int kKeysOff = (kPfRecOff + k::kSegRec + 1) / 2 * 2;  // the block row
 // the segments' draft-noise records (k::DraftNoiseRec, 8 words each, 8-byte aligned)
 constexpr int kNoiseOff = kKeysOff + 2 * k::kMaxRows * k::kDfTopK;
 constexpr int kNoiseWords = static_cast<int>(sizeof(k::DraftNoiseRec) / 4);
-constexpr int kHostWords = kNoiseOff + k::kMaxSegs * kNoiseWords;
+constexpr int kScoresOff = kNoiseOff + k::kMaxSegs * kNoiseWords;  // the block rows' 16 selector scores (fp32; DFlashOptions::fit)
+constexpr int kHostWords = kScoresOff + k::kMaxRows * k::kDfTopK;
 
 }  // namespace
 
@@ -342,6 +343,7 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
     cd.hp = static_cast<float *>(dev(R * std::max(cfg_.sel_rank, 16) * 4));
     cd.topk_scratch = dev(k::df_topk_scratch_bytes(vpc));
     cd.keys = static_cast<uint64_t *>(dev(R * k::kDfTopK * 8));
+    if (opt_.fit) cd.scores = static_cast<float *>(dev(R * k::kDfTopK * 4));
     cd.rec = static_cast<int32_t *>(dev(k::kMaxSegs * k::kSegRec * 4));
     cd.pf_rec = static_cast<int32_t *>(dev(k::kSegRec * 4));
     cd.anchors = static_cast<int32_t *>(dev(k::kMaxSegs * 4));
@@ -914,10 +916,11 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
         k::df_tree(q, ns, block_rows, cd.keys, cd.hp, cfg_.sel_rank, cd.pred_cb, cd.succ_cb, cd.anchors, sub_k_, sub_s0_, tree, static_cast<float>(opt_.tree_cut), cd.drafts,
                    static_cast<float>(1.0 / (opt_.tree_temp > 0 ? opt_.tree_temp : 1.0)));  // DFlash 2's auto 1
       else
-        k::df_select(q, ns, block_rows, cd.keys, cd.hp, cfg_.sel_rank, cd.pred_cb, cd.succ_cb, cd.anchors, sub_k_, sub_s0_, cd.drafts, cd.noise);
+        k::df_select(q, ns, block_rows, cd.keys, cd.hp, cfg_.sel_rank, cd.pred_cb, cd.succ_cb, cd.anchors, sub_k_, sub_s0_, cd.drafts, cd.noise, opt_.fit ? cd.scores : nullptr);
     }
     q.memcpy(host_ + kDraftOff, cd.drafts, static_cast<size_t>(tree > 0 ? ns * k::kDfTreeInts : ns * (block_rows - 1)) * 4);
     q.memcpy(host_ + kKeysOff, cd.keys, static_cast<size_t>(rb) * k::kDfTopK * 8);  // the drafts' confidences
+    if (opt_.fit && tree == 0) q.memcpy(host_ + kScoresOff, cd.scores, static_cast<size_t>(rb) * k::kDfTopK * 4);
   }
   mark(9);
 }
@@ -957,10 +960,11 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
   auto *nz = reinterpret_cast<k::DraftNoiseRec *>(host_ + kNoiseOff);
   for (int i = 0; i < ns; ++i) {
     const Seg &g = segs[static_cast<size_t>(i)];
-    nz[i] = static_cast<size_t>(g.slot) < noise_.size() ? noise_[static_cast<size_t>(g.slot)] : k::DraftNoiseRec{};
+    nz[i] = opt_.fit ? opt_.fit->pick(noise_of(g.slot)) : noise_of(g.slot);
     int32_t *w = rec + i * k::kSegRec;
     w[k::kDfRecStart] = static_cast<int32_t>(g.start);
     w[k::kDfRecCtx] = static_cast<int32_t>(g.ctx_p0);
+    w[k::kDfRecFrom] = static_cast<int32_t>(g.from);
     w[k::kDfRecSlot] = g.slot;
     anc[i] = g.anchor;
     for (int r = 0; r < block_rows; ++r) ids[i * block_rows + r] = r == 0 ? g.anchor : static_cast<int32_t>(cfg_.mask_id);
@@ -1053,11 +1057,12 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
       o.assign(host_ + kDraftOff + i * (block_rows - 1), host_ + kDraftOff + (i + 1) * (block_rows - 1));
       if (keep_probs_) {  // the drafts' probabilities (draft_probs), before a cut below shortens the drafts
         std::vector<double> p;
-        probs_of(o, i * block_rows, p);
+        probs_of(o, i * block_rows, segs[static_cast<size_t>(i)].slot, p);
         probs_[static_cast<size_t>(segs[static_cast<size_t>(i)].slot)].assign(p.begin(), p.end());
       }
-      // one sequence only: a step of several shares its rows (the shortest segment sets them for all)
-      if (opt_.conf_cut > 0 && ns == 1) o.resize(static_cast<size_t>(confident(o, i * block_rows)));
+      // a step of one sequence only: one of several shares its rows (the shortest segment sets them for all), also when
+      // this pass drafts for one of them alone (a request that joins, the last group of a wide step)
+      if (opt_.conf_cut > 0 && ns == 1 && (step_seqs <= 1 || step_seqs == kChainsOnly)) o.resize(static_cast<size_t>(confident(o, i * block_rows, segs[static_cast<size_t>(i)].slot)));
     }
   ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   return out;
@@ -1134,11 +1139,15 @@ void DFlash::set_noise(int slot, uint64_t key, uint64_t pos, float inv_t) {
   r.key = key, r.pos = pos, r.inv_t = inv_t;
 }
 
-// How many of a segment's drafts to keep: the chain of their confidences (each draft's softmax probability among its
-// block row's top-16 logits; draft j comes from block row j + 1) stays >= conf_cut.
-int DFlash::confident(const std::vector<int32_t> &drafts, int row0) const {
+k::DraftNoiseRec DFlash::noise_of(int slot) const {
+  return static_cast<size_t>(slot) < noise_.size() ? noise_[static_cast<size_t>(slot)] : k::DraftNoiseRec{};
+}
+
+// How many of a segment's drafts to keep: the chain of their confidences (probs_of; draft j comes from block row j + 1)
+// stays >= conf_cut.
+int DFlash::confident(const std::vector<int32_t> &drafts, int row0, int slot) const {
   std::vector<double> p;
-  probs_of(drafts, row0, p);
+  probs_of(drafts, row0, slot, p);
   double run = 1;
   for (size_t j = 0; j < p.size(); ++j) {
     run *= p[j];
@@ -1147,9 +1156,30 @@ int DFlash::confident(const std::vector<int32_t> &drafts, int row0) const {
   return static_cast<int>(drafts.size());
 }
 
-void DFlash::probs_of(const std::vector<int32_t> &drafts, int row0, std::vector<double> &out) const {
+// Each draft's softmax probability among its block row's top-16 logits, or the fit's chance that it is accepted
+// (DFlashOptions::fit) once the drafts before it are.
+void DFlash::probs_of(const std::vector<int32_t> &drafts, int row0, int slot, std::vector<double> &out) const {
   const auto *keys = reinterpret_cast<const uint64_t *>(host_ + kKeysOff);
   out.resize(drafts.size());
+  if (opt_.fit) {
+    const auto *scores = reinterpret_cast<const float *>(host_ + kScoresOff);
+    const k::DraftNoiseRec rec = noise_of(slot);
+    for (size_t j = 0; j < drafts.size(); ++j) {
+      const size_t at = (static_cast<size_t>(row0) + j + 1) * k::kDfTopK;
+      float logit[k::kDfTopK];
+      int32_t tok[k::kDfTopK];
+      int pick = -1;
+      for (int b = 0; b < k::kDfTopK; ++b) {
+        logit[b] = k::df_key_value(keys[at + static_cast<size_t>(b)]);
+        int64_t t = k::df_key_index(keys[at + static_cast<size_t>(b)]);
+        if (sub_k_ > 0 && t >= sub_k_) t = t - sub_k_ + sub_s0_;
+        tok[b] = static_cast<int32_t>(t);
+        if (tok[b] == drafts[j]) pick = b;
+      }
+      out[j] = pick < 0 ? 0.0 : static_cast<double>(opt_.fit->probability(logit, scores + at, tok, static_cast<int>(j), rec, pick));
+    }
+    return;
+  }
   for (size_t j = 0; j < drafts.size(); ++j) {
     const uint64_t *kr = keys + (static_cast<size_t>(row0) + j + 1) * k::kDfTopK;
     double mx = -1e30, se = 0, sel = -1e30;

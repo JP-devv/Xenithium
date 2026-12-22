@@ -46,8 +46,9 @@ inline constexpr int kDfTopK = 16;      // candidates per row (kernel constant: 
 inline constexpr int kDfChunk = 32;  // ring keys per attention work-group
 inline constexpr int kDfMaxQ = 32;      // block rows x q heads per kv head, per attention work-group
 inline constexpr int kDfMaxGroup = 8;   // q heads per kv head (attention SLM sizing)
-// The draft pass's segment records (kSegRec ints each, rows.hpp): block start position, context row 0's position, the slot.
-inline constexpr int kDfRecStart = 0, kDfRecCtx = 1, kDfRecSlot = 4;
+// The draft pass's segment records (kSegRec ints each, rows.hpp): block start position, context row 0's position, the
+// first position whose context row the slot's ring holds (0: all), the slot.
+inline constexpr int kDfRecStart = 0, kDfRecCtx = 1, kDfRecFrom = 2, kDfRecSlot = 4;
 
 // dst[r][dst_col + i] = src[r][src_col + i] for r < rows, i < n (row strides lds / ldd elements).
 sycl::event df_copy_cols(sycl::queue &q, int rows, const df_bf16 *src, int lds, int src_col, df_bf16 *dst, int ldd, int dst_col, int n);
@@ -83,14 +84,14 @@ sycl::event df_prep(sycl::queue &q, int rows, int seg_rows, const int32_t *rec, 
                     const df_bf16 *kn, float eps, const DfRope &rope, df_bf16 *qo, df_bf16 *kb, df_bf16 *vb, const DfRing &ring);
 
 // Attention of rows in segments of seg_rows: block row j of a segment (start s) reads the ring keys at positions
-// (s + j - window, s) clipped at 0, then the segment's seg_rows block keys (kb / vb); causal (DSpine): block
+// (s + j - window, s) from the record's kDfRecFrom on, then the segment's seg_rows block keys (kb / vb); causal (DSpine): block
 // row j reads block keys 0..j only. part: df_attn_part_floats.
 size_t df_attn_part_floats(int rows, int seg_rows, int hq, int window);
 sycl::event df_attn(sycl::queue &q, int rows, int seg_rows, const int32_t *rec, int hq, int hkv, const df_bf16 *qb, const df_bf16 *kb, const df_bf16 *vb,
                     const DfRing &ring, int window, float *part, df_bf16 *out, bool causal = false);
 // host reference of one segment (q / kb / vb / ring as uint16 bits; ring_k / ring_v [ring][hkv][128] of the slot)
 void df_attn_ref(int seg_rows, int start, int hq, int hkv, const uint16_t *q, const uint16_t *kb, const uint16_t *vb, const uint16_t *ring_k,
-                 const uint16_t *ring_v, int ring, int window, uint16_t *out, bool causal = false);
+                 const uint16_t *ring_v, int ring, int window, uint16_t *out, bool causal = false, int from = 0);
 
 // Top-16 over both cards. Card c holds columns [col_base, col_base + n) of every row (fp32 logits, row stride ld).
 // Four cards = two hops (card ^ 1, then card ^ 2 with the merged list; peer2_inbox set, the inbox
@@ -120,11 +121,12 @@ uint64_t df_key(float logit, int64_t index);
 // projection; rounded to bf16 on use), codebooks bf16 [vocab][rank], anchors int32 [segs]; candidate index -> token =
 // v < sub_k ? v : v - sub_k + sub_s0 (sub_k 0: identity). drafts int32 [segs][seg_rows - 1].
 // noise (optional, device [segs]): segment i's record (key, the output position of its first draft, 1 / T);
-// inv_t 0 or a null table = the argmax pick, bit for bit.
+// inv_t 0 or a null table = the argmax pick, bit for bit. Its pair weighs the selector term in the pick (1 or a null
+// table: as is). scores (optional, device fp32 [rows][16]): the rows' logit + selector term, unweighted, given the picks.
 sycl::event df_select(sycl::queue &q, int segs, int seg_rows, const uint64_t *keys, const float *hp, int rank, const df_bf16 *pred_cb, const df_bf16 *succ_cb,
-                      const int32_t *anchors, int sub_k, int sub_s0, int32_t *drafts, const DraftNoiseRec *noise = nullptr);
+                      const int32_t *anchors, int sub_k, int sub_s0, int32_t *drafts, const DraftNoiseRec *noise = nullptr, float *scores = nullptr);
 void df_select_ref(int seg_rows, const uint64_t *keys, const float *hp, int rank, const uint16_t *pred_cb, const uint16_t *succ_cb, int32_t anchor, int sub_k,
-                   int sub_s0, int32_t *drafts, const DraftNoiseRec *noise = nullptr);
+                   int sub_s0, int32_t *drafts, const DraftNoiseRec *noise = nullptr, float *scores = nullptr);
 
 // DDTree (Ringel & Romano 2026): a best-first draft tree per segment instead of the selector's chain. Node 0 = the
 // anchor (depth 0, log-weight 0); a node at depth d < seg_rows - 1 has the 16 candidates of block row d + 1, each

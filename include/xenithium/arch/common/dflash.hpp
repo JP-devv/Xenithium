@@ -42,6 +42,7 @@
 #include <vector>
 
 #include "xenithium/arch/common/dflash_plan.hpp"
+#include "xenithium/arch/common/draft_fit.hpp"
 #include "xenithium/arch/common/lm_mat.hpp"
 #include "xenithium/kernels/gemm/dense.hpp"
 #include "xenithium/kernels/drafter/dflash.hpp"
@@ -133,6 +134,9 @@ struct DFlashOptions {
   // block row's top-16 logits) stays >= this; the verify then carries fewer rows when the drafter is unsure (exact
   // either way: the verify accepts only the target's own picks). Single-sequence passes only. 0 = every draft.
   double conf_cut = 0.02;
+  // Not null (a DFlash 2 drafter): chains pick by this fit and the confidences are its probabilities (arch/common/draft_fit.hpp),
+  // so conf_cut is a true chance that a draft is accepted, worth its row from about (tokens per ms) x (ms per row) up.
+  const DraftFit *fit = nullptr;
   // > 0 = a single-sequence greedy pass drafts a best-first tree of up to this many nodes (1..7; selector edges) instead
   // of the chain (and its conf_cut); tree_cut > 0: only nodes whose path probability at temperature 1 is >= it join
   // (DFlash 2's df_tree; DSpine's ds_tree stops below it). pass() then returns the tree's tokens in row order (preorder,
@@ -220,6 +224,7 @@ class DFlash {
     int slot = 0;
     int64_t ctx_p0 = 0, start = 0;
     int32_t anchor = 0;
+    int64_t from = 0;  // the slot's context rows below this position were never written (a prompt read without the drafter)
   };
   // ctx_rows (0..8 per segment, from step_features: row i x ctx_rows + r = segment i's context row r) go to the context;
   // then (block_rows >= 2) a block per segment and its block_rows - 1 drafts, per segment (block_rows 0: context only).
@@ -236,8 +241,8 @@ class DFlash {
     return seg >= 0 && static_cast<size_t>(seg) < tree_par_.size() ? tree_par_[static_cast<size_t>(seg)] : none;
   }
   // After a chain pass, each of the slot's drafts' probability among its block row's top-16 (the factors confident()
-  // multiplies; the full-vocabulary probability is at most it): what the engine ranks a step's rows by. Kept only
-  // after keep_draft_probs(true); empty after a tree pass or before the slot's first pass.
+  // multiplies; the full-vocabulary probability is at most it), or DFlashOptions::fit's: what the engine ranks a step's
+  // rows by. Kept only after keep_draft_probs(true); empty after a tree pass or before the slot's first pass.
   const std::vector<float> &draft_probs(int slot) const {
     static const std::vector<float> none;
     return slot >= 0 && static_cast<size_t>(slot) < probs_.size() ? probs_[static_cast<size_t>(slot)] : none;
@@ -353,6 +358,7 @@ class DFlash {
     void *topk_scratch = nullptr;
     uint64_t *keys = nullptr;
     int32_t *rec = nullptr, *pf_rec = nullptr, *anchors = nullptr, *drafts = nullptr;
+    float *scores = nullptr;  // card 0's selector: [rows][16] scores (DFlashOptions::fit)
     kernels::DraftNoiseRec *noise = nullptr;  // card 0's selector: the segments' noise records
     const bf16 *pred_cb = nullptr, *succ_cb = nullptr;  // card 0
     // DSpine: the bridge's packed [G_q; G_p; A] (bf16 [3 rank][code]) and gate bias; its activations; card 0: the
@@ -381,8 +387,9 @@ class DFlash {
   int fl_par_ = 0, flushes_ = 0;
   void defer(const std::vector<Seg> &segs, int ctx_rows, int ctx_row0);
   void flush(int slot, int m);
-  int confident(const std::vector<int32_t> &drafts, int row0) const;
-  void probs_of(const std::vector<int32_t> &drafts, int row0, std::vector<double> &out) const;  // (draft_probs)
+  kernels::DraftNoiseRec noise_of(int slot) const;  // set_noise's record (none: greedy)
+  int confident(const std::vector<int32_t> &drafts, int row0, int slot) const;
+  void probs_of(const std::vector<int32_t> &drafts, int row0, int slot, std::vector<double> &out) const;  // (draft_probs)
   std::vector<std::vector<float>> probs_;  // per slot (draft_probs)
   bool keep_probs_ = false;                // (keep_draft_probs)
   std::vector<std::vector<int32_t>> cands_;  // per slot (draft_cands)

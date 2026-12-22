@@ -209,6 +209,8 @@ sycl::event qsa_pair_init(sycl::queue &q, uint32_t *inbox, int rows_max, int hq)
 //         int8 / int4 V codes on s8 x s8 and u8 x s8 / u8 x s4 DPAS. int8 or int8-v4 KV at 6, 8 or 12 q heads per kv
 //         head, and at 8 or 12 with the split by tokens (qsa_pf_xmx_fits); another rounding path than simd, not the same bits.
 enum class QsaPrefillAttn : uint8_t { simd, xmx };
+// The attention kernels are built for this shape's q heads per card and kv head (decode and prefill refuse the others).
+[[nodiscard]] bool qsa_heads_built(const QsaShape &s);
 // The q heads per kv head on a card the xmx kernel has instances for: Qwen4-35B-A3B's 8 (one or two cards), Flash-Next's
 // 12 (one or two cards) and 6 (a kv head's q heads over two cards with the heads split).
 inline constexpr std::array<int, 3> kQsaPfXmxGroups{6, 8, 12};
