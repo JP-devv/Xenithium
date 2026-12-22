@@ -49,6 +49,7 @@
 #include "xenithium/kernels/linear_attention/gdn.hpp"
 #include "xenithium/kernels/attention/gqa.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
+#include "xenithium/kernels/residual/rmsnorm.hpp"
 #include "xenithium/load/dense_store.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/checkpoint.hpp"
@@ -912,8 +913,9 @@ class Model {
   // and shares their codes (the peer's arrive the same way; needs codes_only), so the residual's peer rows go stale on
   // this card; restore = the card norms its own rows, shares their residual, then norms the peer's rows from theirs.
   enum class PfNorm : uint8_t { both, owner, restore };
+  // post: the add's own norm (arch muse_glimmer), run with the add on whichever rows it is final (after pend for the peer's)
   void pf_norm(int c, int m, const bf16 *add, const bf16 *w, uint32_t pend, const std::function<void(int, int)> &proj = {}, bool codes_only = false,
-               PfNorm mode = PfNorm::both);
+               PfNorm mode = PfNorm::both, const kernels::RmsPostNorm &post = {});
   bool pf_codes_only(int m) const;
   void pf_wait_pending();  // both cards wait for a pending split sum's peer rows
   void pf_ready_peer_targets();  // the prefill's peer copy targets mapped on the other card (two cards)

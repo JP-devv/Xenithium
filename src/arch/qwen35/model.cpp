@@ -153,7 +153,6 @@ ModelOptions arch_options(ModelOptions o, bool llama, bool flint, bool muse) {
     // group 16 at head_dim 128: the fa body takes the window / ring and the Muse gate (gqa_fa.cpp, fa_muse), so the
     // many-row prefill runs on the fa body with the caller's prefill_attn numerics (the KV cache still holds the
     // sliding window / full-NoPE pattern).
-    o.prefill_defer = true;  // the owner-rows norms (the Muse sandwich norms handle the pending sums)
   }
   return o;
 }
@@ -2229,6 +2228,8 @@ void Model::submit_layers(int rows, int seg_rows, int pb, StepEvents *sev) {
   const int H = cfg_.hidden;
   const float eps = static_cast<float>(cfg_.rms_eps);
   const float eps_post = cfg_.muse ? static_cast<float>(cfg_.muse_final_eps) : eps;
+  // arch muse_glimmer norms the mixer's and the MLP's outputs before they join the residual: folded into the norm that adds them
+  auto post_of = [&](const std::vector<const bf16 *> &w, int l) { return cfg_.muse ? k::RmsPostNorm{w[static_cast<size_t>(l)], eps_post} : k::RmsPostNorm{}; };
   std::vector<const bf16 *> xn(C), mlp_out(C);  // mlp_out: the last layer's MLP (or MoE) output per card
   for (size_t c = 0; c < C; ++c) {
     xn[c] = head_->card(static_cast<int>(c)).xn;
@@ -2252,7 +2253,8 @@ void Model::submit_layers(int rows, int seg_rows, int pb, StepEvents *sev) {
       const k::PairWire *wire = C > 1 ? &cd.wire : nullptr;  // TP1: no two-card sum
       const bool pc = pr && static_cast<int>(c) == opt_.profile_card;
       {
-        auto e = k::rms_norm(q, rows, H, res, l > 0 ? mlp_out[c] : nullptr, nullptr, cd.in_norm[l], eps, x, plain_norm());
+        auto e = k::rms_norm(q, rows, H, res, l > 0 ? mlp_out[c] : nullptr, nullptr, cd.in_norm[l], eps, x, plain_norm(),
+                             l > 0 ? post_of(cd.post_ff_norm, l - 1) : k::RmsPostNorm{});
         if (pc) sev->norms.push_back(e);
       }
       // res now holds layer l - 1's output; DFlash reads some of them (its features of the step's rows)
@@ -2285,12 +2287,8 @@ void Model::submit_layers(int rows, int seg_rows, int pb, StepEvents *sev) {
         auto ev = k::gdn_decode(q, gdn_.shape_of(static_cast<int>(c)), rows, x, gdn_.w[c][l], st, parity_, cd.gsc, wire, mix_parity_, cd.mix);
         if (pc) sev->gev.push_back(ev);
       }
-      if (cfg_.muse) {  // post-attention norm (eps 1e-8): mix becomes the residual add
-        auto e = k::rms_norm(q, rows, H, cd.mix, nullptr, nullptr, cd.post_att_norm[l], eps_post, cd.mix, plain_norm());
-        if (pc) sev->norms.push_back(e);
-      }
       {
-        auto e = k::rms_norm(q, rows, H, res, cd.mix, nullptr, cd.post_norm[l], eps, x, plain_norm());
+        auto e = k::rms_norm(q, rows, H, res, cd.mix, nullptr, cd.post_norm[l], eps, x, plain_norm(), post_of(cd.post_att_norm, l));
         if (pc) sev->norms.push_back(e);
       }
     }
@@ -2314,7 +2312,7 @@ void Model::submit_layers(int rows, int seg_rows, int pb, StepEvents *sev) {
     for (size_t c = 0; c < C; ++c) mw[c] = mlp_weights(static_cast<int>(c), l);
     mlp_->run(rows, xn, mw, gu_ks);
     for (size_t c = 0; c < C; ++c) mlp_out[c] = mlp_->card(static_cast<int>(c)).out;
-    if (cfg_.muse)  // post-FFN norm (eps 1e-8): its output is the add of the next layer / final norm
+    if (cfg_.muse && l + 1 == cfg_.layers)  // the last MLP's output is normed here for the final norm; the others in the next layer's input norm
       for (size_t c = 0; c < C; ++c)
         k::rms_norm(fab_.compute(c), rows, H, const_cast<bf16 *>(mlp_out[c]), nullptr, nullptr, cards_[c]->post_ff_norm[l], eps_post,
                     const_cast<bf16 *>(mlp_out[c]), plain_norm());
@@ -2925,7 +2923,8 @@ bool Model::pf_codes_only(int m) const {
 
 int Model::call_align() const { return k::gqa_attn_fa_tail() == 0 && k::w4a16_pf_onednn() == 0 ? 64 : prefill_chunk(); }
 
-void Model::pf_norm(int c, int m, const bf16 *add, const bf16 *w, uint32_t pend, const std::function<void(int, int)> &proj, bool codes_only, PfNorm mode) {
+void Model::pf_norm(int c, int m, const bf16 *add, const bf16 *w, uint32_t pend, const std::function<void(int, int)> &proj, bool codes_only, PfNorm mode,
+                    const k::RmsPostNorm &post) {
   Card &cd = *cards_[static_cast<size_t>(c)];
   auto &q = fab_.compute(static_cast<size_t>(c));
   const int H = cfg_.hidden;
@@ -2937,10 +2936,11 @@ void Model::pf_norm(int c, int m, const bf16 *add, const bf16 *w, uint32_t pend,
     throw std::logic_error("qwen35 model: pf_norm on the owner's rows without a pending two-card sum, or owner without codes only");
   const size_t H_ = static_cast<size_t>(H);
   auto norm = [&](int r0, int r1, const bf16 *ad) {
+    const k::RmsPostNorm pn = ad ? post : k::RmsPostNorm{};  // (restore: the peer's residual rows hold their normed add)
     if (q8)
       return k::rms_norm_q8(q, r1 - r0, H, cd.pf_res + r0 * H_, ad ? ad + r0 * H_ : nullptr, nullptr, w, eps, cd.pf_xn + r0 * H_,
-                            k::RmsNormQ8{cd.pf_xq + r0 * H_, cd.pf_xs + r0, cd.pf_xq_ld, cd.pf_xs_rows + r0 * (H_ / 128), codes_only}, plain_norm());
-    return k::rms_norm(q, r1 - r0, H, cd.pf_res + r0 * H_, ad ? ad + r0 * H_ : nullptr, nullptr, w, eps, cd.pf_xn + r0 * H_, plain_norm());
+                            k::RmsNormQ8{cd.pf_xq + r0 * H_, cd.pf_xs + r0, cd.pf_xq_ld, cd.pf_xs_rows + r0 * (H_ / 128), codes_only}, plain_norm(), pn);
+    return k::rms_norm(q, r1 - r0, H, cd.pf_res + r0 * H_, ad ? ad + r0 * H_ : nullptr, nullptr, w, eps, cd.pf_xn + r0 * H_, plain_norm(), pn);
   };
   if (q8) k::w4a16_pf_a8_input(q, cd.pf_xn, H, m, H, cd.pf_xq, cd.pf_xs, cd.pf_xq_ld, cd.pf_xs_rows, codes_only);
   else k::w4a16_pf_a8_input_clear(q);
@@ -3511,6 +3511,9 @@ bool Model::pf_step(int layers) {
     return own_ok && rows_mode && (!cfg_.full_attention[l] || !opt_.prefill_attn_slices) && !(moe_ && moe_->has(l)) && mlp_ && pf_codes_only(m) && l + 1 < l1;
   };
   auto mode_of = [&](bool owner, bool stale) { return owner ? PfNorm::owner : stale ? PfNorm::restore : PfNorm::both; };
+  // arch muse_glimmer norms the mixer's and the MLP's outputs before they join the residual: folded into the norm that adds
+  // them, which already takes a pending sum's rows in the order they arrive
+  auto post_of = [&](const std::vector<const bf16 *> &w, int l) { return cfg_.muse ? k::RmsPostNorm{w[static_cast<size_t>(l)], eps_post} : k::RmsPostNorm{}; };
   bool stale = false;  // the residual's peer rows are stale on each card (the last norm ran on the owner's rows only)
   for (int l = l0; l < l1; ++l) {
     const bool full = cfg_.full_attention[l];
@@ -3541,7 +3544,8 @@ bool Model::pf_step(int layers) {
       }
       // an attention layer's xn feeds only its q|k|v GEMM (the GDN's a / b dots read the bf16 xn)
       pf_norm(static_cast<int>(c), m, l > 0 ? cd.pf_mlp : nullptr, cd.in_norm[l], pend_in, proj,
-              full && rows_mode && !opt_.prefill_attn_slices && pf_codes_only(m) && !qsa_xn(l) && !lora_qkv(l), in_mode);
+              full && rows_mode && !opt_.prefill_attn_slices && pf_codes_only(m) && !qsa_xn(l) && !lora_qkv(l), in_mode,
+              l > l0 ? post_of(cd.post_ff_norm, l - 1) : k::RmsPostNorm{});  // (a part's first add: normed at the end of the last part)
       if (trained_qsa3_ && trained_qsa_layer_[l]>=0) {
         if(multi) {
           for(const auto &sg:pf_.segs) if(qsa_covered_[sg.slot]>=0 && !(full && use_merged_plan(sg)))
@@ -3756,9 +3760,6 @@ bool Model::pf_step(int layers) {
       pf_parity_ ^= 1;
     }
     mark(full ? pf_prof_.attn : pf_prof_.gdn);
-    if (cfg_.muse)  // post-attention norm (eps 1e-8): pf_mix becomes the residual add of pre-FFN
-      for (size_t c = 0; c < C; ++c)
-        k::rms_norm(fab_.compute(c), m, H, cards_[c]->pf_mix, nullptr, nullptr, cards_[c]->post_att_norm[l], eps_post, cards_[c]->pf_mix, plain_norm());
     // with the mixer sum pending, the MLP's gate|up runs on the card's own rows before the wait
     const uint32_t pend_mid = pend_seq_;
     const bool moe_l = moe_ && moe_->has(l);  // arch flint: the MoE block
@@ -3769,7 +3770,8 @@ bool Model::pf_step(int layers) {
       if (pre_mid) proj = [&, c](int lo, int hi) { mlp_->gate_up_rows(static_cast<int>(c), lo, hi - lo, cards_[c]->pf_xn, mw[c]); };
       // the dense MLP's xn feeds only its gate|up GEMM
       pf_norm(static_cast<int>(c), m, cards_[c]->pf_mix, cards_[c]->post_norm[l], pend_mid, proj,
-              !moe_l && mlp_ && !opt_.prefill_slices && pf_codes_only(m) && !lora_gu(l), pend_mid ? post_mode : PfNorm::both);
+              !moe_l && mlp_ && !opt_.prefill_slices && pf_codes_only(m) && !lora_gu(l), pend_mid ? post_mode : PfNorm::both,
+              post_of(cards_[c]->post_att_norm, l));
     }
     if (!pend_mid && post_mode != PfNorm::both) throw std::logic_error("qwen35 model: an owner's-rows norm without its pending sum");
     stale = post_mode == PfNorm::owner;
@@ -3780,6 +3782,8 @@ bool Model::pf_step(int layers) {
       }
     // the next layer's input norm (this call) takes the MLP sum on the owner's rows when it runs there or restores
     const bool next_own = l + 1 < l1 && (stale || in_owner(l + 1));
+    // the call's last MLP output has its own norm (arch muse_glimmer): each card norms the rows it summed, then shares them
+    const bool last_owner = cfg_.muse && own_ok && l + 1 == l1;
     pend_seq_ = 0;
     mark(pf_prof_.norms);
     if (!opt_.prefill_slices && moe_l) {  // arch flint: the many-row MoE block
@@ -3817,7 +3821,7 @@ bool Model::pf_step(int layers) {
         for (int i = 0; i < (split ? 3 : 4); ++i) pf_prof_.mlp_parts[i] += ev_us(ev[i]) / 1e3;
         if (opt_.prefill_fused_swiglu) pf_prof_.mlp_parts[1] = 0;  // gate|up carries it
       }
-      if (split) split_sum([&](int c) { return mlp_->rows_part(c); }, &Card::pf_mlp, send, next_own);
+      if (split) split_sum([&](int c) { return mlp_->rows_part(c); }, &Card::pf_mlp, send, next_own || last_owner);
     } else {
       for (int s = 0; s < S; ++s) {
         for (size_t c = 0; c < C; ++c) xs[c] = cards_[c]->pf_xn + s * sl;
@@ -3828,9 +3832,20 @@ bool Model::pf_step(int layers) {
                                  static_cast<size_t>(rows[s]) * H * 2);
       }
     }
-    if (cfg_.muse)  // post-FFN norm (eps 1e-8): pf_mlp is the add of the next layer / final norm
-      for (size_t c = 0; c < C; ++c)
-        k::rms_norm(fab_.compute(c), m, H, cards_[c]->pf_mlp, nullptr, nullptr, cards_[c]->post_ff_norm[l], eps_post, cards_[c]->pf_mlp, plain_norm());
+    if (cfg_.muse && l + 1 == l1)  // this call's last MLP output is normed here (the next call or the final norm adds it)
+      for (size_t c = 0; c < C; ++c) {
+        Card &cd = *cards_[c];
+        auto &q = fab_.compute(c);
+        const bool shared = last_owner && pend_seq_ != 0;  // else every row is here already
+        const k::RowRange r = shared ? k::pair_split_owner_rows(cd.pf_split, static_cast<int>(c), m) : k::RowRange{0, m};
+        bf16 *y = cd.pf_mlp + static_cast<size_t>(r.lo) * H;
+        sycl::event e;
+        if (r.rows() > 0) e = k::rms_norm(q, r.rows(), H, y, nullptr, nullptr, cd.post_ff_norm[l], eps_post, y, plain_norm());
+        if (!shared) continue;
+        void *const mlp[2] = {cards_[0]->pf_mlp, cards_[1]->pf_mlp};
+        const k::SplitShare rows[1] = {{mlp, static_cast<size_t>(H) * sizeof(bf16)}};
+        k::pair_split_share(q, cd.side ? &*cd.side : nullptr, static_cast<int>(c), m, rows, cd.pf_split, pend_seq_, r.rows() > 0 ? &e : nullptr);
+      }
     if (lh)
       for (size_t c = 0; c < C; ++c) {
         if (lh == 1 && split && !opt_.prefill_slices)
