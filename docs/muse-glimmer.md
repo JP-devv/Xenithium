@@ -63,9 +63,9 @@ prompt took 26 s instead of 15 s, so 4096 is the better setting. The prefix cach
 API clients, so disable it where clients must not infer each other's prompt prefixes.
 
 The server accepts top-level `enable_thinking` and `thinking.type` as well as
-`chat_template_kwargs`. Disabling thinking also drops `reasoning_effort`. A request without tools then starts
-the answer to the user at once; with tools the model still picks the recipient itself and may write a
-message to itself first, which is not shown.
+`chat_template_kwargs`. Disabling thinking also drops `reasoning_effort`. A request without tools (or with `tool_choice: "none"`) then starts
+the answer to the user at once. With tools the prompt already holds an empty message to itself, so the
+model goes straight to a tool call, a commentary or the answer.
 
 ## Images
 

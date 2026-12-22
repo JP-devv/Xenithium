@@ -2623,14 +2623,15 @@ struct Server::Impl final : core::EventSink {
       std::vector<text::PromptSegment> segments;
       std::string terr;
       if (!chat_fmt->render_segments(*messages, tools, opt, segments, terr)) return send_error({400, terr});
-      // Muse's bundled template leaves the recipient open even with thinking disabled.
-      // For a direct answer, complete its generation header before tokenization: left open, the model writes a message
-      // to itself first (its reasoning), hidden from the reply but still spending the request's tokens.
-      // A tool-enabled turn must still be free to pick a function recipient.
-      if (opt.muse_media && opt.enable_thinking == text::Flag::no && opt.add_generation_prompt &&
-          (!tools || tools->is_null() || (tools->is_array() && tools->arr.empty())) && !segments.empty() &&
-          segments.back().special && segments.back().text.ends_with("<|start|>assistant"))
-        segments.back().text += " to=user<|message|>";
+      // Muse's bundled template leaves the recipient open even with thinking disabled: the model then writes a message to
+      // itself first (its reasoning), hidden from the reply but still spending the request's tokens. A direct answer (no
+      // tools, or tool_choice "none") gets its header before tokenization. With tools the model must pick the recipient, so its message to itself is there
+      // already, empty, and it goes on with a tool, a commentary or the user.
+      if (opt.muse_media && opt.enable_thinking == text::Flag::no && opt.add_generation_prompt && !segments.empty() &&
+          segments.back().special && segments.back().text.ends_with("<|start|>assistant")) {
+        const bool no_tools = choice_mode == "none" || !tools || tools->is_null() || (tools->is_array() && tools->arr.empty());
+        segments.back().text += no_tools ? " to=user<|message|>" : " to=self<|message|><|eom|><|start|>assistant";
+      }
       prompt.clear();
       std::string rendered;  // the whole prompt text (the placeholder-literal path below)
       bool data_segments = false;  // message data tokenized without special tokens (Qwen4): a quoted placeholder is text already
