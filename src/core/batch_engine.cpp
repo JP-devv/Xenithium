@@ -2518,10 +2518,10 @@ void BatchEngine::loop() {
         int n = static_cast<int>(std::min<size_t>(static_cast<size_t>(m_.prefill_chunk()), q.prompt.size() - q.prefilled));
         if (decoding && !lp_long) n = std::min(n, budget_rows());
         if (decoding && !lp_long) {
-          // a budgeted call keeps snap_align's rule too (a multiple of it, no tail under it left behind): the model's
+          // a budgeted call keeps the model's alignment rule too (a multiple of it, no tail under it left behind): the model's
           // calls of fewer rows run another GDN path (the chunked scan needs 64-row chunks), which gives other bits than
           // one call
-          const int64_t al = std::max(1, m_.snap_align()), rem = static_cast<int64_t>(q.prompt.size() - q.prefilled);
+          const int64_t al = std::max(1, m_.prefill_budget_align()), rem = static_cast<int64_t>(q.prompt.size() - q.prefilled);
           int64_t nn = n;
           if (al > 1 && nn < rem) {
             nn = std::max(al, nn / al * al);
