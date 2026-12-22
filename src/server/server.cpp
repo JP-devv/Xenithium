@@ -2624,9 +2624,10 @@ struct Server::Impl final : core::EventSink {
       std::string terr;
       if (!chat_fmt->render_segments(*messages, tools, opt, segments, terr)) return send_error({400, terr});
       // Muse's bundled template leaves the recipient open even with thinking disabled.
-      // For a direct image answer, complete its generation header before tokenization.
+      // For a direct answer, complete its generation header before tokenization: left open, the model writes a message
+      // to itself first (its reasoning), hidden from the reply but still spending the request's tokens.
       // A tool-enabled turn must still be free to pick a function recipient.
-      if (opt.muse_media && !image_urls.empty() && opt.enable_thinking == text::Flag::no && opt.add_generation_prompt &&
+      if (opt.muse_media && opt.enable_thinking == text::Flag::no && opt.add_generation_prompt &&
           (!tools || tools->is_null() || (tools->is_array() && tools->arr.empty())) && !segments.empty() &&
           segments.back().special && segments.back().text.ends_with("<|start|>assistant"))
         segments.back().text += " to=user<|message|>";
