@@ -4080,6 +4080,38 @@ ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
       }
     expect(ts && ok_good == 3 && ok_bad == 4, label + ": tool-call tag: " + std::to_string(ok_good) + "/3 valid texts and calls walk, " + std::to_string(ok_bad) +
                                                   "/4 malformed calls refused (unknown tool, wrong type, missing parameter, unknown parameter)" + (ts ? why : " [" + terr + "]"));
+    {  // strict: optional parameters in any place, none lost to the schema's order; the required ones still all there
+      json::Value run;
+      json::parse(R"([{"type":"function","function":{"name":"run","parameters":{"type":"object","$defs":{"m":{"type":"object","additionalProperties":{"type":"string"}}},
+                      "properties":{"command":{"type":"string"},"timeout":{"type":"integer"},"env":{"$ref":"#/$defs/m"},"mode":{"type":"string","enum":["a","b"]}},"required":["command","mode"]}}},
+                      {"type":"function","function":{"name":"now"}}])", run);
+      const auto rs = text::compile_xgrammar_constraint(*xv, K::structural_tag, json::dump(text::open_chat_format("qwen4")->tool_call_grammar(run, true, true)), -1, terr);
+      const std::string cmd = "<parameter=command>\nmake test\n</parameter>\n", to = "<parameter=timeout>\n300\n</parameter>\n", env = "<parameter=env>\n{\"CI\": \"1\"}\n</parameter>\n",
+                        mode = "<parameter=mode>\na\n</parameter>\n", tagged = "<parameter=command>\necho '<b>x</parameter>' done\n</parameter>\n";
+      auto made = [](const std::string &ps) { return "<tool_call>\n<function=run>\n" + ps + "</function>\n</tool_call>"; };
+      const std::pair<std::string, bool> rtexts[] = {{made(cmd + mode), true}, {made(cmd + to + env + mode), true}, {made(cmd + env + to + mode), true}, {made(cmd + mode + env + to), true},
+                                                     {made(env + cmd + mode + to), true}, {made(tagged + mode), true}, {"<tool_call>\n<function=now>\n</function>\n</tool_call>", true},
+                                                     {made(cmd), false}, {made(cmd + env + to), false}, {made(mode), false},
+                                                     {made(cmd + "<parameter=timeout>\nsoon\n</parameter>\n" + mode), false}, {made(cmd + "<parameter=mode>\nc\n</parameter>\n"), false},
+                                                     {made(cmd + mode + "<parameter=cwd>\n/\n</parameter>\n"), false}, {made(cmd + mode + "<parameter=env>\n{\"CI\": 1}\n</parameter>\n"), false}};
+      int right = 0;
+      std::string rwhy;
+      for (const auto &[d, valid] : rtexts) {
+        const bool walks = rs && text::walk_xgrammar(*rs, tok.encode(d)).first_rejected < 0;
+        if (walks == valid) ++right;
+        else rwhy += std::string(valid ? " [refused: " : " [accepted: ") + d.substr(20) + "]";
+      }
+      expect(rs && right == static_cast<int>(std::size(rtexts)), label + ": strict tool call: optional parameters in any place, required ones kept, " + std::to_string(right) + "/" +
+                                                                   std::to_string(std::size(rtexts)) + " texts judged right" + (rs ? rwhy : " [" + terr + "]"));
+      // a raw value: refused where the format's own parser would end it early, so no accepted call loses text
+      const std::string cut = "<parameter=command>\necho '</function>'\n</parameter>\n", opened = "<parameter=command>\necho '<parameter=x>'\n</parameter>\n";
+      std::string got;
+      for (const char *format : {"qwen4", "qwen38"}) {
+        const auto spec = text::compile_xgrammar_constraint(*xv, K::structural_tag, json::dump(text::open_chat_format(format)->tool_call_grammar(run, true, true)), -1, terr);
+        for (const std::string &p : {cmd, tagged, cut, opened}) got += spec && text::walk_xgrammar(*spec, tok.encode(made(p + mode))).first_rejected < 0 ? '1' : '0';
+      }
+      expect(got == "11011000", label + ": strict tool call: a raw value ends where each format's parser ends it (" + got + ")");
+    }
     // syntax (the XEN_TOOL_GRAMMAR default): any name and any values pass, so a client still sees them; broken markup does not
     const json::Value stag = text::open_chat_format("qwen4")->tool_call_grammar(tools, true, false);
     const auto ss = stag.is_object() ? text::compile_xgrammar_constraint(*xv, K::structural_tag, json::dump(stag), -1, terr) : nullptr;

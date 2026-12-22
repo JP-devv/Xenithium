@@ -4,6 +4,10 @@
 // parser: the reasoning + tool-call parsers of a non-streaming response (parser_*.cpp).
 // tests/data/chat_golden*.json hold the cases of every rule; comments say why a rule exists, the goldens say that it
 // holds.
+#include <algorithm>
+#include <string>
+#include <string_view>
+
 #include "xenithium/text/chat_formats.hpp"
 
 #include "chat_internal.hpp"
@@ -62,22 +66,139 @@ Value qwen_xml_call_markup() {
   return call;
 }
 
-Value qwen_xml_tool_grammar(const Value &tools, bool parallel_calls, bool strict) {
+Value typed(const char *type) {
+  Value v = Value::object();
+  v.set("type", Value::string(type));
+  return v;
+}
+
+Value elements(const char *type, Value list) {
+  Value v = typed(type);
+  v.set("elements", std::move(list));
+  return v;
+}
+
+// Whether every "$ref" in a schema points into its $defs / definitions, which a parameter's own schema takes along.
+bool refs_in_defs(const Value &v) {
+  for (const Value &x : v.arr)
+    if (!refs_in_defs(x)) return false;
+  for (const auto &kv : v.obj) {
+    if (kv.first == "$ref" && kv.second.is_string() && !kv.second.str.starts_with("#/$defs/") && !kv.second.str.starts_with("#/definitions/")) return false;
+    if (!refs_in_defs(kv.second)) return false;
+  }
+  return true;
+}
+
+// A string with no rule on its text: the value is written raw.
+bool plain_string(const Value &schema) {
+  const std::string *type = schema.get_string("type");
+  if (!type || *type != "string") return false;
+  for (const auto &kv : schema.obj)
+    if (kv.first != "type" && kv.first != "description" && kv.first != "title" && kv.first != "default" && kv.first != "examples") return false;
+  return true;
+}
+
+// `value`, then a newline.
+Value line_of(Value value) {
+  Value newline = typed("const_string"), list = Value::array();
+  newline.set("value", Value::string("\n"));
+  list.push(std::move(value));
+  list.push(std::move(newline));
+  return elements("sequence", std::move(list));
+}
+
+// One parameter of a strict call, with the newline after it. A raw value ends where the format's parser ends it, and
+// cannot hold the markup the parser would cut the call at: the client gets the value the grammar saw.
+Value qwen_xml_parameter(const std::string &name, const Value &schema, const Value &tool_schema, ToolArgs parser) {
+  if (plain_string(schema)) {
+    const bool by_line = parser == ToolArgs::qwen4_detector;  // only a "</parameter>" that starts a line ends a value
+    Value text = typed("any_text"), cuts = Value::array(), tag = typed("tag");
+    cuts.push(Value::string("</function>"));
+    if (!by_line) cuts.push(Value::string("<parameter="));
+    text.set("excludes", std::move(cuts));
+    tag.set("begin", Value::string("<parameter=" + name + ">\n"));
+    tag.set("content", std::move(text));
+    tag.set("end", Value::string(by_line ? "\n</parameter>" : "</parameter>"));
+    return line_of(std::move(tag));
+  }
+  Value props = Value::object(), required = Value::array(), one = typed("object");
+  props.set(name, schema);
+  required.push(Value::string(name));
+  one.set("properties", std::move(props));
+  one.set("required", std::move(required));
+  one.set("additionalProperties", Value::boolean(false));
+  for (const char *defs : {"$defs", "definitions"})
+    if (const Value *d = tool_schema.get(defs)) one.set(defs, *d);
+  Value value = typed("json_schema");
+  value.set("json_schema", std::move(one));
+  value.set("style", Value::string("qwen_xml"));
+  return line_of(std::move(value));
+}
+
+// A strict call's parameters: the required ones in the schema's order, the optional ones anywhere between them. A
+// grammar that also fixes where the optional ones go makes a model that wrote a later one first leave the earlier one
+// out, or call again to add it. An optional one may repeat (the last value counts). Null: the schema has rules this
+// form does not hold (additionalProperties, anyOf, ...).
+Value qwen_xml_parameters(const Value &schema, ToolArgs parser) {
+  const std::string *type = schema.get_string("type");
+  const Value *props = schema.get_object("properties"), *req = schema.get_array("required");
+  if (!type || *type != "object" || !props || !refs_in_defs(schema)) return Value();
+  for (const auto &kv : schema.obj) {
+    const std::string_view k = kv.first;
+    if (k == "additionalProperties" && kv.second.is_bool() && !kv.second.b) continue;
+    if (k != "type" && k != "properties" && k != "required" && k != "description" && k != "title" && k != "$schema" && k != "$defs" && k != "definitions") return Value();
+  }
+  auto is_required = [&](std::string_view name) {
+    return req && std::ranges::any_of(req->arr, [&](const Value &r) { return r.is_string() && r.str == name; });
+  };
+  if (req)
+    for (const Value &r : req->arr)
+      if (!r.is_string() || !props->get(r.str)) return Value();
+  Value optional = Value::array();
+  for (const auto &kv : props->obj) {
+    if (kv.first.empty() || kv.first.find_first_of("<>\n") != std::string::npos) return Value();
+    if (!is_required(kv.first)) optional.push(qwen_xml_parameter(kv.first, kv.second, schema, parser));
+  }
+  Value any_optional;
+  if (!optional.arr.empty()) {
+    any_optional = typed("star");
+    any_optional.set("content", optional.arr.size() == 1 ? optional.arr[0] : elements("or", optional));
+  }
+  Value list = Value::array();
+  if (any_optional.is_object()) list.push(any_optional);
+  for (const auto &kv : props->obj) {
+    if (!is_required(kv.first)) continue;
+    list.push(qwen_xml_parameter(kv.first, kv.second, schema, parser));
+    if (any_optional.is_object()) list.push(any_optional);
+  }
+  if (list.arr.empty()) {  // no parameters
+    Value none = typed("const_string");
+    none.set("value", Value::string(""));
+    list.push(std::move(none));
+  }
+  return list.arr.size() == 1 ? list.arr[0] : elements("sequence", std::move(list));
+}
+
+Value qwen_xml_tool_grammar(const Value &tools, bool parallel_calls, bool strict, ToolArgs parser) {
   Value tags = Value::array();
   if (!strict) tags.push(qwen_xml_call_markup());
   else for (const Value &t : tools.arr) {
     const Value *f = t.get_object("function");
     const std::string *name = f ? f->get_string("name") : nullptr;
     if (!name) continue;
-    Value content = Value::object();
-    content.set("type", Value::string("json_schema"));
-    content.set("json_schema", text::tool_arguments_schema(t));
-    content.set("style", Value::string("qwen_xml"));
+    const Value schema = text::tool_arguments_schema(t);
+    Value content = qwen_xml_parameters(schema, parser);
+    const bool by_parameter = content.is_object();
+    if (!by_parameter) {
+      content = typed("json_schema");
+      content.set("json_schema", schema);
+      content.set("style", Value::string("qwen_xml"));
+    }
     Value tag = Value::object();
     tag.set("type", Value::string("tag"));
     tag.set("begin", Value::string("<tool_call>\n<function=" + *name + ">\n"));
     tag.set("content", std::move(content));
-    tag.set("end", Value::string("\n</function>\n</tool_call>"));
+    tag.set("end", Value::string(by_parameter ? "</function>\n</tool_call>" : "\n</function>\n</tool_call>"));
     tags.push(std::move(tag));
   }
   if (tags.arr.empty()) return Value();
@@ -138,7 +259,7 @@ class Qwen3Chat final : public text::ChatFormat {
  public:
   explicit Qwen3Chat(ChatTemplate t) : tpl_(t) {}
   Value tool_call_grammar(const Value &tools, bool parallel_calls, bool strict) const override {
-    return tpl_ == ChatTemplate::qwen38 ? qwen_xml_tool_grammar(tools, parallel_calls, strict) : Value();
+    return tpl_ == ChatTemplate::qwen38 ? qwen_xml_tool_grammar(tools, parallel_calls, strict, Qwen3ParserOptions{}.args) : Value();
   }
   bool render(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::string &out,
               std::string &err) const override {
@@ -198,7 +319,7 @@ class Qwen4Chat final : public text::ChatFormat {
   bool system_turns_anywhere() const override { return true; }
   bool effort_levels() const override { return true; }
   Value tool_call_grammar(const Value &tools, bool parallel_calls, bool strict) const override {
-    return qwen_xml_tool_grammar(tools, parallel_calls, strict);
+    return qwen_xml_tool_grammar(tools, parallel_calls, strict, kQwen4Parser.args);
   }
   bool render_segments(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::vector<text::PromptSegment> &out,
                        std::string &err) const override {
