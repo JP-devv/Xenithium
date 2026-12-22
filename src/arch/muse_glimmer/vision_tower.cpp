@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <stdexcept>
@@ -50,6 +51,25 @@ int64_t dim(const model::Checkpoint &ck, const std::string &name, size_t axis) {
   const model::TensorInfo &t = ck.at(name);
   if (axis >= t.shape.size()) throw std::runtime_error("muse vision tower: " + name + " has no axis " + std::to_string(axis));
   return t.shape[axis];
+}
+
+// The tower's linear layers: over every patch, and over the merged rows. One definition for the encode and for the kernels
+// made at load.
+struct Linears {
+  k::VitLinearShape embed, qkv, proj, fc1, fc2;  // rows = patches
+  k::VitLinearShape a1, a2, out;                 // rows = merged tokens
+};
+Linears linears_of(const MuseVisionConfig &vc) {
+  const int H = vc.hidden, P = vc.projector_hidden, patch = vc.temporal * vc.patch * vc.patch * 3;
+  using A = k::VitAct;
+  return {.embed = {.n = H, .k = patch, .lda = patch, .ldo = H, .act = A::none, .bias = false, .residual = false},
+          .qkv = {.n = H, .k = H, .lda = H, .ldo = 3 * H, .act = A::none, .bias = true, .residual = false},
+          .proj = {.n = H, .k = H, .lda = H, .ldo = H, .act = A::none, .bias = true, .residual = true},
+          .fc1 = {.n = vc.inter, .k = H, .lda = H, .ldo = vc.inter, .act = A::gelu_erf, .bias = true, .residual = false},
+          .fc2 = {.n = H, .k = vc.inter, .lda = vc.inter, .ldo = H, .act = A::none, .bias = true, .residual = true},
+          .a1 = {.n = P, .k = vc.merged_dim(), .lda = vc.merged_dim(), .ldo = P, .act = A::gelu_erf, .bias = false, .residual = false},
+          .a2 = {.n = P, .k = P, .lda = P, .ldo = P, .act = A::gelu_erf, .bias = false, .residual = false},
+          .out = {.n = kMuseVisionProjectionOut, .k = P, .lda = P, .ldo = kMuseVisionProjectionOut, .act = A::none, .bias = false, .residual = false}};
 }
 
 }  // namespace
@@ -127,6 +147,17 @@ MuseVisionTower::MuseVisionTower(Fabric &fab, const model::Checkpoint &ck, const
   out_proj_ = static_cast<int>(dim(ck, "model.vision_projection.weight", 0));
   load_weights(ck);
   alloc_scratch();
+  prepare_linears();
+}
+
+// The kernels of the linears for every row count an image can have, made now and not at the first image of a new size,
+// when the KV pool has taken what was free.
+void MuseVisionTower::prepare_linears() {
+  const Linears l = linears_of(vc_);
+  const k::VitLinearShape trunk[] = {l.embed, l.qkv, l.proj, l.fc1, l.fc2}, merger[] = {l.a1, l.a2, l.out};
+  const double ms = k::vit_linear_prepare(fab_.compute(0), trunk, max_patches_) +
+                    k::vit_linear_prepare(fab_.compute(0), merger, max_patches_ / (vc_.merge * vc_.merge));
+  std::fprintf(stderr, "muse vision: oneDNN kernels of the tower's linears for 1 .. %d patches made in %.0f ms\n", max_patches_, ms);
 }
 
 MuseVisionTower::~MuseVisionTower() {
@@ -351,9 +382,7 @@ void MuseVisionTower::embed_part(Job &j) {
   wait(0);
 
   // ---- patch linear -> grid add -> biased ln_pre -----------------------------------------------------------
-  const k::VitLinearShape embed{.n = H, .k = vc_.temporal * vc_.patch * vc_.patch * 3, .lda = vc_.temporal * vc_.patch * vc_.patch * 3,
-                                .ldo = H, .act = k::VitAct::none, .bias = false, .residual = false};
-  k::vit_linear(q, slots, embed, reinterpret_cast<const kB *>(C.patches), C.patch_w, nullptr, nullptr, C.x[0]);
+  k::vit_linear(q, slots, linears_of(vc_).embed, reinterpret_cast<const kB *>(C.patches), C.patch_w, nullptr, nullptr, C.x[0]);
   muse_grid_add(q, slots, H, C.grid, C.x[0]);
   k::vit_layer_norm(q, slots, H, C.x[0], C.ln_pre_g, C.ln_pre_b, static_cast<float>(kLnEps), C.xsrc);
 
@@ -365,10 +394,7 @@ void MuseVisionTower::block_part(Job &j) {
   const int H = vc_.hidden, heads = vc_.heads, hd = vc_.head_dim(), slots = j.slots, l = j.next;
   // Q, K and V write disjoint slices of each packed [Q | K | V] row.
   const int qkv_stride = 3 * H;
-  const k::VitLinearShape qkv_shape{.n = H, .k = H, .lda = H, .ldo = qkv_stride, .act = k::VitAct::none, .bias = true, .residual = false};
-  const k::VitLinearShape proj_shape{.n = H, .k = H, .lda = H, .ldo = H, .act = k::VitAct::none, .bias = true, .residual = true};
-  const k::VitLinearShape fc1_shape{.n = vc_.inter, .k = H, .lda = H, .ldo = vc_.inter, .act = k::VitAct::gelu_erf, .bias = true, .residual = false};
-  const k::VitLinearShape fc2_shape{.n = H, .k = vc_.inter, .lda = vc_.inter, .ldo = H, .act = k::VitAct::none, .bias = true, .residual = true};
+  const Linears lin = linears_of(vc_);
   kB *const xp = C.x[0], *const attn_residual = C.x[1];
   const int perm = vc_.full[l] ? 1 : 0;
   if (perm != j.prev_perm) {
@@ -379,9 +405,9 @@ void MuseVisionTower::block_part(Job &j) {
   const Card::Block &B = C.blocks[static_cast<size_t>(l)];
   k::vit_layer_norm(q, slots, H, xp, B.n1g, B.n1b, static_cast<float>(kLnEps), C.xn);
   const k::VitRows<kB> qkv{.data = C.qkv, .row_words = qkv_stride};
-  k::vit_linear(q, slots, qkv_shape, C.xn, B.qw, B.qb, nullptr, C.qkv);
-  k::vit_linear(q, slots, qkv_shape, C.xn, B.kw, B.kb, nullptr, C.qkv + H);
-  k::vit_linear(q, slots, qkv_shape, C.xn, B.vw, B.vb, nullptr, C.qkv + 2 * H);
+  k::vit_linear(q, slots, lin.qkv, C.xn, B.qw, B.qb, nullptr, C.qkv);
+  k::vit_linear(q, slots, lin.qkv, C.xn, B.kw, B.kb, nullptr, C.qkv + H);
+  k::vit_linear(q, slots, lin.qkv, C.xn, B.vw, B.vb, nullptr, C.qkv + 2 * H);
   muse_rope_apply(q, slots, heads, hd, C.cs[perm], C.sn[perm], qkv);
   const MusePermute &p = j.perm[perm];
   for (size_t w = 0; w + 1 < p.cuw.size(); ++w) {
@@ -391,10 +417,10 @@ void MuseVisionTower::block_part(Job &j) {
     const k::VitRows<const kB> kv_rows{.data = C.qkv + H + static_cast<size_t>(first) * qkv_stride, .row_words = qkv_stride};
     k::vit_attention(q, rows, heads, hd, q_rows, kv_rows, C.attn_scale, C.attn_o + static_cast<size_t>(first) * H);
   }
-  k::vit_linear(q, slots, proj_shape, C.attn_o, B.pw, B.pb, xp, attn_residual);
+  k::vit_linear(q, slots, lin.proj, C.attn_o, B.pw, B.pb, xp, attn_residual);
   k::vit_layer_norm(q, slots, H, attn_residual, B.n2g, B.n2b, static_cast<float>(kLnEps), C.xn);
-  k::vit_linear(q, slots, fc1_shape, C.xn, B.fc1w, B.fc1b, nullptr, C.mlp);
-  k::vit_linear(q, slots, fc2_shape, C.mlp, B.fc2w, B.fc2b, attn_residual, xp);
+  k::vit_linear(q, slots, lin.fc1, C.xn, B.fc1w, B.fc1b, nullptr, C.mlp);
+  k::vit_linear(q, slots, lin.fc2, C.mlp, B.fc2w, B.fc2b, attn_residual, xp);
 }
 
 void MuseVisionTower::merge_part(Job &j) {
@@ -408,15 +434,10 @@ void MuseVisionTower::merge_part(Job &j) {
   muse_merge_shuffle(q, merged, H, C.merge_idx, C.xn, C.merged);
 
   // ---- adapter -> projection -> weightless RMS norm --------------------------------------------------------
-  const k::VitLinearShape a1s{.n = vc_.projector_hidden, .k = vc_.merged_dim(), .lda = vc_.merged_dim(), .ldo = vc_.projector_hidden,
-                              .act = k::VitAct::gelu_erf, .bias = false, .residual = false};
-  const k::VitLinearShape a2s{.n = vc_.projector_hidden, .k = vc_.projector_hidden, .lda = vc_.projector_hidden, .ldo = vc_.projector_hidden,
-                              .act = k::VitAct::gelu_erf, .bias = false, .residual = false};
-  const k::VitLinearShape ps{.n = out_proj_, .k = vc_.projector_hidden, .lda = vc_.projector_hidden, .ldo = out_proj_,
-                             .act = k::VitAct::none, .bias = false, .residual = false};
-  k::vit_linear(q, merged, a1s, C.merged, C.adapter_fc1, nullptr, nullptr, C.a1);
-  k::vit_linear(q, merged, a2s, C.a1, C.adapter_fc2, nullptr, nullptr, C.a2);
-  k::vit_linear(q, merged, ps, C.a2, C.projection, nullptr, nullptr, C.proj_out);
+  const Linears lin = linears_of(vc_);
+  k::vit_linear(q, merged, lin.a1, C.merged, C.adapter_fc1, nullptr, nullptr, C.a1);
+  k::vit_linear(q, merged, lin.a2, C.a1, C.adapter_fc2, nullptr, nullptr, C.a2);
+  k::vit_linear(q, merged, lin.out, C.a2, C.projection, nullptr, nullptr, C.proj_out);
   muse_rmsnorm(q, merged, out_proj_, static_cast<float>(kRmsEps), C.proj_out, reinterpret_cast<kB *>(dst[0]));
   wait(0);
 

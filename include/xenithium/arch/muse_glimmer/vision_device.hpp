@@ -113,6 +113,7 @@ class MuseVisionTower {
   void merge_part(Job &j);
   void load_weights(const model::Checkpoint &ck);
   void alloc_scratch();
+  void prepare_linears();
   void *device_alloc(int c, size_t bytes);
   void wait(int c) const;
 
