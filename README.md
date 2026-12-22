@@ -130,11 +130,11 @@ The 4- and 2-card rows predate the integer-XMX prompt attention, now the default
 
 | Configuration | Drafter | Slots | Decode<br>tok/s | Concurrent<br>1 / 4 / 8 / 16 | Prefill tok/s<br>8K / 32K / 128K | Long-context tok/s<br>32K / 109K | TTFT<br>8K (s) | Quality |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **5 Cards** | `DFlash 2` | 64 | **595** | 512 / 1,151 / 1,474 / **2,048** | 23,304 / 23,235 / 23,179 | 422 / 369 | 0.3 | 97% |
-| **4 Cards** | `DFlash 2` | 64 | **558** | 498 / 1,143 / 1,441 / **1,950** | 20,694 / 21,532 / 21,637 | 394 / 361 | 0.4 | 97% |
+| **5 Cards** | `DFlash 2` | 64 | **618** | 533 / 1,190 / 1,503 / **2,071** | 23,236 / 33,460 / 37,972 | 415 / 422 | 0.3 | 97% |
+| **4 Cards** | `DFlash 2` | 64 | **596** | 510 / 1,164 / 1,506 / **2,018** | 21,673 / 28,989 / 31,359 | 433 / 443 | 0.4 | 97% |
 | **2 Cards** | `DFlash 2` | 16 | **446** | 373 / 835 / 993 / **1,254** | 13,241 / 14,023 / 13,604 | 316 / 305 | 0.6 | 97% |
 
-The 5- and 4-card rows ran the shipped presets on B70s at 275 W caps: one request up to 1,048,576 tokens, KV pools of 7,542,912 and 7,134,336 tokens, 2,586 and 2,507 tok/s in total at 64 streams. With `XEN_PREFILL_PIPELINE=1` and `XEN_PREFILL_CHUNK=4096` a 128K prompt reads at 37,952 and 31,539 tok/s, for smaller KV pools (6,123,328 and 5,387,648 tokens) ([settings and measurements](docs/qwen4-35b-a3b/four-and-five-cards.md)).
+The 5- and 4-card rows ran the shipped presets on B70s at 275 W caps (decode: the median of four runs): one request up to 1,048,576 tokens, KV pools of 5,474,944 and 4,499,328 tokens, 2,579 and 2,564 tok/s in total at 64 streams. Long prompts go through the cards in runs of whole layers (`XEN_PREFILL_PIPELINE=1`); without it a 128K prompt reads at about 23,400 and 22,000 tok/s and the KV pools hold 8,016,896 and 7,633,472 tokens ([settings and measurements](docs/qwen4-35b-a3b/four-and-five-cards.md)).
 
 The 2-card row: the W4A16 AutoRound checkpoint with every expert in VRAM, a 524,288-token context on a 4,161,472-token KV pool, the DFlash 2 drafter reading the attention's input, 32-row steps, prompt rows split between the cards, and the integer-XMX prompt attention (`XEN_QSA_PREFILL=xmx`, now the default; a numerics change). The shipped two-card preset sets the same drafter, step and prompt settings, with 262,144 tokens per request on a 655,360-token pool.
 
@@ -236,7 +236,7 @@ Dense attention scales quadratically with context length by reading the entire K
 | **Qwen3.8-27B (Uncensored Baked)** | `qwen35` | 2 / 1 | [`Launch80/Swift-1.5-Qwen3.8-27B-Uncensored-Int4-baked`](https://huggingface.co/Launch80/Swift-1.5-Qwen3.8-27B-Uncensored-Int4-baked) | `qwen38-27b-dflash2-int4-gptq` or `dflash2` *(DSpine requires bf16 head)* |
 | **Recursive Flint INT4** | `flint` | 2 / 1 | [`RecursiveSI/flint-int4`](https://huggingface.co/RecursiveSI/flint-int4) | `flint-dflash2` |
 | **Nanbeige4.3-33B** | `llama` | 2 / 1 | [`Nanbeige/Nanbeige4.3-33B-INT4`](https://huggingface.co/Nanbeige/Nanbeige4.3-33B-INT4) | *None* |
-| **Qwen4-35B-A3B** | `qwen38` | 5 / 4 / 2 / 1 | [`Wrapzii/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound`](https://huggingface.co/Wrapzii/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound)<br>*(FP8 as published: [`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8); [details](docs/qwen4-35b-a3b.md))* | `self` *(the checkpoint's own MTP layer)*<br>[`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) *(DFlash 2 block drafter)* |
+| **Qwen4-35B-A3B** | `qwen38` | 5 / 4 / 2 / 1 | [`Wrapzii/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound`](https://huggingface.co/Wrapzii/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound)<br>*(FP8 as published, up to 4 cards: [`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8); [details](docs/qwen4-35b-a3b.md))* | `self` *(the checkpoint's own MTP layer)*<br>[`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) *(DFlash 2 block drafter)* |
 
 <details>
 <summary><b>🔍 Architectural Capabilities & Recommendations</b></summary>
