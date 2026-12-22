@@ -17,37 +17,6 @@ using namespace chat::detail;
 
 namespace {
 
-// text cut before each turn header (role_at: the header's role at a position, empty = none there; every header
-// starts with "<|"), a segment per piece
-template <class RoleAt>
-void split_headers(std::string text, RoleAt role_at, std::vector<text::PromptSegment> &out) {
-  out.clear();
-  size_t from = 0;
-  for (size_t at = text.find("<|", 1); at != std::string::npos; at = text.find("<|", at + 1))
-    if (!role_at(text, at).empty()) {
-      out.push_back({text.substr(from, at - from), true, role_at(text, from)});
-      from = at;
-    }
-  out.push_back({text.substr(from), true, role_at(text, from)});
-}
-// ChatML: "<|im_start|>ROLE\n"
-void chatml_turns(std::string text, std::vector<text::PromptSegment> &out) {
-  split_headers(std::move(text), [](const std::string &t, size_t at) -> std::string {
-    constexpr std::string_view kHead = "<|im_start|>";
-    if (t.compare(at, kHead.size(), kHead) != 0) return {};
-    const size_t b = at + kHead.size(), e = t.find('\n', b);
-    return e == std::string::npos ? std::string() : t.substr(b, e - b);
-  }, out);
-}
-// GLM: a bare role marker "<|ROLE|>"
-void glm_turns(std::string text, std::vector<text::PromptSegment> &out) {
-  split_headers(std::move(text), [](const std::string &t, size_t at) -> std::string {
-    for (const std::string_view r : {"system", "developer", "user", "assistant", "observation"})
-      if (t.compare(at, r.size() + 4, "<|" + std::string(r) + "|>") == 0) return std::string(r);
-    return {};
-  }, out);
-}
-
 // The structural tag of xgrammar's qwen_3_5 builtin (builtin_structural_tag.py) for Qwen XML tool calls
 // (<tool_call>\n<function=NAME>\n<parameter=K>\nV\n</parameter>...): once the model writes "<tool_call>"
 // the call is in that form and is one of the offered tools' names, then that tool's parameters (qwen_xml: a string raw, anything else as
@@ -128,15 +97,6 @@ Value qwen_xml_tool_grammar(const Value &tools, bool parallel_calls, bool strict
   return out;
 }
 
-// render_segments of a flat template: its text split at the turn headers
-bool render_split(const text::ChatFormat &f, const Value &messages, const Value *tools, const text::ChatOptions &opt,
-                  std::vector<text::PromptSegment> &out, std::string &err) {
-  std::string text;
-  if (!f.render(messages, tools, opt, text, err)) return false;
-  f.split_turns(std::move(text), out);
-  return true;
-}
-
 class Glm47Chat final : public text::ChatFormat {
  public:
   bool render(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::string &out, std::string &err) const override {
@@ -147,11 +107,6 @@ class Glm47Chat final : public text::ChatFormat {
     if (have_tools && !normalise_tools(*tools, tl, err)) return false;
     return render_template_flint(msgs, have_tools ? &tl : nullptr, opt, out, err);
   }
-  bool render_segments(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::vector<text::PromptSegment> &out,
-                       std::string &err) const override {
-    return render_split(*this, messages, tools, opt, out, err);
-  }
-  void split_turns(std::string text, std::vector<text::PromptSegment> &out) const override { glm_turns(std::move(text), out); }
   // The parser's view: on unless chat_template_kwargs sets enable_thinking (a JSON null counts as unset).
   bool thinking(const Value *v) const override {
     if (!v || v->is_null()) return true;
@@ -184,11 +139,6 @@ class Qwen3Chat final : public text::ChatFormat {
   Value tool_call_grammar(const Value &tools, bool parallel_calls, bool strict) const override {
     return tpl_ == ChatTemplate::qwen38 ? qwen_xml_tool_grammar(tools, parallel_calls, strict) : Value();
   }
-  bool render_segments(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::vector<text::PromptSegment> &out,
-                       std::string &err) const override {
-    return render_split(*this, messages, tools, opt, out, err);
-  }
-  void split_turns(std::string text, std::vector<text::PromptSegment> &out) const override { chatml_turns(std::move(text), out); }
   bool render(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::string &out,
               std::string &err) const override {
     std::vector<Message> msgs;
@@ -247,7 +197,6 @@ class Qwen4Chat final : public text::ChatFormat {
   Value tool_call_grammar(const Value &tools, bool parallel_calls, bool strict) const override {
     return qwen_xml_tool_grammar(tools, parallel_calls, strict);
   }
-  void split_turns(std::string text, std::vector<text::PromptSegment> &out) const override { chatml_turns(std::move(text), out); }
   bool render_segments(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::vector<text::PromptSegment> &out,
                        std::string &err) const override {
     std::vector<Message> msgs;
@@ -371,11 +320,6 @@ class JinjaChat final : public text::ChatFormat {
   std::unique_ptr<text::OutputParser> parser_no_tool_calls(bool thinking) const override { return base_->parser_no_tool_calls(thinking); }
   void finish_content(std::string &content, bool tool_markup) const override { base_->finish_content(content, tool_markup); }
   bool exclude_tools_on_none() const override { return base_->exclude_tools_on_none(); }
-  bool render_segments(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::vector<text::PromptSegment> &out,
-                       std::string &err) const override {
-    return render_split(*this, messages, tools, opt, out, err);
-  }
-  void split_turns(std::string text, std::vector<text::PromptSegment> &out) const override { base_->split_turns(std::move(text), out); }
   Value tool_call_grammar(const Value &tools, bool parallel_calls, bool strict) const override {
     return base_->tool_call_grammar(tools, parallel_calls, strict);
   }

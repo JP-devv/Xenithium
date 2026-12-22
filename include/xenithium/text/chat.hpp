@@ -40,9 +40,6 @@ struct ChatOptions {
 struct PromptSegment {
   std::string text;
   bool special = true;
-  // The role of the message turn whose header this segment is (ChatML "<|im_start|>user\n", GLM "<|user|>"); empty: not a
-  // header. The server's prefix-cache head mark is where the leading system turns end.
-  std::string role = {};
 };
 
 class Tokenizer;  // xenithium/text/tokenizer.hpp
@@ -140,13 +137,6 @@ class ChatFormat {
   virtual json::Value tool_call_grammar(const json::Value &tools, bool parallel_calls, bool strict = true) const {
     (void)tools, (void)parallel_calls, (void)strict;
     return {};
-  }
-  // A rendered prompt text as segments split at its turn headers (PromptSegment::role), all scaffolding: the format's
-  // render_segments for a flat template, and a Jinja-rendered prompt of this format's family. Each header is a special
-  // token, so the ids equal the whole text's. Default: one segment, no roles.
-  virtual void split_turns(std::string text, std::vector<PromptSegment> &out) const {
-    out.clear();
-    out.push_back({std::move(text), true});
   }
 };
 
