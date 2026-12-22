@@ -4137,6 +4137,30 @@ ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
         }
       expect(right == 28, label + ": tool-call grammar: quoted calls and further names, " + std::to_string(right) + "/28 judged right" + qwhy);
     }
+    {  // strict: a schema in variants (anyOf / oneOf / allOf / $ref at its top level): each keeps its own required set
+      json::Value v;
+      json::parse(R"([{"type":"function","function":{"name":"either","parameters":{"type":"object","properties":{"path":{"type":"string"},"url":{"type":"string"},"n":{"type":"integer"}},"anyOf":[{"required":["path"]},{"required":["url"]}]}}},
+                      {"type":"function","function":{"name":"kind","parameters":{"type":"object","properties":{"k":{"type":"string"}},"required":["k"],"oneOf":[
+                        {"properties":{"k":{"const":"a"},"x":{"type":"integer"}},"required":["x"]},{"$ref":"#/$defs/b"}],
+                        "$defs":{"b":{"allOf":[{"properties":{"k":{"const":"b"}}},{"properties":{"y":{"type":"string"},"z":{"type":"integer"}},"required":["y"]}]}}}}}])", v);
+      auto made = [](const char *f, std::initializer_list<std::pair<const char *, const char *>> ps) {
+        std::string t = std::string("<tool_call>\n<function=") + f + ">\n";
+        for (const auto &[k, x] : ps) t += std::string("<parameter=") + k + ">\n" + x + "\n</parameter>\n";
+        return t + "</function>\n</tool_call>";
+      };
+      const std::pair<std::string, bool> vtexts[] = {{made("either", {{"path", "a"}}), true}, {made("either", {{"n", "1"}, {"url", "u"}}), true}, {made("either", {{"url", "u"}, {"n", "1"}, {"path", "a"}}), true},
+                                                     {made("either", {{"n", "1"}}), false}, {made("kind", {{"k", "a"}, {"x", "1"}}), true}, {made("kind", {{"k", "b"}, {"z", "2"}, {"y", "t"}}), true},
+                                                     {made("kind", {{"k", "a"}, {"y", "t"}}), false}, {made("kind", {{"k", "b"}, {"z", "2"}}), false}, {made("kind", {{"k", "c"}, {"x", "1"}}), false}};
+      const auto spec = text::compile_xgrammar_constraint(*xv, K::structural_tag, json::dump(text::open_chat_format("qwen4")->tool_call_grammar(v, true, true)), -1, terr);
+      int right = 0;
+      std::string vwhy;
+      for (const auto &[d, valid] : vtexts) {
+        const bool walks = spec && text::walk_xgrammar(*spec, tok.encode(d)).first_rejected < 0;
+        if (walks == valid) ++right;
+        else vwhy += std::string(valid ? " [refused: " : " [accepted: ") + d + "]";
+      }
+      expect(right == static_cast<int>(std::size(vtexts)), label + ": strict tool call: schemas in variants, " + std::to_string(right) + "/" + std::to_string(std::size(vtexts)) + " judged right" + (spec ? vwhy : " [" + terr + "]"));
+    }
     // syntax (the XEN_TOOL_GRAMMAR default): any name and any values pass, so a client still sees them; broken markup does not
     const json::Value stag = text::open_chat_format("qwen4")->tool_call_grammar(tools, true, false);
     const auto ss = stag.is_object() ? text::compile_xgrammar_constraint(*xv, K::structural_tag, json::dump(stag), -1, terr) : nullptr;

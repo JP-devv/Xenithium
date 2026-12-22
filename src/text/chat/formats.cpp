@@ -6,6 +6,7 @@
 // holds.
 #include <algorithm>
 #include <cctype>
+#include <iterator>
 #include <map>
 #include <string>
 #include <string_view>
@@ -216,7 +217,7 @@ Value other_parameter(const Value &props, const Value &schema, ToolArgs parser) 
 // A strict call's parameters: the required ones in the schema's order, the optional ones anywhere between them. A
 // grammar that also fixes where the optional ones go makes a model that wrote a later one first leave the earlier one
 // out, or call again to add it. An optional one may repeat (the last value counts). Null: the schema has rules this
-// form does not hold (anyOf, minProperties, ...).
+// form does not hold (minProperties, not, ...).
 Value qwen_xml_parameters(const Value &schema, ToolArgs parser) {
   const std::string *type = schema.get_string("type");
   const Value *props = schema.get_object("properties"), *req = schema.get_array("required");
@@ -261,6 +262,89 @@ Value qwen_xml_parameters(const Value &schema, ToolArgs parser) {
   return list.arr.size() == 1 ? list.arr[0] : elements("sequence", std::move(list));
 }
 
+// Two object schemas that both hold, as one: the properties of both, the required names of both. Null: they set the same
+// property or rule in ways this does not join.
+Value both_schemas(const Value &a, const Value &b) {
+  Value out = a;
+  for (const auto &[key, rule] : b.obj) {
+    const Value *had = a.get(key);
+    if (key == "description" || key == "title" || key == "$schema") continue;
+    if (!had || json::dump(*had) == json::dump(rule)) {
+      out.set(key, rule);
+    } else if (key == "properties" && had->is_object() && rule.is_object()) {
+      Value props = *had;
+      for (const auto &[name, p] : rule.obj) {
+        const Value *q = had->get(name);
+        const bool narrower = p.is_object() && (p.get("const") || p.get("enum"));  // a variant's tag: {"kind": {"const": "a"}}
+        if (q && !(q->is_object() && q->obj.empty()) && !narrower && json::dump(*q) != json::dump(p)) return Value();
+        props.set(name, p);
+      }
+      out.set(key, std::move(props));
+    } else if (key == "required" && had->is_array() && rule.is_array()) {
+      Value names = *had;
+      for (const Value &n : rule.arr)
+        if (std::ranges::none_of(had->arr, [&](const Value &x) { return x.str == n.str; })) names.push(n);
+      out.set(key, std::move(names));
+    } else if (key == "additionalProperties" && ((had->is_bool() && !had->b) || (rule.is_bool() && !rule.b))) {
+      out.set(key, Value::boolean(false));
+    } else {
+      return Value();
+    }
+  }
+  return out;
+}
+
+// The plain object schemas a tool's schema stands for: "$ref" followed, "allOf" joined, one per "anyOf" / "oneOf" variant
+// (that only one "oneOf" variant holds is not checked). False: too many, or a form this does not read.
+bool schema_variants(const Value &schema, const Value &root, int depth, std::vector<Value> &out) {
+  constexpr size_t kMost = 16;
+  if (depth > 8 || !schema.is_object()) return false;
+  Value rest = Value::object();
+  std::vector<std::vector<Value>> parts;  // each: one of these holds too
+  for (const auto &[key, rule] : schema.obj) {
+    if (key == "$ref") {
+      const Value *to = nullptr;
+      for (const std::string at : {"$defs", "definitions"})
+        if (const std::string head = "#/" + at + "/"; rule.is_string() && rule.str.starts_with(head))
+          if (const Value *defs = root.get_object(at)) to = defs->get(rule.str.substr(head.size()));
+      if (!to || !schema_variants(*to, root, depth + 1, parts.emplace_back())) return false;
+    } else if (key == "allOf" || key == "anyOf" || key == "oneOf") {
+      if (!rule.is_array() || rule.arr.empty()) return false;
+      if (key != "allOf") parts.emplace_back();
+      for (const Value &x : rule.arr)
+        if (!schema_variants(x, root, depth + 1, key == "allOf" ? parts.emplace_back() : parts.back())) return false;
+    } else {
+      rest.set(key, rule);
+    }
+  }
+  std::vector<Value> all = {std::move(rest)};
+  for (const auto &part : parts) {
+    std::vector<Value> joined;
+    for (const Value &a : all)
+      for (const Value &b : part) {
+        if (joined.size() == kMost) return false;
+        joined.push_back(both_schemas(a, b));
+        if (!joined.back().is_object()) return false;
+      }
+    all.swap(joined);
+  }
+  out.insert(out.end(), std::make_move_iterator(all.begin()), std::make_move_iterator(all.end()));
+  return out.size() <= kMost;
+}
+
+// The parameters of a strict call to a tool: one form per variant of its schema. Null: as qwen_xml_parameters.
+Value strict_parameters(const Value &schema, ToolArgs parser) {
+  std::vector<Value> variants;
+  if (!schema_variants(schema, schema, 0, variants)) return Value();
+  Value forms = Value::array();
+  for (const Value &v : variants) {
+    Value form = qwen_xml_parameters(v, parser);
+    if (!form.is_object()) return Value();
+    forms.push(std::move(form));
+  }
+  return forms.arr.size() == 1 ? forms.arr[0] : elements("or", std::move(forms));
+}
+
 Value qwen_xml_tool_grammar(const Value &tools, bool parallel_calls, bool strict, ToolArgs parser) {
   Value tags = Value::array();
   if (!strict) tags.push(qwen_xml_call_markup());
@@ -269,7 +353,7 @@ Value qwen_xml_tool_grammar(const Value &tools, bool parallel_calls, bool strict
     const std::string *name = f ? f->get_string("name") : nullptr;
     if (!name) continue;
     const Value schema = text::tool_arguments_schema(t);
-    Value content = qwen_xml_parameters(schema, parser);
+    Value content = strict_parameters(schema, parser);
     const bool by_parameter = content.is_object();
     if (!by_parameter) {
       content = typed("json_schema");
