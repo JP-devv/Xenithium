@@ -409,8 +409,8 @@ memory::Demand demand_of(const serve::Options &opt, const model::ModelConfig &cf
   // the card with the most to hold answers for a reader of one card's figures; memory::fit takes the card that bounds the pool
   const memory::CardDemand &fullest =
       *std::ranges::max_element(card_each, {}, [](const memory::CardDemand &d) { return d.weights_gib + d.state_gib + d.runtime_gib; });
-  // arch flint: the sliding layers' rings, apart from the pool's pages (Model::ring_bytes_of)
-  const double rings = flint ? static_cast<double>(sliding_ring_bytes(c, mo, C)) : 0.0;
+  // arch flint / muse_glimmer: the sliding layers' rings, apart from the pool's pages (Model::ring_bytes_of)
+  const double rings = flint || muse ? static_cast<double>(sliding_ring_bytes(c, mo, C)) : 0.0;
   // the reserve as the server takes it (backend start()): a start without a warm-up keeps the first-use VRAM free too
   const double reserve = o.reserve_gib + (o.warmup ? 0.0 : kFirstUseKeepGib);
   constexpr int64_t kPage = 64;
@@ -516,7 +516,7 @@ class Backend final : public serve::Backend {
     if (serve::parse_draft_depths(o_.draft_depths, dd) && !dd.empty()) adapter_->set_depths(dd);
     if (model_->has_drafter()) {  // the step rows and the depth table in effect
       std::string t;
-      const int ns = std::min(8, model_->step_rows());
+      const int ns = model_->slots();
       for (int n = 1; n <= ns; ++n) t += (n > 1 ? "," : "") + std::to_string(adapter_->draft_depth(n));
       std::fprintf(stderr, "server: steps of up to %d rows, one sequence's up to %d; drafts per sequence at 1..%d sequences %s%s\n", model_->step_rows(),
                    model_->seg_rows_max(), ns, t.c_str(), o_.draft_depths.empty() ? " (the measured table)" : " (XEN_DRAFT_DEPTHS)");

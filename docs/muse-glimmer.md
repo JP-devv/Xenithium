@@ -45,7 +45,7 @@ drafter; the runtime clears `mtp_from`, draft trees, the wide path and `draft_vo
 drafter runs alone as a chain of up to 16 rows with int4 matrices and the target's full lm_head.
 Without `XEN_DRAFTER_MODEL` the server runs without a drafter.
 
-The preset `models/presets/muse-glimmer-30b.env` holds these settings (two cards, 8 slots, 4,096-token prefill
+The preset `models/presets/muse-glimmer-30b.env` holds these settings (two cards, 16 slots, 32-row steps, 4,096-token prefill
 chunks, the drafter and image input):
 
 ```bash
@@ -53,8 +53,8 @@ XEN_MODEL_ENV=muse-glimmer-30b XEN_MODEL=/path/to/muse-glimmer-1.5-30B-gptq-int4
 XEN_DRAFTER_MODEL=/path/to/muse-glimmer-1.5-30B-assistant scripts/start-server.sh
 ```
 
-`XEN_STEP_ROWS=64` is refused for Muse; 8 slots share 32-row steps. The auto KV pool sizes to
-2,097,152 tokens on 2 × 32 GB Arc Pro B70. Chat clients such as ZCode resend ~30K context tokens
+`XEN_STEP_ROWS=64` is refused for Muse; up to 16 slots share 32-row steps. With 16 slots the auto KV pool
+sizes to 4,194,304 tokens on 2 × 32 GB Arc Pro B70 and to about 1,076,000 on one. Chat clients such as ZCode resend ~30K context tokens
 each turn: with the prefix cache off and the default 2,048-token chunk, a turn took 75–104 s.
 `XEN_PREFIX_CACHE=1` with `XEN_PREFILL_CHUNK=4096` measured 51 s cold and 12 s on a follow-up turn
 (28,672 cached tokens) with identical answers. `8192` was also tested: cold prefill improved only
@@ -125,9 +125,20 @@ group-16 decode kernel (`attn_seg128`, `XEN_DECODE_ATTN=auto` → `int8-fast` on
 with exact decode attention the 32K decode was 88 tok/s and the short-context mix 209 tok/s.
 
 The draft chain runs the assistant's 16-row block (`XEN_SEG_ROWS=16`, block 16) with
-`XEN_DRAFT_DEPTHS=15,15,9,7,3,3,3,3` and adaptive depth on; the prefill GEMMs run every matrix
+`XEN_DRAFT_DEPTHS=15,15,9,7,3,3,3,3,2,2,0,0,0,1,1,1` and adaptive depth on; the prefill GEMMs run every matrix
 on oneDNN (`XEN_PREFILL_GEMM=onednn-all`, `XEN_PREFILL_GEMM_ROWS=256`) and the owner-rows norm
 scheme is on (`prefill_defer`), which together take prefill from ~4.7k to ~5.4k tok/s at 2K.
+
+Many streams at once, 16 slots, short chat and code prompts, 140 W per card, tokens per second in all:
+
+| Streams | With the drafter | Without |
+|---|---:|---:|
+| 8 | 579 | 396 |
+| 12 | 658 | 514 |
+| 16 | 772 | 637 |
+
+A `0` in `XEN_DRAFT_DEPTHS` does not stop the drafts at that stream count: a few streams draft deeper and the others
+not at all. At 11 to 13 streams that is faster than one draft for each.
 
 Without the drafter, single-stream decode was 69–70 tok/s. Host gates `muse_glimmer`,
 `muse-math` and `muse-vision` pass.

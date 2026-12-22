@@ -56,8 +56,8 @@ constexpr Setting kEntries[] = {
          "KV context: on qwen35 / llama / flint every slot keeps its own state in VRAM, so more slots leave a smaller pool. On qwen38 the pool "
          "grows with the slots, up to 4 contexts.\n"
          "\n"
-         "Limits: qwen38 and qwen35 up to 16, llama and flint up to 8. qwen38 on four cards takes up to 64; each slot above 16 takes about 0.05 "
-         "GiB of VRAM per card."},
+         "Limits: qwen38, qwen35 and muse_glimmer up to 16, llama and flint up to 8. qwen38 on four cards takes up to 64; each slot above 16 "
+         "takes about 0.05 GiB of VRAM per card."},
     {.key = "XEN_CONTEXT", .flag = "--context", .label = "Max context", .group = Group::capacity, .kind = Kind::integer,
      .bounds = {.lo = 256, .choices = kContextChoices}, .bind = bind<&serve::Options::context>(), .unit = "tokens", .value_hint = "N",
      .moves_memory = true, .stub_reads = true,
