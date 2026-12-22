@@ -316,6 +316,18 @@ struct ModelOptions {
   // Prefill: rows per prefill chunk (a multiple of 4; sizes the chunk buffers, allocated
   // before the placement: ~65 KB per row per card).
   int prefill_chunk = 512;
+  // Long cold prompts layer by layer over the cards instead of row by row (arch/qwen38/pipeline.cpp; four or five cards,
+  // the KV split by tokens): every card also holds a run of whole layers and reads the prompt through them, chunk after
+  // chunk, then hands the state and the KV to the cards that decode. Costs each card its layers' weights and experts a
+  // second time (Qwen4-35B-A3B: ~5 GiB), so KV pool. prefill_pipeline_from: the shortest prompt it reads;
+  // prefill_pipeline_context: the most tokens of one prompt (the stages' own KV; ordinary calls read what is past it).
+  bool prefill_pipeline = false;
+  int prefill_pipeline_from = 8192;
+  int64_t prefill_pipeline_context = 262144;
+  // Internal: a stage's model (one card, layers [stage_first, stage_first + stage_layers) of the checkpoint; 0 = the
+  // whole model). It reads prompt rows only: no head weights, the parent's embedding table (stage_embed).
+  int stage_first = 0, stage_layers = 0;
+  const void *stage_embed = nullptr;
   // Prefill attention at the 8-tile tiling (server --qsa-prefill): simd, or xmx (integer XMX: int8-v4 KV at 8 q heads
   // per kv head, or int8 / int8-v4 KV split by tokens; not the same bits as simd). qsa_prefill_rows (--qsa-prefill-rows): rows per attention launch, a
   // multiple of kernels::kQsaRowsBatch up to the chunk (the same bits at any value); the partials (and xmx's q codes)
@@ -546,6 +558,11 @@ struct ModelVram {
   size_t scratch_bytes{};
 };
 [[nodiscard]] ModelVram model_vram(const Config &cfg, const ModelOptions &opt, int cards);
+
+// The pipelined prefill's stages (pipeline.cpp): layers [first, first + layers) of `cfg` as a config of their own, and the
+// VRAM the largest stage takes on its card, in GiB (0: the options ask for none).
+[[nodiscard]] Config stage_config(Config cfg, int first, int layers);
+[[nodiscard]] double prefill_stage_gib(const model::Checkpoint &ck, const model::Arch &arch, const Config &cfg, const ModelOptions &opt, int cards);
 
 // What a load with these options sets aside per card out of the hot experts' VRAM when cold_total experts stay cold
 // before the set-aside (runtime_vram.hpp ColdBytes): `blobs` expert blobs of the card's blob_bytes each (the prompt
@@ -784,6 +801,15 @@ class Model {
   // OTHER slots may run; nothing else may (no other prefill, no step on this slot). prefill_abort()
   // drops a pending call (the slot's state is then undefined: begin_sequence before reuse).
   void prefill_begin(const int32_t *tokens, int n, int32_t next_after = -1);
+  // The pipelined prefill (ModelOptions::prefill_pipeline) of the current slot's prompt tokens[0, n): the position it
+  // would read up to (0: not at all; the rest, at least a drafter window, is for ordinary calls), and the read up to
+  // `end`, whole or until `stop` (asked between chunks) says so. It returns where it ended: the slot is then as after a
+  // prefill call that ended there, and the read can go on from there while no other sequence's took its place. Not for
+  // images or a YaRN tier past the trained positions. prefill_bulk_warm_up: one read of `tokens`, repeated, so the first
+  // request does not pay the first launches.
+  int64_t prefill_bulk_end(const int32_t *tokens, int64_t n) const;
+  int64_t prefill_bulk(const int32_t *tokens, int64_t end, const std::function<bool()> &stop = {});
+  void prefill_bulk_warm_up(std::span<const int32_t> tokens);
   bool prefill_advance(int layers);
   bool prefill_pending() const { return pf_run_ != nullptr; }
   void prefill_abort();
@@ -1094,6 +1120,11 @@ class Model {
   void dec_feature(int c, int rows, int feature);  // a drafter feature (dflash_feature) into the step's features
   void dec_final_mix(int rows);                    // the final mixer; every card ends with every row
   struct PfRun;  // a prefill call between its parts (prefill.cpp)
+  struct Pipe;   // the pipelined prefill's stages (pipeline.cpp)
+  std::shared_ptr<Pipe> pipe_;
+  void pipe_init();
+  void stage_begin();  // on a stage's model: an empty sequence on its slot
+  void pipe_hand_over(int stage, int slot, int64_t from, int64_t n, int gdn_parity);  // a stage's KV [from, n) and state onto the decode cards' slot
   void pf_start(const int32_t *tokens, int m, int row_base, const std::function<void(int, int)> &on_rows, int32_t next_after);
   void pf_layers(int count);  // the next `count` layers of the pending call
   // pf_layers of a short call, each card's launches of every layer on its own host thread (prefill.cpp, "short calls by card")
@@ -1506,6 +1537,7 @@ class Model {
     uint64_t path = 0;                 // the last commit's tree path word (rows.hpp kSegPath; 0 = a chain): the GDN replays it
     bool pf_committed = false;        // the last call on the slot was a prefill call (a snapshot may follow)
     bool broken = false;              // a prefill call of the slot was aborted (no live resume)
+    uint64_t bulk = 0;                // the pipelined read its rows came from (Pipe::read; 0: none)
   };
   std::vector<Seq> seqs_;
   int slot_ = 0;

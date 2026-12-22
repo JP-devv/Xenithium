@@ -233,6 +233,16 @@ class StepModel {
   virtual void prefill_begin(int slot, const int32_t *tokens, int n, int32_t next) { (void)slot, (void)tokens, (void)n, (void)next; }
   virtual bool prefill_advance(int layers) { (void)layers; return true; }
   virtual void prefill_abort() {}
+  // A long cold prompt's first rows in one read of the model's own (qwen38's pipelined prefill), while nothing decodes:
+  // the position up to which it reads the slot's prompt tokens[0, n) from where the slot is (0: not at all; past the start
+  // only to go on with its own read that `stop` ended), and the read up to `end`. `stop` is asked between chunks: true
+  // ends the read early. Returns where it ended; the slot is then as after a prefill call that ended there, and the
+  // engine reads the rest with this or with ordinary calls.
+  virtual int64_t prefill_bulk_end(int slot, const int32_t *tokens, int64_t n) { (void)slot, (void)tokens, (void)n; return 0; }
+  virtual int64_t prefill_bulk(int slot, const int32_t *tokens, int64_t end, const std::function<bool()> &stop) {
+    (void)slot, (void)tokens, (void)stop;
+    return end;
+  }
   // Work a prompt's inputs need before its prefill calls can use them (the images its tokens name, encoded). The
   // engine asks once per request, over the rest of its prompt, before its next call:
   //   prefill_inputs_begin: whether such work is left (true: the model holds it pending, nothing ran yet);
@@ -715,6 +725,8 @@ class BatchEngine final : public Engine {
   void pc_snapshot(int slot, int64_t pos, bool mark, bool inside = false);  // inside: the call's capture (snap_take)
   bool pc_inside(const Req &r) const;  // r's cut goes inside a call (StepModel:snap_inside)
   int pf_call_rows(const Req &r) const;  // the next prefill call's rows when nothing decodes
+  int64_t bulk_end(const Req &r) const;  // where the model's own read of r's prompt would end (StepModel::prefill_bulk; 0: none)
+  Req *bulk_next(size_t best) const;     // the request that read runs for next, when active_[best] is up (null: none)
   int64_t pc_head(const Req &r) const;  // where r's prefill is cut for the shared head's snapshot (-1: nowhere)
   int64_t pc_cut(const Req &r) const;  // where r's prefill is cut for the next turn's snapshot (-1: nowhere)
   struct PcCand {  // a cached state a prompt can continue from

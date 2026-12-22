@@ -155,6 +155,9 @@ ModelOptions model_options_at(const serve::Options &o, const model::ModelConfig 
   mo.ple_ram = o.ple_ram;
   mo.ple_read_ahead = o.ple_read_ahead && !o.ple_ram;  // (in RAM: nothing to read ahead)
   mo.prefill_chunk = o.prefill_chunk > 0 ? o.prefill_chunk : 4096;
+  mo.prefill_pipeline = util::env_flag("XEN_PREFILL_PIPELINE");
+  mo.prefill_pipeline_from = util::env_int_or("XEN_PREFILL_PIPELINE_FROM", mo.prefill_pipeline_from);
+  mo.prefill_pipeline_context = util::env_int_or("XEN_PREFILL_PIPELINE_CONTEXT", static_cast<int>(mo.prefill_pipeline_context));
   // The routed experts' columns per card, resolved once for the load and its plan (expert_spans_of): every shape, blob
   // layout and size below reads this table.
   mo.expert_spans = spans;
@@ -325,6 +328,7 @@ memory::Demand demand_at(const serve::Options &o, const model::ModelConfig &cfg,
   }
   if (mo.prefill_dense_onednn > 0)  // the oneDNN route's repack slots at the largest int8 matrix (the PLE kv)
     runtime_gib += static_cast<double>(kernels::onednn_dense_scratch_bytes(static_cast<size_t>(c.hc + 1) * c.hidden * c.ple_dim)) / G;
+  runtime_gib += prefill_stage_gib(ck, *arch, c, mo, cards);  // a second copy of a run of layers (0 without XEN_PREFILL_PIPELINE)
   if (!mo.steering.empty()) {  // the steering bundle's directions on the card, fp16 (steer.cpp)
     size_t values = 0;
     for (const auto &[name, t] : model::Ocast::load(mo.steering).tensors) values += t.data.size();
@@ -561,6 +565,7 @@ class Backend final : public serve::Backend {
     Model &m = *model_;
     if (m.centres_v()) calibrate_v_means(tok);  // before any request and any graph (Model::calibrate_v_means)
     if (!warmup) return;
+    m.prefill_bulk_warm_up(serve::calibration_tokens(tok));  // (nothing without the pipelined prefill)
     const int g0 = m.graphs_recorded(), d0 = m.mtp_graphs_recorded();
     m.set_learning(false);  // synthetic warm-up traffic does not enter the recorded ranking
     const double ms = be.warm_up(serve::warm_plan(tok, adapter_->prefill_chunk(), adapter_->capacity(), be.model().prompt_logprobs, m.slots()));

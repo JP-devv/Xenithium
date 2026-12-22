@@ -237,6 +237,23 @@ DensePlan dense_plan_of(const model::Checkpoint &ck, const model::Arch &arch, co
       sp.w4_mse = opt.w4_mse;
       ++out.w4_overrides;
     }
+  if (opt.stage_layers > 0) {  // a prefill stage: its own layers under their numbers here, and the small final mixer
+    std::vector<model::DenseSpec> mine;
+    const std::string at = std::string(kPrefix) + "layers.";
+    for (auto &sp : plan) {
+      if (!sp.name.starts_with(at)) {
+        if (sp.name.find("hyper_connection_mixer.") != std::string::npos) mine.push_back(sp);
+        continue;
+      }
+      const std::string held = sp.key.empty() ? sp.name : sp.key;
+      const size_t dot = held.find('.', at.size());
+      const int l = std::stoi(held.substr(at.size(), dot - at.size())) - opt.stage_first;
+      if (l < 0 || l >= opt.stage_layers) continue;
+      sp.key = at + std::to_string(l) + held.substr(dot);
+      mine.push_back(sp);
+    }
+    plan = std::move(mine);
+  }
   if (opt.head_rescore > 0) {  // the int4 RTN copy of the lm_head beside the int8 rows (Head::kHeadW4Key)
     std::vector<model::DenseSpec> extra;
     for (const auto &sp : plan)
@@ -277,6 +294,11 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   const auto mc = model::ModelConfig::load(dir);
   const auto arch = model::open_arch(mc);
   cfg_ = Config::parse(mc);
+  if (opt.stage_layers > 0) {  // a prefill stage: this many of the checkpoint's layers, numbered from 0
+    if (nc_ != 1 || opt.stage_first < 0 || opt.stage_first + opt.stage_layers > cfg_.layers || !opt.stage_embed)
+      throw std::invalid_argument("qwen38 model: a prefill stage is a run of the model's layers on one card");
+    cfg_ = stage_config(std::move(cfg_), opt.stage_first, opt.stage_layers);
+  }
   if (const auto why = experts_option_conflict(cfg_, opt)) throw std::invalid_argument("qwen38 model: " + *why);
   if (nc_ == 5) {  // what the five-card layout does not run (attention on four cards, experts on five)
     const char *no = !opt.steering.empty()                      ? "steering"
@@ -355,7 +377,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   dense_->load(ck_, plan, opt.threads);
   ls_.dense_s = dense_->stats().total_s;
   vram_trace("dense");
-  head_ = std::make_unique<Head>(fab, *dense_, cfg_, buf_rows(), opt.head_rescore);
+  head_ = std::make_unique<Head>(fab, *dense_, cfg_, buf_rows(), opt.head_rescore, opt.stage_embed);
   vram_trace("head");
   cands_ = std::make_unique<HeadCands>(fab, head_->vocab_per_card(), buf_rows());  // before any VRAM fit
   hs_ = HcSet::from(*dense_, cfg_, nc_);
@@ -371,11 +393,13 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     throw std::invalid_argument("qwen38 model: the xmx prefill attention runs the MTP layer's rows too: mtp_kv must be int8 or int8-v4, as the target's KV");
   qsa_ord_.assign(static_cast<size_t>(cfg_.layers), -1);
   for (size_t i = 0; i < qs_.layers.size(); ++i) qsa_ord_[static_cast<size_t>(qs_.layers[i])] = static_cast<int>(i);
-  ps_ = PleSet::from(*dense_, cfg_, nc_);
+  if (opt.stage_layers == 0 || cfg_.ple_layer >= 0) ps_ = PleSet::from(*dense_, cfg_, nc_);
+  else ps_.shape = ple_shape(cfg_);  // a prefill stage past the PLE layer
   if (head_->lora_ld() < hs_.down_ld) throw std::runtime_error("qwen38 model: head lora buffer narrower than a layer mixer's down output");
   const PleTableOptions ple_opt{.threads = opt.ple_threads, .read_ahead = opt.ple_read_ahead && !opt.ple_ram, .ram = opt.ple_ram};
-  if (opt.ple_dir.empty()) ple_tab_ = std::make_unique<PleTable>(ck_, cfg_, ple_opt);
-  else ple_tab_ = std::make_unique<PleTable>(model::Checkpoint::open(opt.ple_dir, false), cfg_, ple_opt);
+  if (opt.stage_layers == 0)  // (a prefill stage has none: the model it belongs to reads its rows, prefill_bulk)
+    ple_tab_ = opt.ple_dir.empty() ? std::make_unique<PleTable>(ck_, cfg_, ple_opt)
+                                   : std::make_unique<PleTable>(model::Checkpoint::open(opt.ple_dir, false), cfg_, ple_opt);
   ple_pinned_ = static_cast<uint16_t *>(fab.alloc_host(static_cast<size_t>(Head::kRows) * ps_.shape.emb * 2));
   ple_words_ = static_cast<uint32_t *>(fab.alloc_host(4096));
   std::memset(ple_words_, 0, 4096);
@@ -914,6 +938,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   }
 
   vram_trace("drafters");
+  pipe_init();  // the pipelined prefill's stages (pipeline.cpp), before the KV pool takes the rest
+  vram_trace("prefill stages");
   // ---- the KV pool's pages: after everything but the routed experts, so an auto pool (kv_pool_fill) takes the VRAM
   // every expert leaves ----
   // Blobs per card: EP = the card's experts; TP = its span of every expert (the card's stride each).
@@ -1178,6 +1204,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
 
 Model::~Model() {
   for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
+  pipe_.reset();
   if (xpl_) {
     for (int c = 0; c < nc_; ++c) fab_.copy(static_cast<size_t>(c)).wait();
     std::fprintf(stderr, "qwen38: expert exchange: %lld experts moved in %lld rounds (%lld put off), %.1f ms of host time\n",
@@ -1256,7 +1283,7 @@ void Model::begin_sequence() {
     q.wait();
   }
   sq = Seq{};
-  sq.ple_ctx.reset(ple_tab_->layout());
+  if (ple_tab_) sq.ple_ctx.reset(ple_tab_->layout());
   if (dflash_) dflash_->settle(slot_, 0);  // a fresh sequence drops the slot's deferred drafter rows
   kvp_.release(slot_);  // a fresh sequence holds no pages of a shared pool (the fixed layout keeps its own)
 }

@@ -25,6 +25,9 @@ class Fabric {
   // profiling: the compute queues record event timestamps (probes and tests read them). Servers pass false unless a
   // profile is requested: every submit to a profiling queue costs extra host time.
   Fabric(const l0::Loader &loader, std::vector<size_t> ranks, bool profiling = true);
+  // Card r of `parent` as a one-card fabric: the same native context, SYCL context and compute queue, so either one's
+  // memory and events serve the other's launches. The parent outlives it.
+  Fabric(Fabric &parent, size_t r);
   ~Fabric();
   // Waits, at most `limit`, for what the compute and copy queues of every live Fabric still run; true if they all
   // finished. For a process about to exit without unwinding (the server ends an uncaught load error with _Exit): a

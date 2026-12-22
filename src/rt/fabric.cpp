@@ -27,6 +27,20 @@ Live &live() {
 }
 }  // namespace
 
+Fabric::Fabric(Fabric &parent, size_t r) : ranks_{parent.ranks_.at(r)}, profiling_(parent.profiling_) {
+  devs_.push_back(parent.devs_[r]);
+  sdevs_.push_back(parent.sdevs_[r]);
+  sctx_ = std::make_unique<sycl::context>(parent.cctx_[r]);
+  ctx_ = l0::Context::borrow(sycl::get_native<sycl::backend::ext_oneapi_level_zero>(*sctx_));
+  cctx_.push_back(*sctx_);
+  compute_.push_back(parent.compute_[r]);
+  const l0::QueueFamily fam = l0::query_queue_families(devs_[0]);
+  copy_.emplace_back(ctx_.handle(), devs_[0], static_cast<uint32_t>(fam.copy), "copy");
+  Live &l = live();
+  const std::lock_guard lk(l.mu);
+  l.all.push_back(this);
+}
+
 Fabric::~Fabric() {
   Live &l = live();
   const std::lock_guard lk(l.mu);

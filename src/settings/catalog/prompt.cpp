@@ -248,6 +248,24 @@ constexpr Setting kEntries[] = {
          "\n"
          "Gives: + short prompt speed.\n"
          "Output: identical."},
+    {.key = "XEN_PREFILL_PIPELINE", .label = "Long prompts layer by layer over the cards", .group = Group::prompt, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .moves_memory = true,
+     .brief = "qwen38 on four and five cards: a long prompt that nothing is cached of is read layer by layer over the cards (each card runs its own "
+         "whole layers, chunk after chunk) instead of every card working on every layer. Runs while no other request is generating. Off when empty.\n"
+         "\n"
+         "Gives: + reading speed of long new prompts.\n"
+         "Takes: - KV pool: every card holds its layers' weights and experts a second time; - a longer start.\n"
+         "Needs: XEN_KV_SPLIT=tokens, no MTP drafter, room for the second copy (Qwen4-35B-A3B: yes; Qwen3.8-Flash-Next: no).\n"
+         "Output: the same answers, other last bits (one card's sums instead of the cards' exchange)."},
+    {.key = "XEN_PREFILL_PIPELINE_FROM", .label = "... from prompt tokens", .group = Group::prompt, .kind = Kind::integer, .bounds = {.lo = 4224, .empty_ok = true},
+     .unit = "tokens", .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .brief = "qwen38 with XEN_PREFILL_PIPELINE: the shortest new prompt read that way. Empty: 8,192."},
+    {.key = "XEN_PREFILL_PIPELINE_CONTEXT", .label = "... up to prompt tokens", .group = Group::prompt, .kind = Kind::integer, .bounds = {.lo = 16384, .hi = 1048576, .empty_ok = true},
+     .unit = "tokens", .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true, .moves_memory = true,
+     .brief = "qwen38 with XEN_PREFILL_PIPELINE: how much of one prompt is read that way; what is past it is read as without it. Empty: 262,144.\n"
+         "\n"
+         "Gives (higher): + reading speed of the longest prompts.\n"
+         "Takes: - KV pool: every card holds the KV of its own layers for one such prompt (Qwen4-35B-A3B: 0.4 GiB a card per 262,144 tokens)."},
     {.key = "XEN_PF_BY_CARD", .label = "Short prompt calls launched card by card", .group = Group::prompt, .kind = Kind::toggle, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
      .default_text = "1",

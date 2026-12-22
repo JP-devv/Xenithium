@@ -1678,6 +1678,27 @@ bool BatchEngine::pc_inside(const Req &r) const {
   return cfg_.prefix_inside && m_.snap_inside() && !(r.params.prompt_logprobs >= 0 && !r.resumed);
 }
 
+// The model's own read ends far enough before the first position a snapshot is wanted at (the request's cut, a waiting
+// request's, the shared head's), as before the prompt's end.
+int64_t BatchEngine::bulk_end(const Req &r) const {
+  if (r.params.prompt_logprobs >= 0 && !r.resumed) return 0;  // its rows' logprobs come with ordinary calls
+  int64_t end = static_cast<int64_t>(r.prompt.size());
+  for (const int64_t cut : {pc_cut(r), r.share_cut, pc_head(r)})
+    if (cut > 0) end = std::min(end, cut);
+  return m_.prefill_bulk_end(r.slot, r.prompt.data(), end);
+}
+
+// The request whose prompt the model reads its own way next, when that is what active_[best] would get. One such read
+// that a new request stopped goes on before another begins: the model holds one read's state.
+BatchEngine::Req *BatchEngine::bulk_next(size_t best) const {
+  auto takes = [this](const Req &r) { return bulk_end(r) > static_cast<int64_t>(r.prefilled); };
+  if (best >= active_.size() || !takes(*active_[best])) return nullptr;
+  if (active_[best]->prefilled == 0)
+    for (const auto &r : active_)
+      if (r->prefilled > 0 && r->prefilled < r->prompt.size() && takes(*r)) return r.get();
+  return active_[best].get();
+}
+
 int BatchEngine::pf_call_rows(const Req &r) const {
   const int64_t p = static_cast<int64_t>(r.prefilled), TN = static_cast<int64_t>(r.prompt.size());
   const int64_t ch = std::max(1, m_.prefill_chunk()), al = std::max(1, m_.snap_align());
@@ -2636,6 +2657,28 @@ void BatchEngine::loop() {
         }
       } else if (best < active_.size() && inputs_wait(*active_[best], inputs_budget_ms)) {
         // its prompt's input work began in parts: the call starts once it is done
+      } else if (Req *const bulk = decoding ? nullptr : bulk_next(best)) {
+        // the first rows of a long cold prompt in the model's own read (StepModel::prefill_bulk); its rest below, call by
+        // call. A new request, a cancel or the stop ends it between two chunks, as they come between two calls below
+        Req &r = *bulk;
+        const auto t0 = clock::now();
+        const int64_t at = m_.prefill_bulk(r.slot, r.prompt.data(), bulk_end(r), [this] {
+          const std::lock_guard<std::mutex> lk(mu_);
+          return stop_ || !submits_.empty() || !cancels_.empty();
+        });
+        const int64_t n = at - static_cast<int64_t>(r.prefilled);
+        r.prefilled = static_cast<size_t>(at);
+        r.pos = at;
+        // the read's end is a snapshot as an ordinary call's end is: another question about the same document goes on there
+        if (pc_on_ && at >= cfg_.prefix_min_tokens && at % std::max(1, m_.snap_align()) == 0) pc_snapshot(r.slot, at, false);
+        computed_add += static_cast<uint64_t>(n);
+        if (const size_t hi = std::min(r.prefilled, r.prompt_len); hi > r.prompt_counted) {
+          prompt_add += static_cast<uint64_t>(hi - r.prompt_counted);
+          r.prompt_counted = hi;
+        }
+        log_prefill_tokens_ += static_cast<uint64_t>(n);
+        log_prefill_s_ += dsec(clock::now() - t0).count();
+        ++log_prefill_calls_;
       } else if (best < active_.size()) {
         const size_t i = best;
         Req &r = *active_[i];

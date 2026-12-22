@@ -68,11 +68,11 @@ void ExpertStore::start_reads(const model::Checkpoint &ck, const model::BulkOpti
   const bool fp8 = fp8_;
   reader_->seq = std::make_unique<model::SeqReader>(
       layers_, ahead,
-      [&ck, ropt, E, fp8](int l) {
+      [&ck, ropt, E, fp8, l0 = cfg_.layer0](int l) {
         std::vector<const model::TensorInfo *> ts;
         ts.reserve(static_cast<size_t>(E) * 9);
         for (int e = 0; e < E; ++e)
-          for (const auto *t : fp8 ? expert_tensors_fp8(ck, layer_experts_prefix(l), e) : expert_tensors(ck, l, e)) ts.push_back(t);
+          for (const auto *t : fp8 ? expert_tensors_fp8(ck, layer_experts_prefix(l0 + l), e) : expert_tensors(ck, l0 + l, e)) ts.push_back(t);
         return model::bulk_read(ck, ts, ropt);
       },
       std::function<void()>{}, std::move(gate));
@@ -266,14 +266,14 @@ void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &op
         if (!tp_) {
           const int c = owner(e);
           uint8_t *dst = dst_of(c);
-          pack_expert(lay_, ck, buf, l, e, dst);
+          pack_expert(lay_, ck, buf, cfg_.layer0 + l, e, dst);
           if (opt.hash) hash_[k] = blob_hash(dst, stride(c));
           return;
         }
         if (fp8_) {  // FP8: each card's blob straight from the checkpoint tensors
           for (int c = 0; c < cards_; ++c) {
             uint8_t *dst = dst_of(c);
-            pack_expert_fp8(fp8_lay_[static_cast<size_t>(c)], ck, buf, layer_experts_prefix(l), e, dst);
+            pack_expert_fp8(fp8_lay_[static_cast<size_t>(c)], ck, buf, layer_experts_prefix(cfg_.layer0 + l), e, dst);
             if (opt.hash) hash_[k * cards_ + c] = blob_hash(dst, stride(c));
           }
           return;
@@ -284,7 +284,7 @@ void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &op
         // blob only past the split's content (moe_split_tp writes every byte before it).
         thread_local std::vector<uint8_t> full;
         if (full.size() != lay_.stride) full.assign(lay_.stride, 0);
-        pack_expert(lay_, ck, buf, l, e, full.data());
+        pack_expert(lay_, ck, buf, cfg_.layer0 + l, e, full.data());
         const auto fl = moe_blob_layout(lay_);
         for (int c = 0; c < cards_; ++c) {
           uint8_t *dst = dst_of(c);

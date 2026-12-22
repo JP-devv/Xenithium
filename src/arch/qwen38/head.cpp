@@ -52,7 +52,7 @@ size_t Head::Bytes::card_bytes() const {
   return sum;
 }
 
-Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, int buf_rows, int rescore)
+Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, int buf_rows, int rescore, const void *stage_embed)
     : fab_(fab), buf_rows_(buf_rows), rescore_(rescore) {
   if (rescore < 0 || rescore > kernels::kHeadTilesMax) throw std::invalid_argument("qwen38 head: rescore 0.." + std::to_string(kernels::kHeadTilesMax) + " tiles");
   if (buf_rows < 1 || buf_rows > kRows) throw std::invalid_argument("qwen38 head: buffers of 1.." + std::to_string(kRows) + " rows, got " + std::to_string(buf_rows));
@@ -68,14 +68,20 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, int bu
   ev_.resize(static_cast<size_t>(C));
   for (int c = 0; c < C; ++c) {
     auto get = [&](const std::string &n) -> const load::DeviceTensor & { return dense.at(c, n); };
-    embed_.push_back(reinterpret_cast<const bf16 *>(get(kP + "embed_tokens.weight").ptr));
+    embed_.push_back(static_cast<const bf16 *>(stage_embed ? stage_embed : get(kP + "embed_tokens.weight").ptr));
     kernels::HcWeights m;
     m.norm = reinterpret_cast<const bf16 *>(get(kP + "hyper_connection_mixer.hc_norm.weight").ptr);
     // the final mixer streams past L2 at 1-8 rows (read once a step); lm_head loads through L2: past it, it read slower
     m.down = kernels::streamed(get(kP + "hyper_connection_mixer.input_mix_weight_down.weight").dense());
     m.up = kernels::streamed(get(kP + "hyper_connection_mixer.input_mix_weight_up.weight").dense());
     mix_.push_back(m);
-    lm_.push_back(get("lm_head.weight").dense());
+    if (stage_embed) {  // a prefill stage computes no logits
+      kernels::DenseWeights none;
+      none.n = vpc_, none.k = cfg.hidden;
+      lm_.push_back(none);
+    } else {
+      lm_.push_back(get("lm_head.weight").dense());
+    }
     if (lm_.back().n != vpc_ || m.down.n != R || m.up.n != W) throw std::runtime_error("qwen38 head: unexpected weight shapes");
     if (rescore_) {
       lm4_.push_back(lm_mat(get(kHeadW4Key)));

@@ -54,7 +54,7 @@ class Head {
   // The tiles --lm-head int4-rescore rescores per row (Qwen4-35B-A3B: greedy picks byte-identical to the int8 head at 16
   // and 32; 16 is the faster).
   static constexpr int kRescoreTiles = 16;
-  Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, int buf_rows = kRows, int rescore = 0);
+  Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, int buf_rows = kRows, int rescore = 0, const void *stage_embed = nullptr);  // stage_embed: ModelOptions::stage_embed
   Head(const Head &) = delete;
   Head &operator=(const Head &) = delete;
   ~Head();

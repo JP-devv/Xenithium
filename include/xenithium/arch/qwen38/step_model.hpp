@@ -66,6 +66,14 @@ class StepModelAdapter final : public core::StepModel {
   bool prefill_long_parts() const override { return m_.cards() >= 4; }
   void prefill_begin(int slot, const int32_t *tokens, int n, int32_t next) override;
   bool prefill_advance(int layers) override { return m_.prefill_advance(layers); }
+  int64_t prefill_bulk_end(int slot, const int32_t *tokens, int64_t n) override {
+    m_.use_slot(slot);
+    return m_.prefill_bulk_end(tokens, n);
+  }
+  int64_t prefill_bulk(int slot, const int32_t *tokens, int64_t end, const std::function<bool()> &stop) override {
+    m_.use_slot(slot);
+    return m_.prefill_bulk(tokens, end, stop);
+  }
   void prefill_abort() override { m_.prefill_abort(); }
   // a prompt's images encoded ahead of its calls (the model's image store), in parts while others decode
   bool prefill_inputs_begin(int slot, const int32_t *tokens, int n) override;

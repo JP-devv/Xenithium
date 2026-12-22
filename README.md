@@ -134,7 +134,7 @@ The 4- and 2-card rows predate the integer-XMX prompt attention, now the default
 | **4 Cards** | `DFlash 2` | 64 | **558** | 498 / 1,143 / 1,441 / **1,950** | 20,694 / 21,532 / 21,637 | 394 / 361 | 0.4 | 97% |
 | **2 Cards** | `DFlash 2` | 16 | **446** | 373 / 835 / 993 / **1,254** | 13,241 / 14,023 / 13,604 | 316 / 305 | 0.6 | 97% |
 
-The 5- and 4-card rows ran the shipped presets on B70s at 275 W caps: one request up to 1,048,576 tokens, KV pools of 7,542,912 and 7,134,336 tokens, 2,586 and 2,507 tok/s in total at 64 streams ([settings and measurements](docs/qwen4-35b-a3b/four-and-five-cards.md)).
+The 5- and 4-card rows ran the shipped presets on B70s at 275 W caps: one request up to 1,048,576 tokens, KV pools of 7,542,912 and 7,134,336 tokens, 2,586 and 2,507 tok/s in total at 64 streams. With `XEN_PREFILL_PIPELINE=1` and `XEN_PREFILL_CHUNK=4096` a 128K prompt reads at 37,952 and 31,539 tok/s, for smaller KV pools (6,123,328 and 5,387,648 tokens) ([settings and measurements](docs/qwen4-35b-a3b/four-and-five-cards.md)).
 
 The 2-card row: the W4A16 AutoRound checkpoint with every expert in VRAM, a 524,288-token context on a 4,161,472-token KV pool, the DFlash 2 drafter reading the attention's input, 32-row steps, prompt rows split between the cards, and the integer-XMX prompt attention (`XEN_QSA_PREFILL=xmx`, now the default; a numerics change). The shipped two-card preset sets the same drafter, step and prompt settings, with 262,144 tokens per request on a 655,360-token pool.
 

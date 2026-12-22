@@ -15,6 +15,7 @@
 // bit-identical, each card's attn == the one-card attn of its heads, same selection. Draft-tree steps
 // == chain steps of their paths, and qsa_kv_move (test_trees).
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -27,6 +28,7 @@
 
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/kernels/rows.hpp"
+#include "xenithium/kernels/attention/kv_stage.hpp"
 #include "xenithium/kernels/attention/qsa.hpp"
 #include "xenithium/kernels/attention/qsa_score_form.hpp"
 #include "xenithium/rt/card.hpp"
@@ -2082,6 +2084,83 @@ void test_every(xenithium::Fabric &f, const Model &m, k::QsaKv kv, const char *t
   free_card(f, e);
 }
 
+// The KV hand-over of the pipelined prefill (kv_stage.hpp): random bytes in a whole layout's pages, gathered for each of
+// four cards and scattered onto shuffled pages of slot 1. Every stored row (kv head, token) of every part and every page's
+// index keys must arrive at the card that holds them, and nothing else be written. One card runs it all.
+void test_kv_stage(xenithium::Fabric &f, k::QsaKv kv, int q_heads) {
+  sycl::queue &q = f.compute(0);
+  constexpr int kPages = 9, kPool = 24, kFrom = 2, kMoved = 6;
+  const k::QsaShape whole{.hidden = 2048, .q_heads = q_heads, .kv_heads = 2, .kv = kv};
+  std::mt19937 rng(77);
+  struct Part {
+    const char *name;
+    size_t row;    // bytes of one (kv head, token) row
+    size_t whole;  // bytes of a page on the whole layout
+  };
+  const size_t kc_page = k::qsa_page_kc_elems() * 2;
+  const std::array<Part, 4> parts{{{"K", static_cast<size_t>(k::kQsaDim) * static_cast<size_t>(whole.kv_elem()), k::qsa_page_kv_bytes(whole)},
+                                   {"V", static_cast<size_t>(whole.v_row_bytes()), k::qsa_page_v_bytes(whole)},
+                                   {"K scales", 4, k::qsa_page_scale_floats(whole) * 4},
+                                   {"V scales", static_cast<size_t>(whole.v_scale_bytes()), k::qsa_page_vscale_floats(whole) * 4}}};
+  auto pool = [&](const std::array<Part, 4> &pt, size_t div, int pages, bool random) {  // the five arrays, shared
+    std::array<uint8_t *, 5> a{};
+    for (size_t i = 0; i < 5; ++i) {
+      const size_t n = (i < 4 ? pt[i].whole / div : kc_page) * static_cast<size_t>(pages);
+      a[i] = sycl::malloc_shared<uint8_t>(n, q);
+      for (size_t j = 0; j < n; ++j) a[i][j] = random ? static_cast<uint8_t>(rng()) : uint8_t{0xAB};
+    }
+    return a;
+  };
+  auto cache = [](const std::array<uint8_t *, 5> &a) {
+    k::QsaCache c;
+    c.k = a[0], c.v = a[1], c.ks = reinterpret_cast<float *>(a[2]), c.vs = reinterpret_cast<float *>(a[3]), c.kc = reinterpret_cast<k::qsa_bf16 *>(a[4]);
+    return c;
+  };
+  const auto src = pool(parts, 1, kPages, true);
+  const k::QsaCache from = cache(src);
+  auto *table = sycl::malloc_shared<int32_t>(2 * kPages, q);
+  size_t bad = 0, stray = 0;
+  for (int card = 0; card < 4; ++card) {
+    k::QsaShape to = whole;
+    to.cards = 4, to.card = card, to.split = k::QsaKvSplit::tokens;
+    const auto dst = pool(parts, 4, kPool, false);
+    std::vector<int32_t> phys(kPool);
+    std::iota(phys.begin(), phys.end(), 0);
+    std::shuffle(phys.begin(), phys.end(), rng);
+    std::copy_n(phys.begin(), 2 * kPages, table);
+    k::QsaCache cc = cache(dst);
+    cc.pages = table, cc.slot_pages = kPages, cc.max_tokens = kPages * k::kQsaPage;
+    auto *buf = sycl::malloc_device<uint8_t>(k::kv_stage_bytes(to, kMoved), q);
+    k::kv_stage_gather(q, whole, from, to, kFrom, kMoved, buf).wait_and_throw();
+    k::kv_stage_scatter(q, to, cc, 1, kFrom, kMoved, buf).wait_and_throw();
+    std::vector<int> logical(kPool, -1);  // the source page each physical page now holds
+    for (int p = kFrom; p < kFrom + kMoved; ++p) logical[static_cast<size_t>(table[kPages + p])] = p;
+    const size_t rows = static_cast<size_t>(to.page_tokens());
+    for (size_t g = 0; g < static_cast<size_t>(kPool); ++g) {
+      const int lp = logical[g];
+      for (size_t i = 0; i < 4; ++i)
+        for (size_t j = 0; j < rows; ++j) {
+          const uint8_t *d = dst[i] + (g * rows + j) * parts[i].row;
+          const size_t at = lp < 0 ? 0 : (static_cast<size_t>(lp) * 2 + static_cast<size_t>(to.kv0())) * 64 + 2 * j + static_cast<size_t>(to.kv_side());
+          for (size_t b = 0; b < parts[i].row; ++b) {
+            if (lp < 0) stray += d[b] != 0xAB;
+            else bad += d[b] != src[i][at * parts[i].row + b];
+          }
+        }
+      for (size_t b = 0; b < kc_page; ++b) {
+        if (lp < 0) stray += dst[4][g * kc_page + b] != 0xAB;
+        else bad += dst[4][g * kc_page + b] != src[4][static_cast<size_t>(lp) * kc_page + b];
+      }
+    }
+    sycl::free(buf, q);
+    for (uint8_t *p : dst) sycl::free(p, q);
+  }
+  for (uint8_t *p : src) sycl::free(p, q);
+  sycl::free(table, q);
+  expect(bad == 0 && stray == 0, std::string("KV hand-over, whole layout to four cards by tokens, ") + kv_name(kv) + ", " + std::to_string(q_heads) + " q heads: " +
+                                     std::to_string(bad) + " wrong bytes, " + std::to_string(stray) + " bytes written elsewhere");
+}
+
 // XEN_TEST_QSA_ONLY=a,b,...: run only these sections (default: all of them)
 bool section(const char *name) {
   const char *e = std::getenv("XEN_TEST_QSA_ONLY");
@@ -2279,6 +2358,9 @@ int main() {
       for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_decode(f, m6, kv, "group 6 (h 2560, 12 q / 2 kv heads)");
       for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_rows(f, im6, kv, 2000, 300, "group 6, integer data,");
     }
+    if (section("kv-stage"))
+      for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4})
+        for (const int heads : {16, 24}) test_kv_stage(f, kv, heads);
     // Qwen4-35B-A3B's group: 16 q / 2 kv heads = 8 q heads per kv head, one 8-row DPAS call (one card: 2 kv heads x 8; two
     // cards: one kv head and its 8 q heads each)
     // (sections g8, g8-trees, g8-rows, g8-cards)

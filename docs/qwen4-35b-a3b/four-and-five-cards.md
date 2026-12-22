@@ -38,6 +38,42 @@ with the first card empty the pools would be about 5% larger.
 - Read differences under about 5% between two runs as equal: the sampled single-stream mix moved between 543 and 564
   tok/s on one four-card build.
 
+## Long prompts layer by layer (`XEN_PREFILL_PIPELINE=1`)
+
+Off in the presets. With it every card also holds a run of whole layers (ten on four cards, eight on five), and a long
+prompt that nothing is cached of goes through the cards in chunks of 1,024 tokens: only the residual streams cross, once
+per chunk and card, instead of every module's sums. Each card then hands its KV and states to the cards that decode, and
+ordinary calls read the prompt's last 2,176 tokens or more. Set `XEN_PREFILL_CHUNK=4096` with it: while nothing decodes,
+ordinary calls then read only short prompts and tails, and the smaller chunk gives 0.5M tokens back to the KV pool.
+
+Standard suite with the presets and these two settings, one run each:
+
+| | four cards | with it | five cards | with it |
+|---|---|---|---|---|
+| Prompt of 8K tokens (7,730 counted), tok/s | 20,694 | 19,791 | 23,304 | 21,281 |
+| Prompt of 32K tokens | 21,532 | 28,680 | 23,235 | 33,359 |
+| Prompt of 64K tokens | 21,703 | 31,091 | 23,119 | 36,728 |
+| Prompt of 128K tokens | 21,637 | 31,539 | 23,179 | 37,952 |
+| First token of a 128K prompt, s | 5.7 | 3.9 | 5.3 | 3.3 |
+| Single stream, benchmark mix, tok/s | 558 | 552 | 595 | 594 |
+| Total at 64 streams | 2,507 | 2,528 | 2,586 | 2,568 |
+| KV pool, tokens | 7,134,336 | 5,387,648 | 7,542,912 | 6,123,328 |
+
+- It reads while no other request is generating; beside a decode, prompts are read as without it. A new request or a
+  cancel ends the read within about 0.1 to 0.2 s, and it goes on afterwards from where it stopped.
+- The prefix cache gets a snapshot where the read ends and at the prompt's cut, so another question about the same
+  document continues from there. Ordinary calls also leave some in the middle: a prompt edited far before its end is
+  read again from its start here, and from the last snapshot before the edit there.
+- `XEN_PREFILL_PIPELINE_FROM` (8,192 tokens): shorter prompts are as fast in one or two ordinary calls.
+- `XEN_PREFILL_PIPELINE_CONTEXT` (262,144 tokens): how much of one prompt goes this way. The rest is read as without it.
+  With 1048576 on five cards a 498,934-token prompt's first token comes after 15.4 s (24.2 s without the pipeline) and a
+  1,006,490-token one's after 40.7 s (60.9 s); the KV pool is then 5,587,456 tokens.
+- The answers are other last bits, as between two card counts. Over 16 texts of 15K to 211K tokens the top tokens'
+  logprobs differ from the ordinary path's by 0.25 on average on five cards and 0.24 on four; four cards differ from
+  five by 0.24. Every stated fact was found, `scripts/server-checks.py all` passes, and the quality score is the same.
+- It needs the KV split by tokens and no MTP drafter, and room for the second copy of the weights (about 5 GiB a card
+  here). Qwen3.8-Flash-Next has no such room; the server then says so and starts without it.
+
 ## Choices
 
 - **Slots and the prefix cache.** A snapshot of this model is 87.5 MiB of host memory, so `XEN_PREFIX_CACHE_GIB=8` holds

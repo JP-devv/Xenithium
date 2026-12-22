@@ -28,6 +28,7 @@ struct Config {
   double rms_eps = 0;
   bool tie_embeddings = false;
   std::vector<bool> full_attention;  // per layer: true = QSA (softmax), false = GDN (linear)
+  int layer0 = 0;  // a stage of the pipelined prefill (ModelOptions::stage_layers): the checkpoint's layer that is layer 0 here
   int full_interval = 0;
 
   // full attention (QSA): gated GQA + a block indexer
