@@ -66,7 +66,8 @@ constexpr Setting kEntries[] = {
          "`empty`  the model's (1: off)\n"
          "`1.05`  mild\n"
          "\n"
-         "Takes: - a little decode speed, as the presence penalty."},
+         "Takes: - decode speed: penalised requests leave the cards' token pick and sample from the whole vocabulary on the CPU, and with "
+         "a drafter fewer drafted tokens are accepted."},
     {.key = "XEN_CONSTRAINT_IN_PROMPT", .flag = "--constraint-in-prompt", .label = "Tell the model the output format", .group = Group::sampling,
      .kind = Kind::toggle, .bind = bind<&serve::Options::constraint_in_prompt>(), .value_hint = "0|1", .stub_reads = true,
      .brief = "Structured output (response_format, guided_json / regex / grammar / choice): one line naming the schema, pattern, grammar or "

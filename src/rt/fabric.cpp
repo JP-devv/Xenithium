@@ -28,13 +28,14 @@ Fabric::Fabric(const l0::Loader &loader, std::vector<size_t> ranks, bool profili
     rt::log_card(r, loader.info(r));
     infos.push_back(loader.info(r));
   }
-  const std::vector<rt::LaunchProfile> profiles = rt::resolve_launch_profiles(infos);
+  const rt::FabricProfile profile = rt::resolve_fabric(infos);
+  pair_rows_ = profile.pair_rows;
 
   for (size_t r : ranks_) {
     devs_.push_back(loader.device(r));
     sdevs_.push_back(find_sycl_device(loader.device(r)));
   }
-  for (size_t i = 0; i < sdevs_.size(); ++i) rt::install_launch_profile(sdevs_[i], profiles[i]);
+  for (size_t i = 0; i < sdevs_.size(); ++i) rt::install_launch_profile(sdevs_[i], profile.per_card[i]);
 
   // One SYCL context over all ranks (the only way a kernel may later touch a
   // peer-written buffer); Level Zero borrows its native handle.
@@ -62,6 +63,13 @@ Fabric::Fabric(const l0::Loader &loader, std::vector<size_t> ranks, bool profili
     const l0::QueueFamily fam = l0::query_queue_families(devs_[i]);
     copy_.emplace_back(ctx_.handle(), devs_[i], static_cast<uint32_t>(fam.copy), "copy");
   }
+}
+
+void *Fabric::alloc(size_t r, size_t bytes) {
+  void *p = ctx_.alloc(bytes, l0::MemKind::Device, devs_.at(r));
+  // a refusal is no error here: the buffer then becomes resident at its first use, as it would without the call
+  (void)zeContextMakeMemoryResident(ctx_.handle(), devs_[r], p, bytes);
+  return p;
 }
 
 void *Fabric::alloc_mailbox(size_t r, size_t bytes) {
