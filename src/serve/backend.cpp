@@ -134,9 +134,10 @@ double vram_free_gib(const l0::Loader &loader, const Fabric &fab) {
 
 std::vector<size_t> cards_for(const l0::Loader &loader, int tp, int card, std::string_view arch, bool tp1_ok, bool tp4_ok) {
   char b[160];
-  if (tp == 4) {  // qwen38 at TP4 (devices 0-3)
+  if (tp == 4) {  // devices 0-3
     if (!tp4_ok) {
-      std::snprintf(b, sizeof b, "--tp 4: %.*s runs on one or two cards (TP4: qwen38 only)", static_cast<int>(arch.size()), arch.data());
+      std::snprintf(b, sizeof b, "--tp 4: %.*s runs on %s (TP4: qwen38 and nemochonk)", static_cast<int>(arch.size()), arch.data(),
+                    tp1_ok ? "one or two cards" : "two cards only");
       throw OptionError(settings::engine_rule(settings::EngineRule::cards), b);
     }
     if (loader.size() < 4) {
@@ -147,7 +148,8 @@ std::vector<size_t> cards_for(const l0::Loader &loader, int tp, int card, std::s
   }
   if (!tp1_ok) {
     if (tp != 2) {
-      std::snprintf(b, sizeof b, "--tp 1: %.*s runs on two cards only (TP2)", static_cast<int>(arch.size()), arch.data());  // (TP4: above)
+      std::snprintf(b, sizeof b, "--tp 1: %.*s runs on %s", static_cast<int>(arch.size()), arch.data(),
+                    tp4_ok ? "two or four cards" : "two cards only (TP2)");  // (TP4: above)
       throw OptionError(settings::engine_rule(settings::EngineRule::cards), b);
     }
     if (loader.size() < 2) {
@@ -180,8 +182,9 @@ std::vector<server::Device> devices_of(const l0::Loader &loader, const Fabric &f
 
 void log_prefix_cache(int capacity, double bytes_card0, double bytes_card1, const Options &o, bool first_use, int more_cards) {
   const char *live = o.prefix_live ? "on" : "off";
-  char policy[64];  // the store's policy (core::BatchConfig::prefix_mark_last / prefix_slot_reserve)
-  std::snprintf(policy, sizeof policy, ", resume marks %s, slot reserve %s", o.pc_mark_last ? "on" : "off", o.pc_slot_reserve ? "on" : "off");
+  char policy[96];  // the store's policy (core::BatchConfig::prefix_mark_last / prefix_slot_reserve)
+  std::snprintf(policy, sizeof policy, ", resume marks %s, slot reserve %s, head marks %s", o.pc_mark_last ? "on" : "off", o.pc_slot_reserve ? "on" : "off",
+                o.pc_mark_head ? "on" : "off");
   if (capacity > 0 && bytes_card0 == 0)
     std::fprintf(stderr, "server: prefix cache on: KV pages only (no recurrent state to snapshot), mark from %d tokens, live resumes %s%s\n", o.prefix_mark_min, live, policy);
   else if (capacity > 0) {
