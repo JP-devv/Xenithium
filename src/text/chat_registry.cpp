@@ -40,6 +40,8 @@ std::unique_ptr<ChatFormat> open_chat_format(std::string_view format_id) {
   if (format_id == "flint") return make_chat_format(ChatTemplate::flint);
   // Qwen4 (model_type qwen4_moe, served by arch qwen38): its Python encoder, segment-wise
   if (format_id == "qwen4") return make_chat_format(ChatTemplate::qwen4);
+  // Mistral 5 NemoChonk (Tekken v15): segmented [SYSTEM_PROMPT]/[MODEL_SETTINGS]/[INST] + [THINK]/[/THINK]
+  if (format_id == "nemochonk" || format_id == "mistral_v15") return make_chat_format(ChatTemplate::mistral_v15);
   return nullptr;
 }
 

@@ -2882,9 +2882,9 @@ void BatchEngine::loop() {
           for (const int32_t t : r->prompt)
             if (t < V) ids.push_back(t);
             else if (const int32_t mt = media_lp(t); mt >= 0) ids.push_back(mt);
-          r->sampler = std::make_unique<Sampler>(r->params, ids);
+          r->sampler = std::make_unique<Sampler>(r->params, ids, m_.couples_filtered());
         } else {
-          r->sampler = std::make_unique<Sampler>(r->params, r->prompt);
+          r->sampler = std::make_unique<Sampler>(r->params, r->prompt, m_.couples_filtered());
         }
       }
       if (r->params.constraint) r->constraint = r->params.constraint->start();
@@ -3134,10 +3134,10 @@ void BatchEngine::loop() {
         int n = static_cast<int>(std::min<size_t>(static_cast<size_t>(m_.prefill_chunk()), q.prompt.size() - q.prefilled));
         if (decoding && !lp_long) n = std::min(n, budget_rows());
         if (decoding && !lp_long) {
-          // a budgeted call keeps snap_align's rule too (a multiple of it, no tail under it left behind): the model's
+          // a budgeted call keeps the model's alignment rule too (a multiple of it, no tail under it left behind): the model's
           // calls of fewer rows run another GDN path (the chunked scan needs 64-row chunks), which gives other bits than
           // one call
-          const int64_t al = std::max(1, m_.snap_align()), rem = static_cast<int64_t>(q.prompt.size() - q.prefilled);
+          const int64_t al = std::max(1, m_.prefill_budget_align()), rem = static_cast<int64_t>(q.prompt.size() - q.prefilled);
           int64_t nn = n;
           if (al > 1 && nn < rem) {
             nn = std::max(al, nn / al * al);

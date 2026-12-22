@@ -235,6 +235,8 @@ class StepModel {
   // A sampled request's drafter noise for its next drafts (Sampler::draft_noise; inv_t 0 = argmax drafts),
   // set before first_drafts / accept on every drafting request. A model without coupled drafting ignores it.
   virtual void draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t) { (void)slot, (void)key, (void)pos, (void)inv_t; }
+  // Whether requests with min_p or top_p and no top_k are coupled as well (Sampler): it changes what a seed writes.
+  virtual bool couples_filtered() const { return false; }
   // Whether the slot's next drafter passes keep their candidates (draft_cands), set with draft_sampling: on for a
   // request whose grammar walks its drafts. A drafter decodes none for the other slots.
   virtual void want_draft_cands(int slot, bool on) { (void)slot, (void)on; }
@@ -383,6 +385,9 @@ class StepModel {
   // rows compute every row as a cold prefill does (qwen35: 64): the engine sizes a
   // continued prompt's calls so (pf_call_rows, pc_cut)
   virtual int snap_align() const { return 1; }
+  // A budgeted prefill may need larger batches than the snapshot granularity.
+  // A stricter override must be a multiple of snap_align and fit twice in a chunk.
+  virtual int prefill_budget_align() const { return snap_align(); }
   // YaRN per request. Tier t holds positions < rope_tier_limit(t), ascending (the last = the
   // capacity); a fresh sequence runs in the tier set_rope_tier names (after begin, before its first prefill). One tier =
   // one factor for every request.

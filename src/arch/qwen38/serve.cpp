@@ -464,7 +464,7 @@ class Backend final : public serve::Backend {
       throw serve::OptionError(backend_rule(BackendRule::mtp_depth),
                                "--mtp-depth takes 1.." + std::to_string(StepModelAdapter::kDepth) + " (the MTP depth of one decoding sequence)");
     loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
-    const auto cards = serve::cards_for(*loader_, o_.tp, o_.card, "qwen38", true, true);  // TP2 + EP2, TP1 or TP4
+    const auto cards = serve::cards_for(*loader_, o_.tp, o_.card, "qwen38", true, true, true);  // TP2 + EP2, TP1, TP4 or TP5
     const ModelOptions mo = model_options(o_, cfg);
     // queue profiling only for XEN_PF_PROFILE (its phase splits read event times)
     // (mode 3's device stamps need no event times: the server's own queues, at their real speed)
