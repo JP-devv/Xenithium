@@ -344,7 +344,7 @@ constexpr Setting kEntries[] = {
          "Takes: - nothing on other requests.\n"
          "Output: the same."},
     {.key = "XEN_GRAMMAR_DRAFT_PICK", .flag = "--grammar-draft-pick", .label = "Grammar draft pick", .group = Group::speculative, .kind = Kind::toggle,
-     .bind = bind<&serve::Options::grammar_draft_pick>(), .value_hint = "0|1", .needs = {Capability::draft_scheduling},
+     .bind = bind<&serve::Options::grammar_draft_pick>(), .value_hint = "0|1", .needs = {Capability::arch_listed},
      .brief = "Structured output: where the drafter's guess is not allowed by the request's grammar or schema, the step guesses the "
          "drafter's best candidate there that is allowed (of its top 16) instead, and checks the guesses after it as before.\n"
          "\n"
@@ -353,6 +353,7 @@ constexpr Setting kEntries[] = {
          "\n"
          "Gives: + decode speed on structured output where the drafter's first choice breaks the format.\n"
          "Takes: - nothing on other requests.\n"
+         "Applies: qwen38 with the DFlash drafter.\n"
          "Output: the same."},
     {.key = "XEN_CONF_ROWS", .flag = "--conf-rows", .label = "Rows by draft confidence", .group = Group::speculative, .kind = Kind::toggle,
      .bind = bind<&serve::Options::conf_rows>(), .value_hint = "0|1", .needs = {Capability::arch_listed},

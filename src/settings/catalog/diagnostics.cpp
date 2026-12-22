@@ -103,7 +103,7 @@ constexpr Setting kEntries[] = {
          "\n"
          "Takes: - a little decode speed (a 40 KB copy every four steps)."},
     {.key = "XEN_GRAMMAR_DRAFT_LOG", .label = "Log drafts a grammar rules out", .group = Group::diagnostics, .kind = Kind::path,
-     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::arch_listed}, .hidden = true,
      .brief = "Structured output with the DFlash drafter: a file that gets one JSON line per step whose drafts the request's grammar rules out: "
          "the first such draft's position, the draft, the target's token there after the verify, the drafter's 16 candidates at that position "
          "and which of them the grammar allows. For measuring a grammar-aware drafter. Empty (default): no log.\n"

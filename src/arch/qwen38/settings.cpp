@@ -42,6 +42,7 @@ std::vector<st::Rule> option_rules() {
       {.id = "unequal-segments.needs-drafter", .keys = {"XEN_UNEQUAL_SEGMENTS"}, .when = any_drafter, .why = "needs a drafter (XEN_MTP or XEN_DRAFTER_MODEL)"},
       {.id = "unequal-segments.needs-adaptive", .keys = {"XEN_UNEQUAL_SEGMENTS"}, .when = st::is_not("XEN_ADAPTIVE_DEPTH", "0"),
        .why = "needs XEN_ADAPTIVE_DEPTH on"},
+      {.id = "grammar-draft-pick.needs-block-drafter", .keys = {"XEN_GRAMMAR_DRAFT_PICK"}, .when = dflash, .why = "needs the DFlash drafter"},
       {.id = "conf-rows.needs-block-drafter", .keys = {"XEN_CONF_ROWS"}, .when = dflash, .why = "needs the DFlash drafter"},
       {.id = "conf-rows.needs-unequal-segments", .keys = {"XEN_CONF_ROWS"}, .when = st::is_not("XEN_UNEQUAL_SEGMENTS", "0"),
        .why = "needs XEN_UNEQUAL_SEGMENTS on"},
@@ -124,7 +125,7 @@ st::Profile settings_profile(const model::ModelConfig *cfg) {
   using C = st::Capability;
   p.has = {C::moe_runtime_cards, C::expert_tiering, C::moe_numerics, C::lm_head_formats, C::qsa_prompt, C::layer_pipeline, C::block_drafter, C::two_drafters,
            C::draft_trees, C::draft_scheduling, C::onednn_prefill, C::vision, C::kv_lend, C::yarn, C::step_graphs, C::int4_prefill_numerics};
-  p.reads = {"XEN_MTP", "XEN_DRAFTER_FEATURE", "XEN_CONF_ROWS", "XEN_STEERING", "XEN_TP_SPLIT", "XEN_KV_V4_CENTRE"};
+  p.reads = {"XEN_MTP", "XEN_DRAFTER_FEATURE", "XEN_CONF_ROWS", "XEN_GRAMMAR_DRAFT_PICK", "XEN_GRAMMAR_DRAFT_LOG", "XEN_STEERING", "XEN_TP_SPLIT", "XEN_KV_V4_CENTRE"};
   p.setup_key = "XEN_Q38_TP";
   p.max_context = kernels::kQsaMaxTokens;  // the attention kernels' limit
   p.narrow = {
