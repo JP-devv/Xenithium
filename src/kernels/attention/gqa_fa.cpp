@@ -240,6 +240,7 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
           }
         }
         esimd::simd<float, kDc * 128> oa(0.f);  // [dc][row][16 dims]
+        const int rlow = esimd::hmin<int32_t>(rpos), rhigh = esimd::hmax<int32_t>(rpos);
         esimd::simd<float, 8> m_run(-INFINITY), l_run(0.f);
         const esimd::simd<int32_t, kTile> ti(0, 1);
         const esimd::simd<int32_t, kOp> rowi = esimd::simd<int32_t, kOp>(0, 1) >> 4;
@@ -384,6 +385,11 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
           }
           // ---- online softmax per row; P (x the V scale) back into S ----
           esimd::simd<float, 8> alv;
+          // WHOLE: every token of the tile is live for every row of the item (history, most tiles of a long context): the
+          // same expressions without the later masks. The first merge stays (it takes no lane): without it the compiler fuses the
+          // scale's product into sv - mn, one rounding less, other bits
+          auto softmax_rows = [&](auto WHOLE) SYCL_ESIMD_FUNCTION {
+          constexpr bool kWhole = decltype(WHOLE)::value;
 #pragma unroll
           for (int r = 0; r < 8; ++r) {
             esimd::simd<float, kTile> sv;
@@ -393,8 +399,9 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
             else sv = sv * kmul;
             if constexpr (I8) sv *= ks;
             const int rp = rpos[r];
-            esimd::simd_mask<kTile> dead = (ti + t0 > rp) | (ti >= nt);
-            if (treeg) {  // a block slot that is not this row's ancestor or itself
+            esimd::simd_mask<kTile> dead = ti + t0 > rp;
+            if constexpr (!kWhole) dead |= ti >= nt;
+            if (!kWhole && treeg) {  // a block slot that is not this row's ancestor or itself
               const esimd::simd<int32_t, kTile> rel = ti + (t0 - p0);
               esimd::simd<int32_t, kTile> rc = rel;
               rc.merge(esimd::simd<int32_t, kTile>(0), rel < 0);
@@ -409,7 +416,7 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
               const esimd::simd<uint32_t, kTile> block = esimd::simd<uint32_t, kTile>(0, 1) >> 2;
               dead |= ((esimd::simd<uint32_t, kTile>(bits) >> block) & 1u) == 0u;
             }
-            if constexpr (FL) {
+            if constexpr (FL && !kWhole) {
               if (win > 0) dead |= ti + t0 <= rp - win;  // before the row's window
             }
             sv.merge(esimd::simd<float, kTile>(-INFINITY), dead);
@@ -420,17 +427,24 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
             else if (part) mn = mn == -INFINITY ? 0.f : mn;     // a tail unit's range may hold none of a row's tokens
             const esimd::simd<float, 1> al = esimd::exp(esimd::simd<float, 1>(mo - mn));  // 0 on the first tile
             esimd::simd<float, kTile> pe = esimd::exp(sv - mn);
-            pe.merge(esimd::simd<float, kTile>(0.f), dead);
+            if constexpr (!kWhole) pe.merge(esimd::simd<float, kTile>(0.f), dead);
             l_run[r] = l_run[r] * static_cast<float>(al[0]) + esimd::reduce<float>(pe, std::plus<>());
             if constexpr (FL || TRAINED) m_run[r] = mo > mt ? mo : mt;
             else m_run[r] = part ? (mo > mt ? mo : mt) : mn;
             if constexpr (I8 && !V4) {
               pe *= vs;
-              pe.merge(esimd::simd<float, kTile>(0.f), dead);  // an unwritten slot's scale may be anything
+              if constexpr (!kWhole) pe.merge(esimd::simd<float, kTile>(0.f), dead);  // an unwritten slot's scale may be anything
             }
 #pragma unroll
             for (int sub = 0; sub < kSubs; ++sub) S.template select<16, 1>(sub * 128 + r * 16) = pe.template select<16, 1>(sub * 16);
             alv[r] = al[0];
+          }
+          };
+          if constexpr (FL && G == 16) {
+            if (nt == kTile && t0 + kTile - 1 <= rlow && (win == 0 || t0 > rhigh - win)) softmax_rows(std::true_type{});
+            else softmax_rows(std::false_type{});
+          } else {
+            softmax_rows(std::false_type{});
           }
           if ((alv != 1.f).any()) {  // o rescaled only when a running max moved (x 1 changes no bits)
             esimd::simd<float, 128> ar;
