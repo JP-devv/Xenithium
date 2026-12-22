@@ -281,8 +281,7 @@ void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::func
       w0 += (ln.m + 3) / 4;
       R.lanes.push_back(ln);
     }
-    static const int moe_two = util::env_int_or("XEN_PF_MOE2_FROM", kPfMoeTwoCallRows);
-    R.moe_lanes = static_cast<int>(m < moe_two ? R.lanes.size() : (R.lanes.size() + 1) / 2);
+    R.moe_lanes = static_cast<int>(m < kPfMoeTwoCallRows ? R.lanes.size() : (R.lanes.size() + 1) / 2);
     const Card &K0 = *cards_[0];
     // by owner rows only where every card runs the W4A8 blocks: their instances are per column count
     const auto runs_w4a8_blocks = [this](const std::unique_ptr<Card> &card) {
@@ -613,8 +612,7 @@ int Model::pf_lane_count(int m) const {
   // the diagnostics that read a card's whole chunk state mid-call keep every row on every card
   const bool whole_state = pf_trace_ || calib_cap_ || calib_hook_ || pf_eprof();
   if (!pf_owner_cards() || !ms_.shape.tp || whole_state || m < pf_owner_min_rows()) return 0;
-  static const int two = util::env_int_or("XEN_PF_LANES2_FROM", kPfTwoLaneRows), four = util::env_int_or("XEN_PF_LANES4_FROM", kPfFourLaneRows);
-  const int lanes = m < two ? 1 : m < four ? 2 : kPfLanesMax;
+  const int lanes = m < kPfTwoLaneRows ? 1 : m < kPfFourLaneRows ? 2 : kPfLanesMax;
   return nc_ == 2 ? std::min(lanes, kPfOwnerLanesTp2) : lanes;
 }
 

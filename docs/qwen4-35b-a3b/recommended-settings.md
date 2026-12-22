@@ -142,7 +142,7 @@ What the choices here do, where they differ from the shipped preset:
 
 | setting | value | why |
 |---|---|---|
-| `XEN_CONTEXT` | `524288` | One request may grow to 512K tokens. Past the trained 262,144 tokens YaRN turns on per request, so shorter requests keep the trained numerics. |
+| `XEN_CONTEXT` | `524288` | One request may grow to 512K tokens. The checkpoint is trained for 1,048,576 positions, so no YaRN is involved up to there. |
 | `XEN_KV_POOL_TOKENS` | `auto` | The pool takes the VRAM left after weights, drafter, graphs and `XEN_RESERVE`: about 4.17M tokens on two B70s with this setup. |
 | `XEN_RESERVE` | `0.25` | GiB per card kept free. The preset uses 3. |
 | `XEN_KV` | `int8-v4` | Stores V in 4 bits, rotated; about 1.3x the tokens of `int8`. |

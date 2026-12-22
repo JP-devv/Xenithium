@@ -248,6 +248,14 @@ constexpr Setting kEntries[] = {
          "\n"
          "Gives: + short prompt speed.\n"
          "Output: identical."},
+    {.key = "XEN_PF_BY_CARD", .label = "Short prompt calls launched card by card", .group = Group::prompt, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .default_text = "1",
+     .brief = "qwen38 on four and five cards: a prompt call too short for owner rows (under 128 rows; 80 on five cards) launches every layer of a card from "
+         "that card's own host thread, and the cards meet inside the kernels only. Empty or `1`: on; `0`: one thread launches every card's.\n"
+         "\n"
+         "Gives: + time to first token of short prompts and of the next turn of a cached conversation.\n"
+         "Output: identical."},
     {.key = "XEN_PF_STATE_LIGHT", .label = "Drafter prompt pass by owner", .group = Group::prompt, .kind = Kind::toggle, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
      .default_text = "1",

@@ -437,7 +437,8 @@ struct BatchConfig {
   // prefix_slot_reserve (XEN_PC_SLOT_RESERVE=1): one snapshot per slot is never given up for another slot's snapshot: a
   // parked slot's newest one its next turn can continue from (below its last prompt's end with a drafter, at or below
   // it without: prefix_strict), a running slot's newest. The store's LRU runs over the rest; the asking slot's own
-  // snapshots are thinned as before; marks keep their rule.
+  // snapshots are thinned as before; marks keep their rule. A store with nothing else left (no more snapshots than
+  // slots) gives a mark the least recently used parked slot's.
   bool prefix_slot_reserve = false;
   // prefix_fork_unshared (XEN_PC_FORK_UNSHARED=1): a fork onto another slot whose pages below the snapshot the model
   // shares (StepModel:kv_fork_shares) counts and reserves the pages past it only, after the fork. The same pages end up

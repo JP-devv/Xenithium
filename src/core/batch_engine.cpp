@@ -1862,9 +1862,21 @@ bool BatchEngine::pc_free_one(int current, bool mark) {
     const bool better = victim < 0 || (s != current && (victim == current || c.tick < pc_[static_cast<size_t>(victim)].tick));
     if (better) victim = s;
   }
+  bool reserved = false;
+  if (victim < 0) {
+    // Every snapshot is some slot's reserved one: the store holds no more snapshots than there are slots (64 slots on 46
+    // snapshots). Kept, they would lock the store for good, and no later conversation would ever be cached: the least
+    // recently used parked slot gives up its own. A running slot keeps its.
+    for (int s = 0; s < static_cast<int>(pc_.size()); ++s) {
+      const SlotCache &c = pc_[static_cast<size_t>(s)];
+      if (s == current || c.snaps.empty() || busy(s)) continue;
+      if (victim < 0 || c.tick < pc_[static_cast<size_t>(victim)].tick) victim = s;
+    }
+    reserved = true;
+  }
   if (victim < 0) return false;
   SlotCache &c = pc_[static_cast<size_t>(victim)];
-  const size_t k = pick(victim);
+  const size_t k = reserved ? c.snaps.size() - 1 : pick(victim);
   m_.snap_free(c.snaps[k].id);
   c.snaps.erase(c.snaps.begin() + static_cast<std::ptrdiff_t>(k));
   --pc_count_;

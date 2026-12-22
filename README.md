@@ -94,7 +94,7 @@ with `scripts/docker.sh build`, which hands the image the tag as the version the
 
 - **⚡ Native GPU performance:** SYCL + ESIMD kernels compiled ahead of time for `bmg`, direct Level Zero queues, and low-overhead multi-GPU tensor parallelism.
 - **🐍 Fully native runtime:** C++20 inference, tokenizer, Jinja template interpreter, reasoning and tool-call parsers, and GPU samplers — no Python runtime dependency.
-- **🚀 Fast decoding and scaling:** DFlash 2, DSpine b16, MTP, dynamic prefix caching, step graphs, and 1-, 2-, or 4-GPU execution (5 GPUs for Qwen3.8 Flash-Next).
+- **🚀 Fast decoding and scaling:** DFlash 2, DSpine b16, MTP, dynamic prefix caching, step graphs, and 1-, 2-, or 4-GPU execution (5 GPUs for Qwen3.8 Flash-Next and Qwen4-35B-A3B).
 - **🔌 OpenAI-compatible API:** Chat, completions, and responses endpoints with streaming, tool calling, image input, and optional FFmpeg video decoding.
 
 ---
@@ -130,9 +130,13 @@ The 4- and 2-card rows predate the integer-XMX prompt attention, now the default
 
 | Configuration | Drafter | Slots | Decode<br>tok/s | Concurrent<br>1 / 4 / 8 / 16 | Prefill tok/s<br>8K / 32K / 128K | Long-context tok/s<br>32K / 109K | TTFT<br>8K (s) | Quality |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **5 Cards** | `DFlash 2` | 64 | **595** | 512 / 1,151 / 1,474 / **2,048** | 23,304 / 23,235 / 23,179 | 422 / 369 | 0.3 | 97% |
+| **4 Cards** | `DFlash 2` | 64 | **558** | 498 / 1,143 / 1,441 / **1,950** | 20,694 / 21,532 / 21,637 | 394 / 361 | 0.4 | 97% |
 | **2 Cards** | `DFlash 2` | 16 | **446** | 373 / 835 / 993 / **1,254** | 13,241 / 14,023 / 13,604 | 316 / 305 | 0.6 | 97% |
 
-The W4A16 AutoRound checkpoint with every expert in VRAM, a 524,288-token context on a 4,161,472-token KV pool, the DFlash 2 drafter reading the attention's input, 32-row steps, prompt rows split between the cards, and the integer-XMX prompt attention (`XEN_QSA_PREFILL=xmx`, now the default; a numerics change). The shipped two-card preset sets the same drafter, step and prompt settings, with 262,144 tokens per request on a 655,360-token pool.
+The 5- and 4-card rows ran the shipped presets on B70s at 275 W caps: one request up to 1,048,576 tokens, KV pools of 7,542,912 and 7,134,336 tokens, 2,586 and 2,507 tok/s in total at 64 streams ([settings and measurements](docs/qwen4-35b-a3b/four-and-five-cards.md)).
+
+The 2-card row: the W4A16 AutoRound checkpoint with every expert in VRAM, a 524,288-token context on a 4,161,472-token KV pool, the DFlash 2 drafter reading the attention's input, 32-row steps, prompt rows split between the cards, and the integer-XMX prompt attention (`XEN_QSA_PREFILL=xmx`, now the default; a numerics change). The shipped two-card preset sets the same drafter, step and prompt settings, with 262,144 tokens per request on a 655,360-token pool.
 
 </details>
 
@@ -232,7 +236,7 @@ Dense attention scales quadratically with context length by reading the entire K
 | **Qwen3.8-27B (Uncensored Baked)** | `qwen35` | 2 / 1 | [`Launch80/Swift-1.5-Qwen3.8-27B-Uncensored-Int4-baked`](https://huggingface.co/Launch80/Swift-1.5-Qwen3.8-27B-Uncensored-Int4-baked) | `qwen38-27b-dflash2-int4-gptq` or `dflash2` *(DSpine requires bf16 head)* |
 | **Recursive Flint INT4** | `flint` | 2 / 1 | [`RecursiveSI/flint-int4`](https://huggingface.co/RecursiveSI/flint-int4) | `flint-dflash2` |
 | **Nanbeige4.3-33B** | `llama` | 2 / 1 | [`Nanbeige/Nanbeige4.3-33B-INT4`](https://huggingface.co/Nanbeige/Nanbeige4.3-33B-INT4) | *None* |
-| **Qwen4-35B-A3B** | `qwen38` | 2 / 1 | [`Wrapzii/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound`](https://huggingface.co/Wrapzii/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound)<br>*(FP8 as published: [`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8); [details](docs/qwen4-35b-a3b.md))* | `self` *(the checkpoint's own MTP layer)*<br>[`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) *(DFlash 2 block drafter)* |
+| **Qwen4-35B-A3B** | `qwen38` | 5 / 4 / 2 / 1 | [`Wrapzii/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound`](https://huggingface.co/Wrapzii/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound)<br>*(FP8 as published: [`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8); [details](docs/qwen4-35b-a3b.md))* | `self` *(the checkpoint's own MTP layer)*<br>[`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) *(DFlash 2 block drafter)* |
 
 <details>
 <summary><b>🔍 Architectural Capabilities & Recommendations</b></summary>
@@ -455,6 +459,7 @@ curl -s http://localhost:8000/v1/chat/completions \
 | ⚡ [Qwen3.8 Flash-Next Tuning](docs/qwen38-flash-next/recommended-settings.md) | Measured 4-card high-throughput configuration |
 | ✅ [Checking a Setup](docs/qwen38-flash-next/five-cards.md#checks) | `scripts/server-checks.py` against any running server: needles, cache hit = miss, sampling paths, a soak with clients that go away |
 | 5️⃣ [Qwen3.8 Flash-Next on Five Cards](docs/qwen38-flash-next/five-cards.md) | The 4 + 1 setup (`XEN_Q38_TP=5`): measurements, switches, and what to do next |
+| 5️⃣ [Qwen4-35B-A3B on Four and Five Cards](docs/qwen4-35b-a3b/four-and-five-cards.md) | The presets, what they measure against two cards, and why they are set as they are |
 | 📊 [Benchmarking Manual](docs/bench-guide.md) | Running synthetic and standard benchmark suites |
 | 🔬 [Benchmark Reference](docs/bench.md) | Metric computation formulas, concurrency sweeps, and scenarios |
 | 🏷️ [Versions & Releases](docs/releasing.md) | Version numbers and how a release is made |

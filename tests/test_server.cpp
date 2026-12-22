@@ -5569,6 +5569,47 @@ void test_prefix_head() {
          "prefix head: outputs are the same with and without the mark and as each prompt alone");
 }
 
+// prefix_slot_reserve with fewer snapshots than slots: once each snapshot is some parked slot's reserved one, a new
+// conversation still gets a snapshot (the least recently used parked slot's), so its next turn continues from it.
+void test_prefix_reserve_small_store() {
+  constexpr int kSlots = 8, kSnaps = 4, kChats = 12;
+  FakeModel fm(kSlots, 1024, 1024, kVocab);
+  fm.rows_max = kSlots;  // (the engine runs min(slots, rows of a step) streams)
+  fm.snap_cap = kSnaps;
+  fm.align = 8;
+  core::BatchConfig bc;
+  bc.eos_ids = {0};
+  bc.log_interval_s = 0;
+  bc.prefix_min_tokens = 16;
+  bc.prefix_mark_min = 16;
+  bc.prefix_mark_last = true;
+  bc.prefix_slot_reserve = true;
+  core::BatchEngine e(fm, bc);
+  Collect c;
+  e.start(&c);
+  bool ok = true;
+  uint64_t id = 0, before = 0;
+  int continued = 0;
+  for (int k = 0; k < kChats; ++k) {
+    const auto pr = prompt_of(300 + k, 85);
+    for (int turn = 0; turn < 2; ++turn) {  // the same prompt twice: the second continues from the first's snapshot
+      core::SamplingParams p;
+      p.temperature = 0.0f;
+      p.ignore_eos = true;
+      p.max_tokens = 4;
+      p.prefix_mark = static_cast<int32_t>(pr.size()) - 3;
+      e.submit(++id, pr, p);
+      ok &= c.wait(static_cast<size_t>(id), 30);
+      const uint64_t hits = e.stats().prefix_hits;
+      if (turn == 1 && hits > before) ++continued;
+      before = hits;
+    }
+  }
+  e.stop();
+  expect(ok && fm.errors == 0 && continued == kChats, "prefix reserve: " + std::to_string(kSnaps) + " snapshots for " + std::to_string(kSlots) + " slots: " +
+                                                         std::to_string(continued) + " of " + std::to_string(kChats) + " new conversations continue from their own snapshot");
+}
+
 // Two chats with one system prompt take turns. Continuing from the shared head's snapshot must not cost the other chat
 // the snapshots its own next turn continues from: with a second slot every later turn continues where it does without the
 // head mark; on one slot the chats have to share it. The replies are the same in every case.
@@ -7838,6 +7879,7 @@ int main() {
   test_prefix_cache();
   test_prefix_policy();
   test_prefix_head();
+  test_prefix_reserve_small_store();
   test_prefix_head_two_chats();
   test_prefill_fit();
   test_part_follows_step();

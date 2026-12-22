@@ -207,13 +207,13 @@ sycl::event qsa_pair_init(sycl::queue &q, uint32_t *inbox, int rows_max, int hq)
 //   simd  K and V codes widened to bf16 before the multiplies: every KV format and head group
 //   xmx   integer XMX (src/kernels/attention/qsa_pf_xmx.cpp): q and P as 24-bit codes against the stored int8 K and
 //         int8 / int4 V codes on s8 x s8 and u8 x s8 / u8 x s4 DPAS. int8 or int8-v4 KV at 6, 8 or 12 q heads per kv
-//         head without the split by tokens (qsa_pf_xmx_fits); another rounding path than simd, not the same bits.
+//         head, and at 8 or 12 with the split by tokens (qsa_pf_xmx_fits); another rounding path than simd, not the same bits.
 enum class QsaPrefillAttn : uint8_t { simd, xmx };
 // The q heads per kv head on a card the xmx kernel has instances for: Qwen4-35B-A3B's 8 (one or two cards), Flash-Next's
 // 12 (one or two cards) and 6 (a kv head's q heads over two cards with the heads split).
 inline constexpr std::array<int, 3> kQsaPfXmxGroups{6, 8, 12};
-// The group of its instance for the KV split by tokens (Flash-Next on four cards: one kv head per card, its 12 q heads
-// in the work-group over the card's half of the tokens).
+// The group of its two-launch form for the KV split by tokens (Flash-Next on four cards: one kv head per card, its 12 q
+// heads in the work-group over the card's half of the tokens).
 inline constexpr int kQsaPfXmxSplitGroup = 12;
 // ... and the one-launch form's (qsa_attn_pf_xmx_whole): Qwen4-35B-A3B's 8 beside Flash-Next's 12.
 inline constexpr std::array<int, 2> kQsaPfXmxSplitGroups{8, 12};

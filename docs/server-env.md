@@ -167,11 +167,12 @@ moves them into the model's file.
 A model that runs on more than one card count keeps each setup's settings in its own file beside the model's:
 `<id>.tp<N>.env`, where N is the setup's card count. Presets: `qwen38-w4a16-intel.tp1.env` / `.tp2.env` / `.tp4.env`,
 `qwen38-flash-next.tp1.env` / `.tp2.env` / `.tp4.env`, `qwen38-27b-intel.tp1.env` / `.tp2.env`, `qwen38-27b.tp1.env`, `swift15-27b-int4-baked-qsa.tp2.env`,
-`qwen4-35b-a3b.tp1.env` / `.tp2.env`, `qwen4-35b-a3b-fp8.tp2.env`, `flint-int4.tp1.env` and `nanbeige43-33b.tp1.env` in
+`qwen4-35b-a3b.tp1.env` / `.tp2.env` / `.tp4.env` / `.tp5.env`, `qwen4-35b-a3b-fp8.tp2.env`, `flint-int4.tp1.env` and `nanbeige43-33b.tp1.env` in
 `models/presets/`.
 
-The presets' slots and prefill chunk: 16 slots on two and four cards (8 on Flint and Nanbeige, their most), 4 on one
-card; prefill chunks of 4,096 tokens on Qwen3.8-Flash-Next and Flint, 2,048 on Qwen3.8-27B and Nanbeige. On one card,
+The presets' slots and prefill chunk: 16 slots on two and four cards (8 on Flint and Nanbeige, their most; 64 for
+Qwen4-35B-A3B on four and five), 4 on one card; prefill chunks of 4,096 tokens on Qwen3.8-Flash-Next and Flint, 8,192
+for Qwen4-35B-A3B on four and five cards, 2,048 on Qwen3.8-27B and Nanbeige. On one card,
 where the model leaves less room for the KV, Qwen3.8-27B's presets take a 131,072-token max context and Nanbeige's
 114,688 (one request of 262,144 does not fit beside it on a B70). As for the
 model's file, your own `models/<id>.tp<N>.env` replaces the preset of the same name and is the only one written.
@@ -504,6 +505,7 @@ page selection's switches: on only with the value `1`).
 | `XEN_SNAP_INSIDE` | qwen38: the prefix cache's snapshot at a prompt's cut point is taken inside the prompt call that spans it, instead of ending a call at the cut and reading the prompt's last rows in a call of their own. Empty or `1`: on; `0`: off.<br><br>Gives: + time to first token: one prompt call less when the cut falls 64-127 rows before the prompt's end.<br>Needs: the prefix cache, prompt calls by owner rows (four or five cards). With the DFlash drafter its context pass splits at the cut.<br>Output: identical (a cache hit answers as the miss did). |
 | `XEN_PF_OWNER_MIN` | qwen38: from how many rows a prompt call runs by owner rows (each card mixes only its own rows). Empty: 80 on five cards, 128 on four. A value below 80 counts as 80.<br><br>Gives (80 against 128, five cards): + short prompt speed.<br>Output: the same answers on both paths. |
 | `XEN_PF_THREADS` | qwen38 on four and five cards: a prompt call's launches are submitted by one host thread per card. Empty or `1`: on; `0`: one thread submits every card's.<br><br>Gives: + short prompt speed.<br>Output: identical. |
+| `XEN_PF_BY_CARD` | qwen38 on four and five cards: a prompt call too short for owner rows (under 128 rows; 80 on five cards) launches every layer of a card from that card's own host thread, and the cards meet inside the kernels only. Empty or `1`: on; `0`: one thread launches every card's.<br><br>Gives: + time to first token of short prompts and of the next turn of a cached conversation.<br>Output: identical. |
 | `XEN_PF_STATE_LIGHT` | qwen38 with the MTP drafter: after a prompt call's last layer each card runs the drafter's prompt pass on its own rows and shares only that mixer's output and the last slice's state, instead of copying every row's streams to every card. Empty or `1`: on; `0`: the copies.<br><br>Gives: + prompt reading speed, on four cards too.<br>Output: identical. |
 | `XEN_PF_EMBED_OWN` | qwen38, prompt calls by owner rows: a card gathers only its own rows' embeddings from the table in host memory. Empty or `1`: on; `0`: every row on every card.<br><br>Gives: + prompt reading speed (five cards reading every row was the chunk's start).<br>Output: identical. |
 | `XEN_PF_EARLY_DRAFT` | qwen38 with the MTP drafter: when every row's next token is known, the drafter's prompt pass is queued while the cards still run the chunk's layers instead of after them (its submission was the chunk's tail). Empty or `1`: on; `0`: off.<br><br>Gives: + prompt reading speed.<br>Output: identical (the same launches in the same order). |
@@ -528,7 +530,7 @@ page selection's switches: on only with the value `1`).
 | `XEN_MOE_DOWN_PAIR5` | qwen38 on five cards: from how many rows the experts' down GEMM runs its 128 columns as tile pairs in 64-k halves. Empty: 9; `0`: never.<br><br>Gives: + generation speed with 8 and 16 streams.<br>Output: identical. |
 | `XEN_GRAPH_FINALIZE_PAR` | qwen38: the cards' recorded graphs of one step are finalized by a thread per card. Empty or `1`: on; `0`: one after another.<br><br>Gives: + shorter graph recordings (the warm-up and a step shape's first use).<br>Output: identical. |
 
-Not listed by the launcher unless shown (its hidden settings: listed when set or named by a problem): `XEN_CHAIN_AHEAD`, `XEN_MTP_FH_ROWS`, `XEN_MTP_NORM_REG`, `XEN_PF_OWNER_MIN`, `XEN_PF_THREADS`, `XEN_PF_STATE_LIGHT`, `XEN_PF_EMBED_OWN`, `XEN_PF_EARLY_DRAFT`, `XEN_PF_HC_FULL`, `XEN_PF_ROWS_WIRE_FULL`, `XEN_PF_MOE_BF16`, `XEN_DEC_PF`, `XEN_DEC_PF_ITEMS`, `XEN_DEC_PF_HEAD_MB`, `XEN_DEC_SILENT4`, `XEN_MOE_DOWN_PAIR5`, `XEN_GRAPH_FINALIZE_PAR`.
+Not listed by the launcher unless shown (its hidden settings: listed when set or named by a problem): `XEN_CHAIN_AHEAD`, `XEN_MTP_FH_ROWS`, `XEN_MTP_NORM_REG`, `XEN_PF_OWNER_MIN`, `XEN_PF_THREADS`, `XEN_PF_BY_CARD`, `XEN_PF_STATE_LIGHT`, `XEN_PF_EMBED_OWN`, `XEN_PF_EARLY_DRAFT`, `XEN_PF_HC_FULL`, `XEN_PF_ROWS_WIRE_FULL`, `XEN_PF_MOE_BF16`, `XEN_DEC_PF`, `XEN_DEC_PF_ITEMS`, `XEN_DEC_PF_HEAD_MB`, `XEN_DEC_SILENT4`, `XEN_MOE_DOWN_PAIR5`, `XEN_GRAPH_FINALIZE_PAR`.
 <!-- end of generated: switches -->
 
 ## Trained page selection (Qwen3.8-27B)

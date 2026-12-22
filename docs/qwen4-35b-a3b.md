@@ -100,7 +100,8 @@ Totals of the FP8 checkpoint, by tensor category:
 
 Presets: `models/presets/qwen4-35b-a3b.env` (the int4 checkpoint at `~/models/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound`,
 the folder the ready-to-run download makes; for a checkpoint baked elsewhere point `XEN_MODEL` at it),
-`qwen4-35b-a3b.tp2.env` (two cards) and `qwen4-35b-a3b.tp1.env` (one card, `XEN_Q38_TP=1`). A settings file of another
+`qwen4-35b-a3b.tp2.env` (two cards), `qwen4-35b-a3b.tp1.env` (one card, `XEN_Q38_TP=1`), and `qwen4-35b-a3b.tp4.env` /
+`.tp5.env` (four and five cards: [settings and measurements](qwen4-35b-a3b/four-and-five-cards.md)). A settings file of another
 name whose `XEN_MODEL` names the same folder (one named after the folder) offers these presets too. The two-card
 preset drafts
 with the DFlash 2 block drafter at `~/models/Qwen4-35B-A3B-DFlash2`, reading the attention's input
