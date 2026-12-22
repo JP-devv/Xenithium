@@ -387,7 +387,7 @@ class Glm47Chat final : public text::ChatFormat {
  public:
   bool render(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::string &out, std::string &err) const override {
     std::vector<Message> msgs;
-    if (!normalise_messages(messages, msgs, err, {.keep_developer = true, .images = opt.images})) return false;
+    if (!normalise_messages(messages, msgs, err, {.keep_developer = true, .images = opt.images, .muse_media = opt.muse_media})) return false;
     std::vector<Value> tl;
     const bool have_tools = tools && !tools->is_null();
     if (have_tools && !normalise_tools(*tools, tl, err)) return false;
@@ -429,7 +429,7 @@ class Qwen3Chat final : public text::ChatFormat {
   bool render(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::string &out,
               std::string &err) const override {
     std::vector<Message> msgs;
-    if (!normalise_messages(messages, msgs, err, {.images = opt.images})) return false;
+    if (!normalise_messages(messages, msgs, err, {.images = opt.images, .muse_media = opt.muse_media})) return false;
     std::vector<Value> tl;
     const bool have_tools = tools && !tools->is_null();
     if (have_tools && !normalise_tools(*tools, tl, err)) return false;
@@ -453,19 +453,22 @@ class Qwen3Chat final : public text::ChatFormat {
   }
 
   std::unique_ptr<text::OutputParser> parser(bool thinking, bool tools) const override {
-    return make_qwen3_parser(thinking, tools, nullptr);
+    return tpl_ == ChatTemplate::muse_glimmer ? make_muse_parser(thinking, tools, nullptr)
+                                              : make_qwen3_parser(thinking, tools, nullptr);
   }
 
   void finish_content(std::string &content, bool tool_markup) const override {
     if (tool_markup) content.erase(0, skip_space(content, 0));
   }
   std::unique_ptr<text::OutputParser> parser_no_tool_calls(bool thinking) const override {
-    return make_qwen3_parser(thinking, false, nullptr, {.raw_content = true});
+    return tpl_ == ChatTemplate::muse_glimmer ? make_muse_parser(thinking, false, nullptr)
+                                              : make_qwen3_parser(thinking, false, nullptr, {.raw_content = true});
   }
 
   std::unique_ptr<text::OutputParser> parser(bool thinking, const Value *tools) const override {
     const bool have = tools && !tools->is_null();
-    return make_qwen3_parser(thinking, have, have ? tools : nullptr);
+    return tpl_ == ChatTemplate::muse_glimmer ? make_muse_parser(thinking, have, have ? tools : nullptr)
+                                              : make_qwen3_parser(thinking, have, have ? tools : nullptr);
   }
 
  private:
@@ -489,7 +492,7 @@ class Qwen4Chat final : public text::ChatFormat {
   bool render_segments(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::vector<text::PromptSegment> &out,
                        std::string &err) const override {
     std::vector<Message> msgs;
-    if (!normalise_messages(messages, msgs, err, {.keep_developer = true, .images = opt.images, .join_tool_parts = false})) return false;
+    if (!normalise_messages(messages, msgs, err, {.keep_developer = true, .images = opt.images, .muse_media = opt.muse_media, .join_tool_parts = false})) return false;
     std::vector<Value> tl;
     const bool have_tools = tools && !tools->is_null();
     if (have_tools && !normalise_tools(*tools, tl, err)) return false;  // validation; the tools render as sent
@@ -849,7 +852,7 @@ class JinjaChat final : public text::ChatFormat {
 
   bool render(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::string &out, std::string &err) const override {
     std::vector<Message> msgs;
-    if (!normalise_messages(messages, msgs, err, {.keep_developer = keep_developer_, .images = opt.images, .join_tool_parts = base_->join_tool_parts()}))
+    if (!normalise_messages(messages, msgs, err, {.keep_developer = keep_developer_, .images = opt.images, .muse_media = opt.muse_media, .join_tool_parts = base_->join_tool_parts()}))
       return false;
     std::vector<Value> tl;
     const bool have_tools = tools && !tools->is_null();
@@ -955,7 +958,7 @@ std::unique_ptr<ChatFormat> make_chat_format(ChatTemplate t) {
   if (t == ChatTemplate::flint) return std::make_unique<Glm47Chat>();
   if (t == ChatTemplate::qwen4) return std::make_unique<Qwen4Chat>();
   if (t == ChatTemplate::mistral_v15) return std::make_unique<MistralV15Chat>();
-  return std::make_unique<Qwen3Chat>(t);
+  return std::make_unique<Qwen3Chat>(t);  // muse_glimmer: the Qwen renderer + the atem tool-call parser
 }
 
 }  // namespace xenithium:text

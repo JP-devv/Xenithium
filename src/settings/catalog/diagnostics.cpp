@@ -42,6 +42,13 @@ constexpr Setting kEntries[] = {
          "Takes (on): - time to first token of image requests: the server waits for every step of the encoder to finish before it queues the next. "
          "Never use it to measure speed.\n"
          "Output: identical."},
+    {.key = "XEN_MUSE_ANSWER_FALLBACK", .label = "Muse answer recovery", .group = Group::diagnostics, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true, .default_text = "1",
+     .brief = "muse_glimmer, only with a tokenizer that has no `<|message|>` token: a reply that came out as reasoning alone gives its "
+         "last message as the answer.\n"
+         "\n"
+         "`on`  the default\n"
+         "`off`  such a reply keeps its reasoning and an empty answer"},
     {.key = "XEN_PF_PROFILE", .label = "Prefill profile", .group = Group::diagnostics, .kind = Kind::choice,
      .bounds = {.choices = kPfProfileChoices, .empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::layer_pipeline},
      .hidden = true,

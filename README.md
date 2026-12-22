@@ -234,6 +234,7 @@ Dense attention scales quadratically with context length by reading the entire K
 | **Qwen3.8-27B (Swift-1.5)** | `qwen35` | 2 / 1 | [`ukisai/Swift-1.5-Qwen3.8-27b-W4A16-AutoRound`](https://huggingface.co/ukisai/Swift-1.5-Qwen3.8-27b-W4A16-AutoRound/tree/main) | [`tencent/Qwen3.8-27B-DSpine-b16`](https://huggingface.co/tencent/Qwen3.8-27B-DSpine-b16)<br>[`incoai/Qwen3.8-27B-DFlash2`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2)<br>[`Launch80/Qwen3.8-27B-DFlash2-Int4`](https://huggingface.co/Launch80/Qwen3.8-27B-DFlash2-Int4-baked-drafter) |
 | **Qwen3.8-27B (AutoRound)** | `qwen35` | 2 / 1 | [`dbirks/Qwen3.8-27B-W4A16-AutoRound`](https://huggingface.co/dbirks/Qwen3.8-27B-W4A16-AutoRound)<br>*(LoRA adapter: [muni501/hermes-r32](https://huggingface.co/muni501/Qwen3.8-27B-hermes-r32-lora))* | Same drafters as Swift-1.5 |
 | **Qwen3.8-27B (Uncensored Baked)** | `qwen35` | 2 / 1 | [`Launch80/Swift-1.5-Qwen3.8-27B-Uncensored-Int4-baked`](https://huggingface.co/Launch80/Swift-1.5-Qwen3.8-27B-Uncensored-Int4-baked) | `qwen38-27b-dflash2-int4-gptq` or `dflash2` *(DSpine requires bf16 head)* |
+| **Muse-Glimmer-1.5-30B** | `muse_glimmer` | 2 / 1 | [`muni501/Muse-Glimmer-1.5-30B-GPTQ-Int4-G128`](https://huggingface.co/muni501/Muse-Glimmer-1.5-30B-GPTQ-Int4-G128) *(plain GPTQ int4 g128 sym; [details](docs/muse-glimmer.md))* | [`meta-models/Muse-Glimmer-1.5-30B-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant) *(DFlash 2)* |
 | **Recursive Flint INT4** | `flint` | 2 / 1 | [`RecursiveSI/flint-int4`](https://huggingface.co/RecursiveSI/flint-int4) | `flint-dflash2` |
 | **Nanbeige4.3-33B** | `llama` | 2 / 1 | [`Nanbeige/Nanbeige4.3-33B-INT4`](https://huggingface.co/Nanbeige/Nanbeige4.3-33B-INT4) | *None* |
 | **Qwen4-35B-A3B** | `qwen38` | 5 / 4 / 2 / 1 | [`Wrapzii/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound`](https://huggingface.co/Wrapzii/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound)<br>*(FP8 as published, up to 4 cards: [`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8); [details](docs/qwen4-35b-a3b.md))* | `self` *(the checkpoint's own MTP layer)*<br>[`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) *(DFlash 2 block drafter)* |
@@ -452,6 +453,7 @@ curl -s http://localhost:8000/v1/chat/completions \
 | Guide | Description |
 | :--- | :--- |
 | 📖 [Model Setup Guide](docs/models.md) | Checkpoint layouts, directory structures, and downloading steps |
+| 🧠 [Muse-Glimmer-1.5-30B](docs/muse-glimmer.md) | GPTQ int4 recipe, vision + DFlash 2 setup, and measured benchmarks |
 | ⚙️ [Server Environment & Flags](docs/server-env.md) | Complete reference of environment variables, CLI flags, and tuning parameters |
 | 🧭 [Web Console Guide](docs/console.md) | Build, start / stop / restart, access from the network, API keys, every screen |
 | 🖥️ [Launcher TUI Guide](docs/launcher.md) | Interface navigation, diagnostics, and real-time monitoring |

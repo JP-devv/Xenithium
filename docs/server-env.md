@@ -127,7 +127,7 @@ There are two places for it:
 
 - `models/presets/<id>.env`: the **presets** shipped with the project (tracked in git): `qwen38-flash-next.env`,
   `qwen38-w4a16-intel.env`, `qwen38-27b.env`, `qwen38-27b-intel.env`, `swift15-27b-int4-baked-qsa.env` (trained QSA; needs the selector bank),
-  `flint-int4.env`, `nanbeige43-33b.env`, `qwen4-35b-a3b.env`, `qwen4-35b-a3b-fp8.env`. Nothing
+  `flint-int4.env`, `nanbeige43-33b.env`, `muse-glimmer-30b.env`, `qwen4-35b-a3b.env`, `qwen4-35b-a3b-fp8.env`. Nothing
   on your machine writes them; an update of the project may change them.
 - `models/<id>.env`: **your own file** (git ignores everything in `models/` but `presets/`). The launcher creates it on
   the first save, starting from the preset's lines, and edits only this file from then on. You can also create or edit
@@ -213,7 +213,7 @@ gets what differs from the model's file and the defaults; keys it already lists 
 | `XEN_VIDEO_MAX_PIXELS` | `25165824` | `--video-max-pixels` | Pixel budget of one video over all its sampled frames. Longer videos get smaller frames.<br><br>`25165824`  the model's default: at most ~12,300 prompt tokens per video<br><br>Note: each frame also stays under the image size cap. |
 | `XEN_VIDEO_FPS` | `2` | `--video-fps` | Frames taken per second of video: at least 4 and at most 768 per video. Two frames become one picture of tokens.<br><br>`2`  the model's default<br><br>Tip: lower = fewer tokens and a faster first token. |
 | `XEN_MEDIA_TIMEOUT` | `30` | `--media-timeout` | Seconds all of a request's downloads may take together: connect, redirects and bodies. A slower link gets HTTP 400.<br><br>Note: a request's downloads also share one size cap of 256 MiB. |
-| `XEN_SLOTS` | `4` | `--slots` | How many requests are decoded at the same time. More requests wait in the queue.<br><br>Gives: + tokens per second in all when several requests run at once.<br>Takes: - speed of each single stream (the streams share every step).<br>KV context: on qwen35 / llama / flint every slot keeps its own state in VRAM, so more slots leave a smaller pool. On qwen38 the pool grows with the slots, up to 4 contexts.<br><br>Limits: qwen38 and qwen35 up to 16, llama and flint up to 8. qwen38 on four cards takes up to 64; each slot above 16 takes about 0.05 GiB of VRAM per card. |
+| `XEN_SLOTS` | `4` | `--slots` | How many requests are decoded at the same time. More requests wait in the queue.<br><br>Gives: + tokens per second in all when several requests run at once.<br>Takes: - speed of each single stream (the streams share every step).<br>KV context: on qwen35 / llama / flint every slot keeps its own state in VRAM, so more slots leave a smaller pool. On qwen38 the pool grows with the slots, up to 4 contexts.<br><br>Limits: qwen38, qwen35 and muse_glimmer up to 16, llama and flint up to 8. qwen38 on four cards takes up to 64; each slot above 16 takes about 0.05 GiB of VRAM per card. |
 | `XEN_CONTEXT` | `262144` | `--context` | The longest conversation ONE request may reach, prompt plus answer. It is the API's `max_model_len`.<br><br>A limit, not a reservation: all slots share the KV pool, and a request takes KV only as it grows.<br><br>Past the trained length (262,144 on qwen35 / qwen38, 524,288 on Nanbeige) the engine turns on YaRN by itself, with the smallest factor that reaches the limit: 524,288 on a 262,144 model = factor 2.00.<br>&bull; qwen35, qwen38 and Nanbeige: each request gets its own factor (`XEN_YARN_TIERS`), so short requests keep the trained numerics.<br>&bull; flint needs no YaRN.<br><br>Limits: up to 1,048,576 tokens. The load refuses a limit whose KV for one request does not fit the cards, and names the largest that does. |
 | `XEN_TP` | `2` | `--tp` | How many cards the model runs on.<br><br>`2`  two cards; they exchange sums every layer<br>`4`  cards 0-3 (nemochonk only)<br>`1`  one card (`XEN_CARD`); the other stays free for a second server<br><br>Gives (2): + decode speed, + prompt reading speed, + KV pool.<br>Takes (2): - both cards.<br>KV context: with one card the whole model sits on it, so far fewer KV tokens fit. |
 | `XEN_CARD` | `0` | `--card` | With one card (`XEN_TP` 1): which card the server runs on, 0 or 1.<br><br>Tip: two servers on different cards and ports serve two copies of the model.<br>Note: each card count keeps its own settings in `models/<id>.tp<N>.env`. Changing this loads that file; `s` saves into it. |
@@ -583,6 +583,7 @@ Read by the server itself like the switches above. Leave them unset in productio
 | variable | meaning |
 | --- | --- |
 | `XEN_PF_LOG` | Diagnostic: one log line per prompt-processing call, part and generation step. |
+| `XEN_MUSE_ANSWER_FALLBACK` | muse_glimmer, only with a tokenizer that has no `<\|message\|>` token: a reply that came out as reasoning alone gives its last message as the answer.<br><br>`on`  the default<br>`off`  such a reply keeps its reasoning and an empty answer |
 | `XEN_PF_PROFILE` | qwen38 diagnostic: times every prompt-processing phase.<br><br>`1`  host time<br>`2`  device time with barriers<br>`3`  GPU clock stamps<br><br>Takes: - prompt reading speed. Never use it to measure speed. |
 | `XEN_QSA_PF_TILES` | qwen38 numerics switch for the prompt's attention.<br><br>`empty`  the faster 8-tile prompt attention (the default)<br>`1`  the generation step's tiling: bit-equal to it<br><br>Gives (1): + bit-equality of prompt reading with generation.<br>Takes (1): - a little prompt reading speed. |
 | `XEN_DEC_PROFILE` | qwen38 diagnostic: GPU clock stamps around every module of the generation step. The log gets one line of times per module every 512 steps.<br><br>Takes: - decode speed. Never use it to measure speed. |
@@ -619,7 +620,7 @@ Read by the server itself like the switches above. Leave them unset in productio
 | `XEN_PF_WIRE_STATS` | qwen38 diagnostic: the largest magnitude each card converted for the 16-bit prompt wire, logged every 4,096 conversions (an operand near the half format's range would show here). |
 | `XEN_MTP_PF_SUM` | qwen38 diagnostic: checksums per card of what the drafter's prompt pass reads after its first launches; equal sums on two paths mean the same bits (XEN_PF_STATE_LIGHT against the copies). |
 
-Not listed by the launcher unless shown (its hidden settings: listed when set or named by a problem): `XEN_PF_LOG`, `XEN_PF_PROFILE`, `XEN_QSA_PF_TILES`, `XEN_DEC_PROFILE`, `XEN_MOE_DEC_KS`, `XEN_HC_DEC_KS`, `XEN_GDN_DEC_KS`, `XEN_EXPERT_STATS`, `XEN_GRAMMAR_DRAFT_LOG`, `XEN_DRAFT_GRAPHS`, `XEN_STEP_GRAPHS_MAX`, `XEN_GRAPH_ROOM_MIB`, `XEN_REQ_LOG`, `XEN_TOOL_PARSE_LOG`, `XEN_PC_LCP_LOG`, `XEN_DEPTH_TRACE`, `XEN_QSA_TRIAL_ROUTE_LOG`, `XEN_QSA_PACK_CHECK`, `XEN_QSA_SCORE_CHECK`, `XEN_PF_DENSE_ONEDNN_LOG`, `XEN_PF_DENSE_ONEDNN_SLOTS`, `XEN_PF_ONEDNN_SLOTS`, `XEN_PF_ONEDNN`, `XEN_PF_ONEDNN_MIN_M`, `XEN_PF_DENSE_ONEDNN`, `XEN_LAUNCH_FORMS`, `XEN_STEP_TRACE`, `XEN_STEP_HOST`, `XEN_STEP_DRAIN`, `XEN_DRAFT_TIME`, `XEN_VRAM_TRACE`, `XEN_GRAPH_LOG`, `XEN_PF_WALL`, `XEN_PF_PHASES`, `XEN_PF_WIRE_STATS`, `XEN_MTP_PF_SUM`.
+Not listed by the launcher unless shown (its hidden settings: listed when set or named by a problem): `XEN_PF_LOG`, `XEN_MUSE_ANSWER_FALLBACK`, `XEN_PF_PROFILE`, `XEN_QSA_PF_TILES`, `XEN_DEC_PROFILE`, `XEN_MOE_DEC_KS`, `XEN_HC_DEC_KS`, `XEN_GDN_DEC_KS`, `XEN_EXPERT_STATS`, `XEN_GRAMMAR_DRAFT_LOG`, `XEN_DRAFT_GRAPHS`, `XEN_STEP_GRAPHS_MAX`, `XEN_GRAPH_ROOM_MIB`, `XEN_REQ_LOG`, `XEN_TOOL_PARSE_LOG`, `XEN_PC_LCP_LOG`, `XEN_DEPTH_TRACE`, `XEN_QSA_TRIAL_ROUTE_LOG`, `XEN_QSA_PACK_CHECK`, `XEN_QSA_SCORE_CHECK`, `XEN_PF_DENSE_ONEDNN_LOG`, `XEN_PF_DENSE_ONEDNN_SLOTS`, `XEN_PF_ONEDNN_SLOTS`, `XEN_PF_ONEDNN`, `XEN_PF_ONEDNN_MIN_M`, `XEN_PF_DENSE_ONEDNN`, `XEN_LAUNCH_FORMS`, `XEN_STEP_TRACE`, `XEN_STEP_HOST`, `XEN_STEP_DRAIN`, `XEN_DRAFT_TIME`, `XEN_VRAM_TRACE`, `XEN_GRAPH_LOG`, `XEN_PF_WALL`, `XEN_PF_PHASES`, `XEN_PF_WIRE_STATS`, `XEN_MTP_PF_SUM`.
 <!-- end of generated: diagnostics -->
 
 ## What the server refuses
@@ -653,7 +654,7 @@ environment, it is ignored with one warning line per setting, since one file may
 | `cards.visible` | `XEN_TP`, `XEN_Q38_TP`, `XEN_CARD` | every model | load | checked by the server | the deployment's cards are not visible |
 | `memory.does-not-fit` | `XEN_SLOTS`, `XEN_CONTEXT`, `XEN_KV_POOL_TOKENS` | every model | plan | checked by the server | the memory plan does not fit the card |
 | `memory.host-ram` | `XEN_HOT`, `XEN_PREFIX_CACHE_GIB` | every model | plan | checked by the server | the host RAM the load pins does not fit the free RAM |
-| `step-rows.wide-on-four-cards` | `XEN_STEP_ROWS` | qwen38, qwen35, llama, flint | settings | checked from the values | (with the values) |
+| `step-rows.wide-on-four-cards` | `XEN_STEP_ROWS` | qwen38, qwen35, llama, flint, muse_glimmer | settings | checked from the values | (with the values) |
 | `slots.past-16-on-four-cards` | `XEN_SLOTS` | qwen38 | settings | `(XEN_SLOTS at least 17 and XEN_Q38_TP not 4 and XEN_Q38_TP not 5)` | more than 16 slots need four cards: XEN_Q38_TP 4 |
 | `decode-moe.w4a8-not-five-cards` | `XEN_DECODE_MOE` | qwen38 | settings | `(XEN_DECODE_MOE w4a8 and XEN_Q38_TP 5)` | five cards decode with the W4A16 experts (the W4A8 decode kernels have no five-card shape): w4a16 or auto |
 | `five-cards.kv-split-tokens` | `XEN_Q38_TP`, `XEN_KV_SPLIT` | qwen38 | settings | `(XEN_Q38_TP 5 and XEN_KV_SPLIT not tokens)` | five cards hold the KV split by tokens<br>fix: XEN_KV_SPLIT tokens (the .tp5.env setup sets it), or XEN_Q38_TP 4 |
@@ -665,9 +666,9 @@ environment, it is ignored with one warning line per setting, since one file may
 | `qsa-prefill-rows.batch` | `XEN_QSA_PREFILL_ROWS` | qwen38 | value | checked by the server | a multiple of the prompt attention's batch |
 | `qsa-prefill.xmx-shape` | `XEN_QSA_PREFILL` | qwen38 | plan | checked by the server | the integer-XMX prompt attention is not built for this KV and head group |
 | `drafter-model.dflash2` | `XEN_DRAFTER_MODEL` | qwen38 | model | checked by the server | config.json does not name DFlash2DraftModel |
-| `drafter-model.this-target` | `XEN_DRAFTER_MODEL` | qwen38, qwen35, llama, flint | model | checked by the server | a drafter for another model (hidden size or layers) |
+| `drafter-model.this-target` | `XEN_DRAFTER_MODEL` | qwen38, qwen35, llama, flint, muse_glimmer | model | checked by the server | a drafter for another model (hidden size or layers) |
 | `experts.cards` | `XEN_HOT`, `XEN_Q38_TP` | qwen38 | plan | checked by the server | the expert options do not fit these cards |
-| `mtp-depth.adapter` | `XEN_MTP_DEPTH` | qwen38, qwen35, llama, flint | load | checked by the server | past the depth the adapter drafts |
+| `mtp-depth.adapter` | `XEN_MTP_DEPTH` | qwen38, qwen35, llama, flint, muse_glimmer | load | checked by the server | past the depth the adapter drafts |
 | `tp-split.uneven-experts` | `XEN_TP_SPLIT` | qwen38 | plan | checked by the server | an uneven split of the routed experts does not run with this checkpoint or these options |
 | `trained-select.int8-v4` | `XEN_TRAINED_QSA_DELTA_DIR` | qwen35 | settings | `(XEN_TRAINED_QSA_DELTA_DIR set and XEN_KV not int8-v4)` | the trained page selection runs on the int8-v4 KV: set XEN_KV int8-v4 |
 | `trained-select.block-drafter` | `XEN_TRAINED_QSA_DELTA_DIR` | qwen35 | settings | `(XEN_TRAINED_QSA_DELTA_DIR set and not (XEN_DRAFTER 1 and XEN_DRAFTER_MODEL set))` | the trained page selection needs a block drafter (XEN_DRAFTER on + XEN_DRAFTER_MODEL) |
@@ -676,14 +677,14 @@ environment, it is ignored with one warning line per setting, since one file may
 | `prefill-attention.onednn-int8-v4` | `XEN_PREFILL_ATTN`, `XEN_KV` | qwen35 | settings | `(XEN_PREFILL_ATTN onednn and XEN_KV int8-v4)` | oneDNN's attention takes the int8 or bf16 KV, not int8-v4 |
 | `page-select.prefill-numerics` | `XEN_PREFILL_SELECT`, `XEN_PREFILL_ATTN` | qwen35 | settings | checked from the values | (with the values) |
 | `tp-split.mlp-two-cards` | `XEN_TP_SPLIT`, `XEN_TP` | qwen35 | settings | `(XEN_TP_SPLIT not even and XEN_TP not 2)` | a split other than even is built for two cards (one card holds every matrix whole): set XEN_TP_SPLIT even, or XEN_TP 2 |
-| `segments.fit-a-step` | `XEN_SEG_ROWS`, `XEN_STEP_ROWS` | qwen35 | settings | `(XEN_SEG_ROWS not 8 and XEN_STEP_ROWS 8)` | 16 rows per sequence need XEN_STEP_ROWS 16 or 32 |
-| `draft-depths.fit-the-rows` | `XEN_DRAFT_DEPTHS` | qwen35, flint | settings | checked from the values | (with the values) |
-| `drafter-model.block-drafter` | `XEN_DRAFTER_MODEL` | qwen35, llama, flint | model | checked by the server | config.json names no block drafter |
-| `lora.adapter` | `XEN_LORA_ADAPTER` | qwen35, llama, flint | model | checked by the server | an adapter this runtime cannot serve |
-| `trained-select.bank` | `XEN_TRAINED_QSA_DELTA_DIR` | qwen35, llama, flint | plan | checked by the server | a trained bank the load cannot read |
-| `kv-pool.after-plan` | `XEN_KV_POOL_TOKENS` | qwen35, llama, flint | plan | checked by the server | the planned pool holds less than one max context |
-| `decode-w4.built-for` | `XEN_DECODE_W4` | qwen35, llama, flint | load | checked by the server | the W4A8 decode GEMMs are not built for these matrices |
-| `tp-split.uneven-mlp` | `XEN_TP_SPLIT` | qwen35, llama, flint | plan | checked by the server | an uneven split of the dense MLP does not run on this arch, card count or with these options |
+| `segments.fit-a-step` | `XEN_SEG_ROWS`, `XEN_STEP_ROWS` | qwen35, muse_glimmer | settings | `(XEN_SEG_ROWS not 8 and XEN_STEP_ROWS 8)` | 16 rows per sequence need XEN_STEP_ROWS 16 or 32 |
+| `draft-depths.fit-the-rows` | `XEN_DRAFT_DEPTHS` | qwen35, flint, muse_glimmer | settings | checked from the values | (with the values) |
+| `drafter-model.block-drafter` | `XEN_DRAFTER_MODEL` | qwen35, llama, flint, muse_glimmer | model | checked by the server | config.json names no block drafter |
+| `lora.adapter` | `XEN_LORA_ADAPTER` | qwen35, llama, flint, muse_glimmer | model | checked by the server | an adapter this runtime cannot serve |
+| `trained-select.bank` | `XEN_TRAINED_QSA_DELTA_DIR` | qwen35, llama, flint, muse_glimmer | plan | checked by the server | a trained bank the load cannot read |
+| `kv-pool.after-plan` | `XEN_KV_POOL_TOKENS` | qwen35, llama, flint, muse_glimmer | plan | checked by the server | the planned pool holds less than one max context |
+| `decode-w4.built-for` | `XEN_DECODE_W4` | qwen35, llama, flint, muse_glimmer | load | checked by the server | the W4A8 decode GEMMs are not built for these matrices |
+| `tp-split.uneven-mlp` | `XEN_TP_SPLIT` | qwen35, llama, flint, muse_glimmer | plan | checked by the server | an uneven split of the dense MLP does not run on this arch, card count or with these options |
 | `step-rows.eight-rows-always` | `XEN_STEP_ROWS` | flint | settings | `(XEN_STEP_ROWS not 8 and XEN_SLOTS at least 9)` | 8-row steps hold at most 8 streams: XEN_SLOTS 1..8 |
 <!-- end of generated: refusals -->
 

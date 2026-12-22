@@ -134,6 +134,10 @@ constexpr std::string_view kSplitPattern =
     R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
 constexpr std::string_view kSplitPatternLM =
     R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+// Muse Glimmer's regex: cased-word alternatives as in kFlintWords, plus \p{N}{1,3} and a
+// punctuation class that also allows a trailing slash (e.g. "and/or").
+constexpr std::string_view kMuseSplitPattern =
+    R"([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
 
 bool is_nl(char32_t c) { return c == U'\r' || c == U'\n'; }
 
@@ -292,10 +296,11 @@ bool decode_base64(std::string_view s, std::string &out) {
   return true;
 }
 
-// End of kFlintWords' match at c[i] inside the piece [i, hi) (the regex sees only the piece), or 0 when nothing matches
-// there (every alternative consumes at least one code point, so 0 is never a real end). Alternatives in order, each with
-// the backtracking its quantifiers imply (leftmost-first, as a backtracking regex engine matches).
-size_t match_flint(const char32_t *c, size_t hi, size_t i) {
+// End of kFlintWords' (or, muse=true, kMuseSplitPattern's) match at c[i] inside the piece [i, hi) (the regex sees only
+// the piece), or 0 when nothing matches there (every alternative consumes at least one code point, so 0 is never a real
+// end). Alternatives in order, each with the backtracking its quantifiers imply (leftmost-first, as a backtracking
+// regex engine matches).
+size_t match_flint(const char32_t *c, size_t hi, size_t i, bool muse = false) {
   auto A = [&](size_t k) { return k < hi && uni::is_case_lead(c[k]); };
   auto B = [&](size_t k) { return k < hi && uni::is_case_tail(c[k]); };
   // (?i:'s|'t|'re|'ve|'m|'ll|'d)? after a word ending at e
@@ -341,14 +346,22 @@ size_t match_flint(const char32_t *c, size_t hi, size_t i) {
   if (lead && i + 1 < hi)
     if (size_t e = word2(i + 1)) return e;
   if (size_t e = word2(i)) return e;
-  // ' ?[\p{P}\p{S}]+[\r\n]*'
+  if (muse && uni::is_number(x)) {  // Muse: \p{N}{1,3}
+    size_t e = i;
+    while (e < hi && e < i + 3 && uni::is_number(c[e])) ++e;
+    return e;
+  }
+  // Flint: ' ?[\p{P}\p{S}]+[\r\n]*'; Muse: ' ?[^\s\p{L}\p{N}]+[\r\n/]*'
   {
     size_t j = hi + 1;
-    if (x == U' ' && i + 1 < hi && uni::is_punct_symbol(c[i + 1])) j = i + 1;
-    else if (uni::is_punct_symbol(x)) j = i;
+    auto other = [&](char32_t ch) {
+      return muse ? (!uni::is_space(ch) && !uni::is_letter(ch) && !uni::is_number(ch)) : uni::is_punct_symbol(ch);
+    };
+    if (x == U' ' && i + 1 < hi && other(c[i + 1])) j = i + 1;
+    else if (other(x)) j = i;
     if (j <= hi) {
-      while (j < hi && uni::is_punct_symbol(c[j])) ++j;
-      while (j < hi && is_nl(c[j])) ++j;
+      while (j < hi && other(c[j])) ++j;
+      while (j < hi && (is_nl(c[j]) || (muse && c[j] == U'/'))) ++j;
       return j;
     }
   }
@@ -476,6 +489,7 @@ struct Tokenizer::Impl {
   bool split_marks = false;  // the pre-tokenizer is kSplitPatternLM
   bool ignore_merges = false;  // BPE ignore_merges: a piece that is itself a vocabulary entry is that one token
   bool flint = false;  // the pre-tokenizer is the Flint sequence (flint_pieces)
+  bool muse = false;   // the pre-tokenizer is Muse Glimmer's cased-word/digit split (kMuseSplitPattern)
   bool tekken = false;  // Mistral tekken.json (Tiktoken-style lowest-rank BPE)
   int32_t tekken_special_count = 0;
   size_t tekken_longest = 0;  // bytes of the longest token
@@ -570,12 +584,14 @@ bool Tokenizer::Impl::load(const std::string &model_dir, std::string &err) {
   const json::Value &split = seq->arr[0], &bl = seq->arr.back();
   const json::Value *pat = is_type(&split, "Split") ? split.get_object("pattern") : nullptr;
   const std::string *rx = pat ? pat->get_string("Regex") : nullptr;
-  if (!flint && (!rx || (*rx != kSplitPattern && *rx != kSplitPatternLM))) return fail("pre_tokenizer: split pattern not implemented");
+  if (!flint && rx && *rx == kMuseSplitPattern) muse = true;
+  if (!flint && !muse && (!rx || (*rx != kSplitPattern && *rx != kSplitPatternLM)))
+    return fail("pre_tokenizer: split pattern not implemented");
   // A Qwen2Tokenizer's pre-tokenizer always splits by kSplitPattern, whatever tokenizer.json says (golden
   // tests/data/tokenizer_golden_lm.json). So the mark-aware split applies only to a kSplitPatternLM
   // tokenizer.json whose tokenizer_config.json names another class.
   split_marks = false;
-  if (!flint && *rx == kSplitPatternLM) {
+  if (!flint && rx && *rx == kSplitPatternLM) {
     std::string cfg_text;
     json::Value cfg;
     const std::string *cls = nullptr;
@@ -1087,6 +1103,21 @@ void Tokenizer::Impl::segment(std::string_view text, std::vector<int32_t> &out, 
     flint_pieces(cps.data(), cps.size(), ends);
     size_t i = 0;
     for (size_t j : ends) {
+      if (ascii) {
+        bpe(text.substr(i, j - i), out);
+      } else {
+        piece.clear();
+        for (size_t k = i; k < j; ++k) uni::append_utf8(cps[k], piece);
+        bpe(piece, out);
+      }
+      i = j;
+    }
+    return;
+  }
+  if (muse) {  // one Split over the whole text (Muse Glimmer), not the Flint three-stage sequence
+    for (size_t i = 0; i < cps.size();) {
+      size_t j = match_flint(cps.data(), cps.size(), i, true);
+      if (j <= i) j = i + 1;  // defensive: every alternative consumes at least one code point
       if (ascii) {
         bpe(text.substr(i, j - i), out);
       } else {
