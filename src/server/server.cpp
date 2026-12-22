@@ -715,6 +715,9 @@ struct Server::Impl final : core::EventSink {
   core::Engine& engine;
   const text::Tokenizer& tok;
   const text::ChatFormat* chat_fmt;
+  // Muse's Jinja template can leave `content` empty while the final answer is the tail of the
+  // reasoning trace. Clients that only render `content` then look silent; lift the answer out.
+  bool muse_answer_fallback = false;
   int listen_fd = -1;
   int epfd = -1;
   int wake_fd = -1;
@@ -776,6 +779,13 @@ struct Server::Impl final : core::EventSink {
 
   Impl(Config c, core::Engine& e, const text::Tokenizer& t, const text::ChatFormat* f)
       : cfg(std::move(c)), engine(e), tok(t), chat_fmt(f) {
+    if (cfg.arch == "muse_glimmer") {
+      // The native parser needs the boundaries even when each delimiter is a special token.
+      // Never infer an answer from prose in a framed self message.
+      for (const char* m : {"<|start|>", "<|message|>", "<|eom|>", "<|eot|>"})
+        if (const int32_t id = tok.token_id(m); id >= 0 && tok.is_special(id)) parser_markup.push_back(id);
+      muse_answer_fallback = tok.token_id("<|message|>") < 0 && util::env_unless_zero("XEN_MUSE_ANSWER_FALLBACK");
+    }
     if (!cfg.media) cfg.limits.max_body_bytes = std::min(cfg.limits.max_body_bytes, kTextOnlyBodyBytes);
     fingerprint = "fp_" + random_hex(16);
     think_end = tok.token_id("</think>");
@@ -787,6 +797,7 @@ struct Server::Impl final : core::EventSink {
       if (const int32_t id = tok.token_id(m); id >= 0 && tok.is_special(id)) parser_markup.push_back(id);
     im_start = tok.token_id("<|im_start|>");
     if (im_start < 0) im_start = tok.token_id("<|assistant|>");  // role-marker templates (flint): the generation prompt's header
+    if (im_start < 0) im_start = tok.token_id("<|start|>");      // Muse's native message header (the generation prompt starts one)
   }
 
   // Structured output: the vocabulary trie is built on first use; compiled grammars are
@@ -2513,12 +2524,28 @@ struct Server::Impl final : core::EventSink {
       const Value* et = kw ? kw->get("enable_thinking") : nullptr;
       opt.reasoning_effort = kw ? kw->get("reasoning_effort") : nullptr;
       static const Value kTrue = Value::boolean(true), kFalse = Value::boolean(false);
+      // Clients that do not know about chat_template_kwargs send the same switch at the top level
+      // (enable_thinking) or as Anthropic-style thinking.type. Honour both when the kwargs did not
+      // set it, so Muse's answer lands in content instead of the reasoning channel.
+      if (!et || et->is_null()) {
+        if (const Value* top = r.get("enable_thinking"); top && !top->is_null()) et = top;
+        else if (const Value* thinking = r.get_object("thinking")) {
+          if (const Value* type = thinking->get("type"); type && type->is_string()) {
+            if (type->str == "disabled") et = &kFalse;
+            else if (type->str == "enabled") et = &kTrue;
+          }
+        }
+      }
       if (const Value* top = r.get("reasoning_effort"); top && !top->is_null() && !(top->is_string() && top->str == "auto")) {
         opt.reasoning_effort = top;
         const bool off = top->is_string() && (top->str == "none" || (top->str == "off" && chat_fmt->effort_off_disables_thinking()));
         if (!et) et = off ? &kFalse : &kTrue;
       }
       if (const Value* d = thinking_default(et, opt.reasoning_effort)) et = d;
+      // A Jinja chat template (Muse runs with XEN_CHAT_TEMPLATE=jinja) may reject the client's
+      // reasoning_effort="none" even though thinking is off. With thinking disabled the effort is
+      // irrelevant, so drop it before rendering instead of failing the request.
+      if (et && et->type == json::Type::boolean && !et->b) opt.reasoning_effort = nullptr;
       // A Messages effort sets the level of a format that has levels, only where thinking stays on: Claude Code sends one
       // with every request, and it must not turn on thinking that the request or the server left off.
       static const Value kLevels[] = {Value::string("low"), Value::string("high"), Value::string("xhigh")};
@@ -2582,6 +2609,7 @@ struct Server::Impl final : core::EventSink {
       if ((!image_urls.empty() || !video_urls.empty()) && !p.media_lane)  // ran as text: it must not hold a text lane with media work
         return send_error({400, "write the image_url / video_url keys of media parts plainly, not with JSON escapes", "BadRequestError", "messages"});
       opt.images = cfg.media != nullptr;
+      opt.muse_media = cfg.arch == "muse_glimmer";  // Muse parts carry only the pad token; wrappers are added below by id
       Value noted;  // the messages with the constraint told (constraint_note)
       {
         bool tell = cfg.constraint_in_prompt;
@@ -2595,6 +2623,15 @@ struct Server::Impl final : core::EventSink {
       std::vector<text::PromptSegment> segments;
       std::string terr;
       if (!chat_fmt->render_segments(*messages, tools, opt, segments, terr)) return send_error({400, terr});
+      // Muse's bundled template leaves the recipient open even with thinking disabled: the model then writes a message to
+      // itself first (its reasoning), hidden from the reply but still spending the request's tokens. A direct answer (no
+      // tools, or tool_choice "none") gets its header before tokenization. With tools the model must pick the recipient, so its message to itself is there
+      // already, empty, and it goes on with a tool, a commentary or the user.
+      if (opt.muse_media && opt.enable_thinking == text::Flag::no && opt.add_generation_prompt && !segments.empty() &&
+          segments.back().special && segments.back().text.ends_with("<|start|>assistant")) {
+        const bool no_tools = choice_mode == "none" || !tools || tools->is_null() || (tools->is_array() && tools->arr.empty());
+        segments.back().text += no_tools ? " to=user<|message|>" : " to=self<|message|><|eom|><|start|>assistant";
+      }
       prompt.clear();
       std::string rendered;  // the whole prompt text (the placeholder-literal path below)
       bool data_segments = false;  // message data tokenized without special tokens (Qwen4): a quoted placeholder is text already
@@ -2667,14 +2704,20 @@ struct Server::Impl final : core::EventSink {
           for (const server::MediaHook::Tokens& f : frames) frame_tokens += f.count;
           if (past_context(frame_tokens)) return context_refusal("video " + std::to_string(k + 1));
           std::vector<int32_t> ids;
+          // Muse wraps the whole video once (200082 ... 200083) and separates its temporal patches with 200087;
+          // every other arch keeps its per-frame <|vision_start|> ... <|vision_end|> expansion unchanged.
+          const int32_t sep = cfg.media->frame_separator();
+          if (sep >= 0) ids.push_back(cfg.media->video_vision_start());
           for (size_t f = 0; f < frames.size(); ++f) {
             if (f < stamps.size())
               for (int32_t t : tok.encode(stamps[f])) ids.push_back(t);
-            ids.push_back(cfg.media->vision_start());
+            if (sep < 0) ids.push_back(cfg.media->vision_start());
             for (int i = 0; i < frames[f].count; ++i) ids.push_back(static_cast<int32_t>(frames[f].base + i));
-            ids.push_back(cfg.media->vision_end());
+            if (sep < 0) ids.push_back(cfg.media->vision_end());
+            else if (f + 1 < frames.size()) ids.push_back(sep);
             p.media.push_back(std::move(frames[f].lease));
           }
+          if (sep >= 0) ids.push_back(cfg.media->video_vision_end());
           vids.push_back(std::move(ids));
         }
         const int32_t pad = cfg.media->image_token(), vpad = cfg.media->video_token();
@@ -2702,7 +2745,10 @@ struct Server::Impl final : core::EventSink {
         size_t k = 0, j = 0;
         for (int32_t t : prompt) {
           if (t == pad) {
+            // Muse's rendered part is pad-only; the arch's own image wrapper ids are inserted here numerically.
+            if (opt.muse_media) expanded.push_back(cfg.media->vision_start());
             for (int i = 0; i < imgs[k].count; ++i) expanded.push_back(static_cast<int32_t>(imgs[k].base + i));
+            if (opt.muse_media) expanded.push_back(cfg.media->vision_end());
             p.media.push_back(std::move(imgs[k].lease));
             ++k;
           } else if (vpad >= 0 && t == vpad) {
@@ -3415,10 +3461,32 @@ struct Server::Impl final : core::EventSink {
                  ch.completion_tokens, raw.size(), tail.c_str());
   }
 
+  // Muse's Jinja template ends its thinking trace with `assistant to=<recipient><answer>`.
+  // When the parser produced no content, that tail is the actual reply; lift it into content.
+  static std::string muse_answer_from_reasoning(const std::string& r) {
+    static constexpr std::string_view marker = "assistant to=";
+    size_t p = r.rfind(marker);
+    if (p == std::string::npos) return {};
+    p += marker.size();
+    for (const char* who : {"user", "self", "tool", "assistant"}) {
+      const size_t n = std::strlen(who);
+      if (r.compare(p, n, who) == 0) { p += n; break; }
+    }
+    if (p < r.size() && r[p] == ':') ++p;
+    while (p < r.size() && (r[p] == ' ' || r[p] == '\t' || r[p] == '\n' || r[p] == '\r')) ++p;
+    return r.substr(p);
+  }
+
   void message_json(const Choice& ch, std::string& s, bool forced = false) const {
+    std::string content = ch.content;
+    // A turn that issued tool calls has no answer yet: the client will call them and ask again.
+    if (content.empty() && muse_answer_fallback && ch.calls.empty() && !ch.reasoning.empty()) {
+      std::string answer = muse_answer_from_reasoning(ch.reasoning);
+      if (!answer.empty()) content = std::move(answer);
+    }
     s += "\"message\":{\"role\":\"assistant\",\"content\":";
-    if (ch.content.empty() && !ch.calls.empty() && !forced) s += "null";
-    else json::write_string(ch.content, s);
+    if (content.empty() && !ch.calls.empty() && !forced) s += "null";
+    else json::write_string(content, s);
     s += ",\"reasoning\":";
     if (ch.reasoning.empty()) s += "null";
     else json::write_string(ch.reasoning, s);
@@ -3740,6 +3808,8 @@ struct Server::Impl final : core::EventSink {
         std::string sse;
         const bool new_lp = g.chat ? ch.lp_content.size() != c0 : ch.lp_tokens.size() != t0;
         if (g.chat) {
+          // The stream path still needs the accumulators: the finishing fallback and usage read them.
+          if (!g.forced) accumulate(ch, deltas);
           stream_deltas(g, ch, idx, deltas, sse);
           if (new_lp) {
             std::string_view v(ch.lp_content);
@@ -3766,8 +3836,18 @@ struct Server::Impl final : core::EventSink {
             // The stream's last choice chunk carries the request's timings, unless the usage chunk follows (it does then).
             std::string timings;
             if (g.remaining == 1 && !g.include_usage) append_timings(g, timings);
-            if (g.chat) choice_chunk(g, idx, sse, "{}", ch.finish, "null", timings);
-            else text_chunk(g, idx, sse, "", ch.finish, "null", timings);
+            if (g.chat) {
+              // Mirror the non-stream fallback: clients that render only content need Muse's
+              // final answer even when thinking was enabled and every delta was reasoning.
+              if (muse_answer_fallback && ch.content.empty() && ch.calls.empty() && !ch.reasoning.empty()) {
+                const std::string answer = muse_answer_from_reasoning(ch.reasoning);
+                if (!answer.empty())
+                  stream_deltas(g, ch, idx, {{text::Delta::content, answer, 0}}, sse);
+              }
+              choice_chunk(g, idx, sse, "{}", ch.finish, "null", timings);
+            } else {
+              text_chunk(g, idx, sse, "", ch.finish, "null", timings);
+            }
           }
         }
         if (!sse.empty()) {

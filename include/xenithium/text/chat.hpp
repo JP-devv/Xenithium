@@ -31,6 +31,9 @@ struct ChatOptions {
   // The server has image input: image_url content parts render as the template's image placeholder (one per
   // image, in message order); false = they are refused (400).
   bool images = false;
+  // Muse Glimmer numbers its media wrapper / pad tokens itself; render its own image / video parts instead of
+  // Qwen's <|vision_start|>... literals (the server inserts the wrappers by id when it expands the placeholders).
+  bool muse_media = false;
 };
 
 // A piece of a rendered prompt. special: template scaffolding, tokenized with special / added-token matching
