@@ -125,6 +125,10 @@ double ev_us(const sycl::event &e) {
   const auto b = e.get_profiling_info<sycl::info::event_profiling::command_end>();
   return static_cast<double>(b - a) * 1e-3;
 }
+// How a prompt call's rows divide between two cards: the halves; arch muse_glimmer rounds the boundary to 4 rows, so the
+// norms hand over codes only and run on the owner's rows at every call length (the other archs keep m / 2, their numerics).
+rt::PairRows pf_pair_rows(const Config &cfg) { return cfg.muse ? rt::PairRows{.step = 4} : rt::PairRows{}; }
+
 }  // namespace
 
 // Arch llama's many-row prefill: the attention bodies built at head_dim 128 are the decode group kernel per 64-row batch
@@ -415,8 +419,8 @@ ModelPrefillBytes model_prefill_bytes(const Config &cfg, const ModelOptions &opt
         .q = static_cast<size_t>(R) * static_cast<size_t>(as.hq()) * k::kQsaDim * 2,
         .sdpa = bytes_if(opt.prefill_attn == k::kGqaAttnSdpa, [&] { return k::gqa_sdpa_scratch_bytes(as, R, cap); }),  // oneDNN's attention
         .page_sets = bytes_if(opt.prefill_select > 0, [&] { return k::gqa_page_sets_bytes(as, R, kPfSelectBlockRows, cap); }),  // the smallest row block's
-        .split_recv = bytes_if(split, [&] { return k::pair_split_recv_elems(R, cfg.hidden) * 4; }),
-        .split_stage = bytes_if(split, [&] { return k::pair_split_recv_elems(R, cfg.hidden) * 2; }),
+        .split_recv = bytes_if(split, [&] { return k::pair_split_recv_elems(R, cfg.hidden, 2, 0, pf_pair_rows(cfg)) * 4; }),
+        .split_stage = bytes_if(split, [&] { return k::pair_split_recv_elems(R, cfg.hidden, 2, 0, pf_pair_rows(cfg)) * 2; }),
         .split_seq_tab = bytes_if(split, [] { return k::kPairSplitSeqTabBytes; }),
         .split_flags = bytes_if(split, [] { return k::kPairSplitFlagBytes; }),
         .wire_inbox = bytes_if(split, [&] { return k::pair_rows_wire_words(R, cfg.hidden) * 4; })};
@@ -808,9 +812,10 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
         if (pr.page_sets)  // the row blocks' page sets, sized for the smallest row block
           k::gqa_page_sets_bind(as, R, kPfSelectBlockRows, static_cast<int>(cap_), dev(*pr.page_sets), a.sel);
         if (pr.split_recv) {  // the two-card sums: split sum (recv, flags, side queue) and the chunk mailbox
-          // pf_split.rows stays the halves on every pair of cards: a GEMM's route goes by the rows of its call (the
+          // pf_split.rows stays the halves on every pair of cards (pf_pair_rows): a GEMM's route goes by the rows of its call (the
           // short-call and oneDNN row thresholds), and the producers and consumers run a card's own rows as one call,
           // so here the boundary is part of the numerics.
+          cd->pf_split.rows = pf_pair_rows(cfg_);
           cd->pf_split.recv = static_cast<float *>(dev(*pr.split_recv));
           cd->pf_split.stage = static_cast<bf16 *>(dev(*pr.split_stage));  // the bf16 wire's stage
           cd->pf_split.bf16 = opt_.prefill_wire_bf16;
@@ -2918,7 +2923,8 @@ MlpWeights Model::mlp_weights(int c, int l) const {
 }
 
 bool Model::pf_codes_only(int m) const {
-  return k::w4a16_pf_a8() && opt_.prefill_a8_keep.empty() && m / 2 > std::max(opt_.prefill_short, 0) + 4 && (cards() == 1 || (m / 2) % 4 == 0);
+  const int cut = cards() == 2 ? k::pair_split_owner_rows(cards_[0]->pf_split, 0, m).hi : m / 2;  // where a split GEMM's second part starts
+  return k::w4a16_pf_a8() && opt_.prefill_a8_keep.empty() && m / 2 > std::max(opt_.prefill_short, 0) + 4 && (cards() == 1 || cut % 4 == 0);
 }
 
 int Model::call_align() const { return k::gqa_attn_fa_tail() == 0 && k::w4a16_pf_onednn() == 0 ? 64 : prefill_chunk(); }

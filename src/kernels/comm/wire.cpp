@@ -243,7 +243,9 @@ sycl::event stamp(sycl::queue &q, uint64_t *at) {
 namespace {
 // The most rows of a two-card split sum of up to rows_max rows that `card` owns. The halves hold the larger half on
 // either card (an odd call's last row is card 1's), as these buffers always did.
-int pair_owner_rows_max(int rows_max, int card, const rt::PairRows &rows) { return rows.even() ? (rows_max + 1) / 2 : rows.most(card, rows_max); }
+int pair_owner_rows_max(int rows_max, int card, const rt::PairRows &rows) {
+  return rows.even() ? ((rows_max + 1) / 2 + rows.step - 1) / rows.step * rows.step : rows.most(card, rows_max);
+}
 }  // namespace
 
 size_t pair_split_recv_elems(int rows_max, int n_max, int cards, int card, const rt::PairRows &rows) {
