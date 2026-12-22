@@ -254,10 +254,10 @@ class Server {
 };
 
 namespace detail {
-// The request's output constraint as one system line for the model (XEN_CONSTRAINT_IN_PROMPT / constraint_in_prompt):
+// The request's output constraint as one line for the model (XEN_CONSTRAINT_IN_PROMPT / constraint_in_prompt):
 // xg_kind = text::XgrammarKind. Empty: nothing to tell.
 std::string constraint_note(const json::Value& schema, bool constrained, bool raw_choice, bool xg_on, int xg_kind, const std::string& xg_source);
-// `messages` with the note added to its system message, or a new system message first
+// `messages` with the note added to the last user message; without one, to the system message, or a new one first
 json::Value with_constraint_note(const json::Value& messages, const std::string& note);
 }  // namespace detail
 

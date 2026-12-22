@@ -637,4 +637,6 @@ environment, it is ignored with one warning line per setting, since one file may
 Request-level features need no setting: structured output (`response_format` json_object /
 json_schema, `guided_json`, `guided_choice`, `structured_outputs` json / choice, `tool_choice`
 required / named) and prompt logprobs (`prompt_logprobs`, echo + logprobs) are on.
-`guided_regex` / `guided_grammar` answer 400.
+`guided_regex`, `guided_grammar`, `structured_outputs` regex / grammar and structural tags need a build with xgrammar
+(`-DXENITHIUM_XGRAMMAR=ON`); without it they answer 400. A client's format that fails mid-request ends the request with an
+error (500, or an error event in a stream).

@@ -3868,6 +3868,8 @@ ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
         {"<tool_call>\n<function=noargs>\n</function>\n</tool_call>", true},
         {"<tool_call>\n<function=click>\n<param x>\n5\n</param>\n</function>\n</tool_call>", false},
         {"<tool_call>\n<function=>\n</function>\n</tool_call>", false},
+        {"<tool_call>\n{\"name\": \"click\", \"arguments\": {}}\n</tool_call>", false},
+        {"<tool_call><function=click>\n</function>\n</tool_call>", false},
         {"<tool_call>\n<function=click\n<parameter=x>\n5\n</parameter>\n</function>\n</tool_call>", false}};
     int s_good = 0, s_bad = 0;
     std::string swhy;
@@ -3877,8 +3879,8 @@ ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
         if ((w.first_rejected < 0) == valid) ++(valid ? s_good : s_bad);
         else swhy += std::string(valid ? " [walking text refused at " + std::to_string(w.first_rejected) : " [broken markup accepted") + ": " + d.substr(0, 60) + "]";
       }
-    expect(ss && s_good == 5 && s_bad == 3, label + ": tool-call syntax tag: " + std::to_string(s_good) + "/5 texts and calls (any name, any values) walk, " +
-                                                std::to_string(s_bad) + "/3 broken markups refused" + (ss ? swhy : " [" + terr + "]"));
+    expect(ss && s_good == 5 && s_bad == 5, label + ": tool-call syntax tag: " + std::to_string(s_good) + "/5 texts and calls (any name, any values) walk, " +
+                                                std::to_string(s_bad) + "/5 broken markups refused (a JSON-style call and other spacing too)" + (ss ? swhy : " [" + terr + "]"));
   }
   {  // a schema inside a tag is the client's data: its "token" keys are neither resolved nor refused
     const char *src = R"({"type":"structural_tag","format":{"type":"json_schema","json_schema":{"const":{"token":"abc"}}}})";

@@ -49,8 +49,8 @@ void glm_turns(std::string text, std::vector<text::PromptSegment> &out) {
 }
 
 // The structural tag of xgrammar's qwen_3_5 builtin (builtin_structural_tag.py) for Qwen XML tool calls
-// (<tool_call>\n<function=NAME>\n<parameter=K>\nV\n</parameter>...): once the model writes "<tool_call>\n<function="
-// the call is one of the offered tools' names, then that tool's parameters (qwen_xml: a string raw, anything else as
+// (<tool_call>\n<function=NAME>\n<parameter=K>\nV\n</parameter>...): once the model writes "<tool_call>"
+// the call is in that form and is one of the offered tools' names, then that tool's parameters (qwen_xml: a string raw, anything else as
 // JSON) with their schema's names, types and required set. Reasoning markers stay outside it.
 // The markup alone (XEN_TOOL_GRAMMAR syntax): "<function=" any name ">\n", then any number of "<parameter=" any name
 // ">\n" any text "\n</parameter>\n", then the call's end; the name and the values are the model's.
@@ -113,7 +113,7 @@ Value qwen_xml_tool_grammar(const Value &tools, bool parallel_calls, bool strict
   }
   if (tags.arr.empty()) return Value();
   Value trig = Value::array(), ex = Value::array();
-  trig.push(Value::string("<tool_call>\n<function="));
+  trig.push(Value::string("<tool_call>"));  // the opening alone: other spacing or a JSON-style call cannot follow it
   ex.push(Value::string("<think>"));
   ex.push(Value::string("</think>"));
   Value fmt = Value::object();

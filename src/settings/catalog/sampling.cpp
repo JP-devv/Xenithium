@@ -79,8 +79,9 @@ constexpr Setting kEntries[] = {
          "`off`  the prompt as sent\n"
          "\n"
          "Gives: + field accuracy (JSON-schema extraction 94-97% -> 99.6-100% on Qwen4), shorter answers. Takes: - the line's prompt tokens "
-         "(a schema's size).\n"
-         "Output: changes for constrained requests (a different prompt)."},
+         "(a schema's size); the line moves to each turn's last user message, so the prefix cache reuses a constrained conversation "
+         "only up to the previous user message.\n"
+         "Output: changes for constrained requests (a different prompt), in builds without xgrammar too."},
     {.key = "XEN_TOOL_GRAMMAR", .flag = "--tool-grammar", .label = "Constrain tool calls", .group = Group::sampling, .kind = Kind::choice,
      .bounds = {.choices = kToolGrammarChoices}, .bind = bind<&serve::Options::tool_grammar>(), .value_hint = "off|syntax|strict",
      .stub_reads = true,
@@ -88,12 +89,13 @@ constexpr Setting kEntries[] = {
          "call is constrained once the model starts one. Text and reasoning stay free. A request's tool_grammar (\"off\" / \"syntax\" / "
          "\"strict\", or true = strict / false = off) overrides it.\n"
          "\n"
-         "`syntax`  the default: every call is well-formed (its markup opens and closes, one function line, parameter blocks), so it "
-         "always parses; the tool name and the values are the model's, so a client still sees an unknown tool or a wrong value\n"
+         "`syntax`  the default: a call that opens with <tool_call> is well-formed (its markup closes, one function line, "
+         "parameter blocks), so it parses unless max_tokens cuts it; the tool name and the values are the model's, so a client still sees an unknown tool or a wrong value\n"
          "`strict`  also one of the offered tools' names, then that tool's parameters with their names, types and required set\n"
          "`off`  calls as the model writes them\n"
          "\n"
-         "Gives: + no unparseable calls (syntax); + no unknown tool, misnamed or missing parameter or wrong type (strict). Takes: - a "
+         "Not covered: a call the model starts inside its reasoning (before </think>), or without <tool_call>. The parser still reads those.\n"
+         "Gives: + no malformed markup in the calls it covers (syntax); + no unknown tool, misnamed or missing parameter or wrong type (strict). Takes: - a "
          "grammar compile per distinct tool list (cached).\n"
          "Output: changes for tool calls the model would have written malformed."},
     {.key = "XEN_THINKING", .flag = "--thinking", .label = "Thinking", .group = Group::sampling, .kind = Kind::choice,
