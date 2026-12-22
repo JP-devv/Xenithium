@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdlib>
 #include <stdexcept>
 
 #include <sycl/ext/intel/esimd.hpp>
@@ -555,10 +554,10 @@ sycl::event merge_d(sycl::queue &q, const GqaShape &s, int rows, int ldy, const 
     const SegRow sr = seg_row(rec, rstride, seg_rows, r);
     const int nsel = sel_n ? sel_n[(Trained ? r : sr.seg) * hkv + kvh] : 0;
     const int ntok = seg_vpos(rec, rstride, sr) + 1, ntiles = nsel > 0 ? nsel : (ntok + kTile - 1) / kTile;  // a tree row's splits by its depth
-    // windowed: the row's tiles lo .. its last, tile t in split t % kGqaWinSplits (in tile order)
+    // windowed: the row's tiles lo .. its last, tile t in split t % gqa_win_splits(win) (in tile order)
     const int wlo = win > 0 ? (ntok > win ? ntok - win : 0) / kTile : 0;
     const int nt = win > 0 ? (ntok - 1) / kTile - wlo + 1 : cut_nsp(ntiles, (Trained && nsel > 0) ? sel_tps(ntiles) : cut_tps(ntiles));
-    auto split_of = [=](int t) SYCL_ESIMD_FUNCTION { return win > 0 ? (wlo + t) % kGqaWinSplits : t; };
+    auto split_of = [=](int t) SYCL_ESIMD_FUNCTION { return win > 0 ? (wlo + t) % gqa_win_splits(win) : t; };
     const float *pb = part + (static_cast<size_t>(r * hkv + kvh) * kGqaSplits * G + hh) * kPartStride;
     const uint32_t ts = static_cast<uint32_t>(G * kPartStride);  // floats between splits
     esimd::simd<float, kGqaSplits> mv, lv;
@@ -567,7 +566,7 @@ sycl::event merge_d(sycl::queue &q, const GqaShape &s, int rows, int ldy, const 
       const esimd::simd<uint32_t, kL> t = esimd::simd<uint32_t, kL>(b * kL, 1);
       const esimd::simd_mask<kL> live = t < static_cast<uint32_t>(nt);
       esimd::simd<uint32_t, kL> tw = t;
-      if (win > 0) tw = (t + static_cast<uint32_t>(wlo)) % static_cast<uint32_t>(kGqaWinSplits);
+      if (win > 0) tw = (t + static_cast<uint32_t>(wlo)) % static_cast<uint32_t>(gqa_win_splits(win));
       const esimd::simd<uint32_t, kL> off = esimd::merge(tw, esimd::simd<uint32_t, kL>(0), live) * (ts * 4) + D * 4;
       mv.template select<kL, 1>(b * kL) = esimd::gather<float, kL>(pb, off);
       lv.template select<kL, 1>(b * kL) = esimd::gather<float, kL>(pb, off + 4);
@@ -655,7 +654,7 @@ sycl::event merge_sp(sycl::queue &q, const GqaShape &s, int rows, const SegW &sw
       const int t = i + kI * k;
       mj[k] = -INFINITY, lj[k] = 0.f;
       if (t < nt) {
-        const int sp = win > 0 ? (wlo + t) % kGqaWinSplits : t;
+        const int sp = win > 0 ? (wlo + t) % gqa_win_splits(win) : t;
         const esimd::simd<float, 4> ml = esimd::block_load<float, 4>(pb + static_cast<size_t>(sp) * ts + D);
         mj[k] = ml[0], lj[k] = ml[1];
         mloc = mloc > mj[k] ? mloc : mj[k];
@@ -675,7 +674,7 @@ sycl::event merge_sp(sycl::queue &q, const GqaShape &s, int rows, const SegW &sw
     for (int k = 0; k < kPer; ++k) {
       const int t = i + kI * k;
       if (t < nt) {
-        const int sp = win > 0 ? (wlo + t) % kGqaWinSplits : t;
+        const int sp = win > 0 ? (wlo + t) % gqa_win_splits(win) : t;
         const esimd::simd<float, 1> e = esimd::exp(esimd::simd<float, 1>(mj[k] - M));
         o += esimd::block_load<float, D>(pb + static_cast<size_t>(sp) * ts) * e[0];
         l += lj[k] * e[0];
@@ -818,7 +817,7 @@ static bool gqa_weights_ok(const GqaShape &s, const GqaWeights &w) {
   // the built shapes: qwen35 (256, gate, (1 + w) norms), llama (128, no gate, no norms, rot 128), flint (128, no gate,
   // plain norms, rot 128 or 0, window, sinks), Muse (128, separate gate, weightless norms + query scale, rot 128 / 0)
   if (s.head_dim != kD && (s.head_dim != 128 || (s.gate && !s.muse) || (s.qk_norm && s.norm_plus1) || (s.rot != 128 && s.rot != 0))) return false;
-  if (s.window < 0 || (s.window > 0 && (s.window + kStepRows8 - 2) / kTile + 2 > kGqaWinSplits)) return false;  // a group's tiles fit the splits
+  if (s.window < 0 || (s.window > 0 && gqa_win_splits(s.window) > kGqaWinSplits)) return false;  // a group's tiles fit the splits
   if (w.dense())
     return w.o_d.valid() && w.qkv_d.n >= s.qkv_n() && w.qkv_d.k == s.hidden && w.o_d.n == s.hidden && w.o_d.k == s.o_k();
   return w.qkv.valid() && w.o.valid() && w.qkv.n >= s.qkv_n() && w.qkv.k == s.hidden && w.o.n == s.hidden && w.o.k == s.o_k();
@@ -1031,8 +1030,8 @@ GqaEvents gqa_decode(sycl::queue &q, const GqaShape &s, int rows, const bf16 *x,
                     seg_size(rows, step.seg_rows) > kTreeRows))
     throw std::invalid_argument("gqa_decode: a tree step runs on records, the dense group kernel, int8 / int8-v4 / bf16 KV at head_dim 256, <= 16 rows per segment");
   // grid splits: the most any row can use (positions < pos_bound); idle work-groups return at once. Windowed: one per
-  // tile slot (kGqaWinSplits)
-  const int ns = s.window > 0 ? kGqaWinSplits : std::min(kGqaSplits, (step.pos_bound + kTile - 1) / kTile);
+  // tile slot (gqa_win_splits)
+  const int ns = s.window > 0 ? gqa_win_splits(s.window) : std::min(kGqaSplits, (step.pos_bound + kTile - 1) / kTile);
   GqaEvents e;
   e.qkv = w.dense() ? dense_gemm(q, rows, x, w.qkv_d, sc.y, qkv_ks) : w4a16_gemm_rows(q, rows, x, w.qkv.w, w.qkv.scales, sc.y, w.qkv.n, w.qkv.k, qkv_ks);
   if (w.lora && w.lora->qkv()) e.qkv = gqa_lora_qkv(q, rows, x, w, sc.y);  // before the norms / rope
@@ -1332,7 +1331,7 @@ GqaEvents gqa_rows(sycl::queue &q, const GqaShape &s, int m, const bf16 *x, cons
     const GqaScratch v{sc.y + static_cast<size_t>(b0) * ldy, sc.q + static_cast<size_t>(b0) * hq * s.head_dim, sc.part, sc.attn + static_cast<size_t>(b0) * ok,
                        sc.partial};
     const SegW sw{pos4 + b0 / 4, 0, 0, w.sinks};
-    const int ns = s.window > 0 ? kGqaWinSplits : std::min(kGqaSplits, (pos0 + b0 + rows + kTile - 1) / kTile);
+    const int ns = s.window > 0 ? gqa_win_splits(s.window) : std::min(kGqaSplits, (pos0 + b0 + rows + kTile - 1) / kTile);
     // the decode path's group attention (a row's bits = a decode step's for the same projections)
     const GqaGroup gg = gqa_attn_group(s, rows, pos0 + b0 + rows);
     e.attn = gg.grf == 128 ? attn_seg128(q, s, rows, c, sw, v, ns, gg.rows, gg.pf) : gqa_attn_seg_xl(q, s, rows, c, sw.rec, 0, 0, v.q, v.part, ns, gg.rows, gg.pf);

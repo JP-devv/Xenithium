@@ -48,9 +48,13 @@ namespace xenithium::kernels {
 using gqa_bf16 = sycl::ext::oneapi::bfloat16;
 
 inline constexpr int kGqaSplits = 64;  // most context splits per (row, kv head)
-// A windowed layer's splits (GqaShape::window): a row's window spans <= kGqaWinSplits-1 tiles. Muse's
-// window is 2048 tokens (= 32 tiles of 64); a group of rows spans one more, so 40 covers it.
+// A windowed layer's splits (GqaShape::window), one per tile of 64 tokens: the tiles a group of 8 rows can span, at least
+// 16 (arch flint's), at most kGqaWinSplits (arch muse_glimmer's window of 2,048 takes 34).
 inline constexpr int kGqaWinSplits = 40;
+constexpr int gqa_win_splits(int window) {
+  const int span = (window + 8 - 2) / 64 + 2;
+  return span < 16 ? 16 : span;
+}
 // Page-selected decode attention (opt-in). A page's keys are bounded per kv head by their
 // elementwise min / max (GqaCache::kmin / kmax, kept by every K write when allocated); a step with GqaStep::select = B pages
 // scores every page of a segment's context per kv head by the largest over its rows' q heads of the page score below,
@@ -82,8 +86,8 @@ struct GqaShape {
   // Arch flint (Recursive Flint: 32 q / 4 kv heads x 128, grp 8): plain q / k norms (w x norm(x), not (1 + w)); rot 128
   // on its sliding layers, 0 (no positional encoding) on its full ones; window = the sliding layers' tokens (513: the
   // row's own token and the 512 before it; 0 = the whole context); learned sinks (GqaWeights::sinks).
-  // A windowed layer's splits are its tiles: tile t's partial goes to split t % kGqaWinSplits (a row's window spans
-  // <= kGqaWinSplits - 1 tiles, a group of 8 rows one more), so a row's bits stay its own; its KV may be a ring
+  // A windowed layer's splits are its tiles: tile t's partial goes to split t % gqa_win_splits(window) (a row's window spans
+  // one tile less than that, a group of 8 rows all of them), so a row's bits stay its own; its KV may be a ring
   // (GqaCache::ring_pages).
   bool norm_plus1 = true;
   // Arch muse_glimmer: `gate` selects the sigmoid output gate, but its columns come from a separate
