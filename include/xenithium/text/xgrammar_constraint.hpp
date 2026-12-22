@@ -1,5 +1,5 @@
 // Structured output through xgrammar (https://github.com/mlc-ai/xgrammar, Apache-2.0): regular expressions, grammars
-// (xgrammar's EBNF, as llama.cpp's GBNF, or Lark), structural tags, and the JSON schemas the native grammar
+// (xgrammar's EBNF or Lark), structural tags, and the JSON schemas the native grammar
 // (json_constraint.hpp) cannot express. Opt-in at build time: -DXENITHIUM_XGRAMMAR=ON with XENITHIUM_XGRAMMAR_SOURCE =
 // an xgrammar checkout (its dlpack and picojson submodules initialised). Without it every compile answers an error
 // that says so (the server turns it into a 400), and xgrammar_available() is false.
@@ -41,14 +41,14 @@ class XgrammarVocab {
 };
 
 enum class XgrammarKind : uint8_t {
-  regex,           // the whole output matches the expression (Rust regex syntax, as vLLM)
-  grammar,         // EBNF with a `root` rule, or Lark with a `start` rule (told apart as vLLM does)
+  regex,           // the whole output matches the expression (Rust regex syntax)
+  grammar,         // EBNF with a `root` rule, or Lark with a `start` rule (told apart by grammar_is_lark)
   structural_tag,  // xgrammar's structural tag JSON ({"type": "structural_tag", "format": ...})
   json_schema,     // a JSON schema (the fallback for schemas the native grammar refuses)
 };
 const char *xgrammar_kind_name(XgrammarKind k);
 
-// True when the text looks like a Lark grammar rather than EBNF (vLLM's grammar_is_likely_lark).
+// True when the text looks like a Lark grammar rather than EBNF: no line defines a rule with `::=`.
 bool grammar_is_lark(const std::string &grammar);
 
 // A second way to start before start_after (a tool call opened inside the reasoning): `token`, once the model's own tokens

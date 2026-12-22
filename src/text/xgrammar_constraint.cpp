@@ -26,7 +26,7 @@ const char *xgrammar_kind_name(XgrammarKind k) {
   return "?";
 }
 
-// vLLM's grammar_is_likely_lark: Lark unless a line (comments `#` / `//` removed) defines a rule with `::=`.
+// Lark unless a line (comments `#` / `//` removed) defines a rule with `::=`.
 bool grammar_is_lark(const std::string &g) {
   if (g.empty()) return false;
   size_t from = 0;
@@ -152,7 +152,7 @@ bool resolve_token_names(json::Value &v, const Tokenizer &tok, const std::vector
   return true;
 }
 
-// vLLM's older structural tag ({"structures": [{"begin", "schema", "end"}], "triggers": [...]}) -> xgrammar's format.
+// The older structural tag form ({"structures": [{"begin", "schema", "end"}], "triggers": [...]}) -> xgrammar's format.
 json::Value structural_tag_format(const json::Value &in) {
   const json::Value *st = in.get_array("structures");
   if (!st || in.get("format")) return in;
