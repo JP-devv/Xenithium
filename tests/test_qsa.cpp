@@ -1249,8 +1249,10 @@ void test_rows(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int p0, int M,
 // head): the heads split (6 of a kv head's 12 per card) == the one-card rows bit for bit (a head's arithmetic does not
 // depend on the other heads of its work-group), the split by tokens within the same bound.
 // means: the int8-v4 centred form (with_v_means; the pair of a kv head holds the same means)
-void test_rows_cards(xenithium::Fabric &f, k::QsaKv kv, int p0, int M, bool split = false, bool xmx = false, bool means = false) {
-  const Model m = means ? with_v_means(make_int_model(2560, 29), 61) : make_int_model(2560, 29);
+// hidden, q_heads: the model's (24 q heads: Flash-Next's 12 per kv head; 16 at hidden 2048: Qwen4's 8, the split by tokens only)
+void test_rows_cards(xenithium::Fabric &f, k::QsaKv kv, int p0, int M, bool split = false, bool xmx = false, bool means = false, int hidden = 2560,
+                     int q_heads = 24) {
+  const Model m = means ? with_v_means(make_int_model(hidden, 29, q_heads), 61) : make_int_model(hidden, 29, q_heads);
   const int C = static_cast<int>(f.size()), H = m.s.hidden, B = k::kQsaRowsBatch, R4 = M + 4;
   std::mt19937 rng(7300u + p0 + M);
   std::uniform_int_distribution<int> xi(-4, 4);
@@ -2279,7 +2281,7 @@ int main() {
     }
     // Qwen4-35B-A3B's group: 16 q / 2 kv heads = 8 q heads per kv head, one 8-row DPAS call (one card: 2 kv heads x 8; two
     // cards: one kv head and its 8 q heads each)
-    // (sections g8, g8-trees, g8-rows)
+    // (sections g8, g8-trees, g8-rows, g8-cards)
     {
       const Model m8 = make_model(2048, 31, 16);
       const char *t8 = "group 8 (h 2048, 16 q / 2 kv heads)";
@@ -2296,6 +2298,17 @@ int main() {
         const Model im8 = make_int_model(2048, 33, 16);
         test_rows(f, im8, k::QsaKv::i8, 6, 37, "group 8, integer data,");
         for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_rows(f, im8, kv, 2000, 300, "group 8, integer data,");
+      }
+      if (loader.size() >= 4 && section("g8-cards")) {  // four cards, the KV split by tokens: 4 q heads a card, the kv head's 8 in a work-group
+        xenithium::Fabric f4(loader, {0, 1, 2, 3});
+        for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_cards_split(f4, m8, kv, (std::string("group 8, ") + kv_name(kv)).c_str());
+        for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::i8v4}) {
+          test_trees(f4, 4, m8, kv, {3000}, "group 8 trees, KV split by tokens", true);
+          for (const bool xmx : {false, true}) test_rows_cards(f4, kv, 2000, 300, true, xmx, false, 2048, 16);
+          test_rows_cards(f4, kv, 3000, 600, true, true, false, 2048, 16);  // past 512 blocks: the selection
+        }
+        test_rows_cards(f4, k::QsaKv::i8v4, 0, 300, true, true, false, 2048, 16);  // position 0: no token on side 1
+        test_rows_cards(f4, k::QsaKv::i8v4, 2000, 300, true, true, true, 2048, 16);  // centred
       }
       if (section("g8-mrope")) {  // M-RoPE rows at block-aligned and unaligned starts, short and long calls
         const Model im8 = make_int_model(2048, 33, 16);

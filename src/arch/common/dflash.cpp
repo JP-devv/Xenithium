@@ -199,7 +199,7 @@ DFlashVram DFlash::vram(const std::string &dir, const std::string &target_dir, c
   }
   const int step_rows = opt.rows > 0 ? opt.rows : kRows;
   const double fcols = static_cast<double>(cfg.target_layers.size()) * cfg.hidden / cards;
-  v.snap_ring_bytes = ring_slot_bytes_of(cfg.layers, dflash_ring_rows(cfg.window, step_rows), cfg.kv_heads / cards);
+  v.snap_ring_bytes = ring_slot_bytes_of(cfg.layers, dflash_ring_rows(cfg.window, step_rows), dflash_card_kv_heads(cfg.kv_heads, cards));
   v.slot_bytes = static_cast<double>(v.snap_ring_bytes) + (opt.ctx_defer > 0 ? opt.ctx_defer * fcols * 2 : 0.0);
   v.capacity_bytes = static_cast<double>(rope_bytes(capacity));
   v.prompt_bytes = static_cast<double>(opt.prefill_rows) * fcols * 2;
@@ -222,11 +222,11 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
   for (int l : cfg_.target_layers)
     if (l < 0 || l + 1 >= tcfg.layers) throw std::runtime_error("dflash: a target layer id past the target's layers - 1");
   const int H = cfg_.hidden, L = cfg_.layers, D = k::kDfDim;
-  if ((cfg_.q_heads % C) || (cfg_.kv_heads % C) || (cfg_.inter % C) || (static_cast<int64_t>(cfg_.target_layers.size()) * H) % (C * 128))
+  if (!dflash_heads_split(cfg_.q_heads, cfg_.kv_heads, C) || (cfg_.inter % C) || (static_cast<int64_t>(cfg_.target_layers.size()) * H) % (C * 128))
     throw std::runtime_error("dflash: heads / intermediate / features must split over the cards");
   cap_ = capacity;
   hq_ = cfg_.q_heads / C;
-  hkv_ = cfg_.kv_heads / C;
+  hkv_ = dflash_card_kv_heads(cfg_.kv_heads, C);
   ipc_ = cfg_.inter / C;
   fcols_ = static_cast<int>(cfg_.target_layers.size()) * H / C;
   const int step_rows = opt.rows > 0 ? opt.rows : kRows;

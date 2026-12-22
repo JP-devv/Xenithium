@@ -250,6 +250,8 @@ int main() {
     bool equal = s5.cards == 5;
     for (int card = 0; card < 5 && equal; ++card) equal = s5[card].start == 128 * card && s5[card].len == 128;
     CHECK(equal && q::expert_spans_text(flash, s5) == "128:128:128:128:128 of 640 expert columns", "five cards: 128 expert columns per card");
+    flash.moe_inter = 512;  // Qwen4-35B-A3B's
+    CHECK(q::expert_spans_text(flash, q::expert_spans(flash, 5)) == "96:96:96:96:128 of 512 expert columns", "five cards of 512 columns: 96 on the attention cards, 128 on the fifth");
   }
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
   return g_failures ? 1 : 0;

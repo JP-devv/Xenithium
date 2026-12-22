@@ -1,6 +1,6 @@
 // Xenithium · the QSA prefill attention on integer XMX for the KV split by tokens as one launch over a call's rows
 // (qsa_pf_xmx.hpp qsa_attn_pf_xmx_whole): two cards per kv head, int8 K and int8 or int4 V, 12 q heads per kv head
-// (Flash-Next on four or five cards).
+// (Flash-Next on four or five cards) or 8 (Qwen4-35B-A3B there).
 //
 // qsa_pf_xmx.cpp's qsa_attn_pf_xmx takes the same shape by batches of rows (QsaPfXmxSplit). This form runs every row of
 // the call in one launch after every select (qsa.cpp qsa_rows' whole path), makes q's codes in the work-group (no q
@@ -18,6 +18,7 @@
 #include <functional>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 #include <sycl/ext/intel/esimd.hpp>
 
@@ -79,10 +80,10 @@ inline void nib_transpose8(esimd::simd<uint32_t, 256> &t) SYCL_ESIMD_FUNCTION {
   }
 }
 
-// ---- the split by tokens (QsaShape::kv_ways() 2: two cards per kv head), int8 K, int8 or int4 V, 12 q heads ----
+// ---- the split by tokens (QsaShape::kv_ways() 2: two cards per kv head), int8 K, int8 or int4 V, 12 or 8 q heads ----
 // A work-group = one row (the card's one kv head), four items over the card's half of the row's selection: the positions
 // t with t % 2 == side in attn's SPLIT order (two of each selected block's four tokens, then the open block's), from the
-// half pages. The 12 q heads (the pair's 6 + 6) run as 8 + 4 DPAS rows. q's codes are made in the work-group (one
+// half pages. The 12 q heads (the pair's 6 + 6) run as 8 + 4 DPAS rows, 8 (4 + 4) as one 8-row call. q's codes are made in the work-group (one
 // work-group per (row, kv head): the same as once per (row, kv head)). The row's final states go to the pair as attn's
 // kWhole sends them: an own head's (o, max, sum) to pend, a partner's head's to its inbox slot (o unnormalized over this
 // half; pair_combine follows).
@@ -100,7 +101,7 @@ inline void nib_transpose8(esimd::simd<uint32_t, 256> &t) SYCL_ESIMD_FUNCTION {
 //   the V bytes. o stays in the rotated basis: pair_combine rotates the pair's sum back (qsa.cpp, VROT), as after
 //   attn's kWhole.
 
-template <bool V4>
+template <bool V4, int G>
 class QsaPfXmxWholeK;
 
 // the pair's mailbox slot of (parity, row, own head h of hq), words (qsa.cpp's pair_slot)
@@ -108,13 +109,15 @@ inline size_t sp_pair_slot(int parity, int rows_max, int row, int hq, int h) {
   return ((static_cast<size_t>(parity) * rows_max + row) * hq + h) * kQsaPairWords;
 }
 
-template <bool V4>
+template <bool V4, int G>
 sycl::event attend_split(sycl::queue &q, int rows, int side, const QsaCache &c, const int32_t *rec, int rstride, int seg_rows, const int32_t *sel,
                          const int32_t *sel_n, const qsa_bf16 *qrows, float *pend, uint32_t *peer_inbox, int pair_rows, int pair_parity) {
   // (these shadow the 8-head form's names)
-  constexpr int kG = 12;
+  constexpr int kG = G;
+  constexpr bool kRows4 = kG > 8;                   // heads 8 .. 11: a second, 4-row DPAS
+  static_assert(kG == 12 || kG == 8, "8 + 4 DPAS rows, or 8");
   constexpr int kOwn = kG / 2;
-  constexpr int kHPI = kG / kDQ;                    // 3 heads per item (q codes, softmax, P codes)
+  constexpr int kHPI = kG / kDQ;                    // 3 (2) heads per item (q codes, softmax, P codes)
   constexpr int kQcPart = kNGrp * kG * kGrp;        // 3,072: one digit of q's codes [group 8][head 12][32] int8
   constexpr int kTsOff = 0;                         // token slots [2 parities][64]
   constexpr int kVsOff = kTsOff + 2 * kStep * 4;    // int8 V: the tokens' V scales [2 parities][64]
@@ -128,7 +131,7 @@ sycl::event attend_split(sycl::queue &q, int rows, int side, const QsaCache &c, 
   constexpr int kQsOff = kQcOff + 3 * kQcPart;      // q scales [16]
   constexpr int kSlm = kQsOff + 16 * 4;
   static_assert(kDgOff % 16 == 0 && kQcOff % 16 == 0 && kQsOff % 16 == 0 && kSlm <= 65536, "SLM blocks on 16-byte bounds");
-  static_assert(kG == kDQ * kHPI && kNT == 4, "three heads per item, four 16-dim tiles per item");
+  static_assert(kG == kDQ * kHPI && kNT == 4, "whole heads per item, four 16-dim tiles per item");
   [[maybe_unused]] constexpr float kV4Code = 65535.f;  // int8-v4: the largest P code
   const uint32_t *kp = reinterpret_cast<const uint32_t *>(c.k);
   const uint8_t *vp = c.v;
@@ -136,7 +139,7 @@ sycl::event attend_split(sycl::queue &q, int rows, int side, const QsaCache &c, 
   [[maybe_unused]] const uint32_t *vsp4 = reinterpret_cast<const uint32_t *>(c.vs);  // int8-v4: bf16 scale pairs, kScDw dwords per token
   const int32_t *pages0 = c.pages;
   const int slot_pages = c.slot_pages;
-  return q.parallel_for<QsaPfXmxWholeK<V4>>(
+  return q.parallel_for<QsaPfXmxWholeK<V4, G>>(
       sycl::nd_range<1>(static_cast<size_t>(rows) * kDQ, kDQ), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlm>();
         const int r = static_cast<int>(it.get_group(0)), dq = static_cast<int>(it.get_local_id(0)), d0 = dq * kDims;
@@ -241,21 +244,23 @@ sycl::event attend_split(sycl::queue &q, int rows, int side, const QsaCache &c, 
                 esimd::simd<uint32_t, 64> a0 = esimd::slm_block_load<uint32_t, 64>(qo);
                 esimd::simd<uint32_t, 64> a1 = esimd::slm_block_load<uint32_t, 64>(qo + kQcPart);
                 esimd::simd<uint32_t, 64> a2 = esimd::slm_block_load<uint32_t, 64>(qo + 2 * kQcPart);
-                esimd::simd<uint32_t, 32> c0 = esimd::slm_block_load<uint32_t, 32>(qo + 8 * kGrp);
-                esimd::simd<uint32_t, 32> c1 = esimd::slm_block_load<uint32_t, 32>(qo + kQcPart + 8 * kGrp);
-                esimd::simd<uint32_t, 32> c2 = esimd::slm_block_load<uint32_t, 32>(qo + 2 * kQcPart + 8 * kGrp);
                 ah = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8, 128, 512, 256>(
                     ah, bb, esimd::simd<int8_t, 256>(a0.template bit_cast_view<int8_t>()));
                 amd = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8, 128, 512, 256>(
                     amd, bb, esimd::simd<int8_t, 256>(a1.template bit_cast_view<int8_t>()));
                 alo = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8, 128, 512, 256>(
                     alo, bb, esimd::simd<int8_t, 256>(a2.template bit_cast_view<int8_t>()));
-                bh = xmx::dpas<8, 4, int32_t, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8, 64, 512, 128>(
-                    bh, bb, esimd::simd<int8_t, 128>(c0.template bit_cast_view<int8_t>()));
-                bmd = xmx::dpas<8, 4, int32_t, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8, 64, 512, 128>(
-                    bmd, bb, esimd::simd<int8_t, 128>(c1.template bit_cast_view<int8_t>()));
-                blo = xmx::dpas<8, 4, int32_t, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8, 64, 512, 128>(
-                    blo, bb, esimd::simd<int8_t, 128>(c2.template bit_cast_view<int8_t>()));
+                if constexpr (kRows4) {
+                  esimd::simd<uint32_t, 32> c0 = esimd::slm_block_load<uint32_t, 32>(qo + 8 * kGrp);
+                  esimd::simd<uint32_t, 32> c1 = esimd::slm_block_load<uint32_t, 32>(qo + kQcPart + 8 * kGrp);
+                  esimd::simd<uint32_t, 32> c2 = esimd::slm_block_load<uint32_t, 32>(qo + 2 * kQcPart + 8 * kGrp);
+                  bh = xmx::dpas<8, 4, int32_t, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8, 64, 512, 128>(
+                      bh, bb, esimd::simd<int8_t, 128>(c0.template bit_cast_view<int8_t>()));
+                  bmd = xmx::dpas<8, 4, int32_t, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8, 64, 512, 128>(
+                      bmd, bb, esimd::simd<int8_t, 128>(c1.template bit_cast_view<int8_t>()));
+                  blo = xmx::dpas<8, 4, int32_t, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8, 64, 512, 128>(
+                      blo, bb, esimd::simd<int8_t, 128>(c2.template bit_cast_view<int8_t>()));
+                }
               }
               const esimd::simd<int32_t, 128> hm8 = (ah << 8) + amd;
               const esimd::simd<int32_t, 64> hm4 = (bh << 8) + bmd;
@@ -393,7 +398,11 @@ sycl::event attend_split(sycl::queue &q, int rows, int side, const QsaCache &c, 
                     alo.template select<32, 1>(h * 32) = qb.template select<32, 2>(0);
                   }
                   const esimd::simd<uint8_t, 256> a8h = ahi.template select<256, 1>(0), a8l = alo.template select<256, 1>(0);
-                  const esimd::simd<uint8_t, 128> a4h = ahi.template select<128, 1>(256), a4l = alo.template select<128, 1>(256);
+                  esimd::simd<uint8_t, 128> a4h, a4l;
+                  if constexpr (kRows4) {
+                    a4h = ahi.template select<128, 1>(256);
+                    a4l = alo.template select<128, 1>(256);
+                  }
 #pragma unroll
                   for (int tt = 0; tt < 2; ++tt) {
                     const int nt = 2 * gg + tt;
@@ -411,9 +420,11 @@ sycl::event attend_split(sycl::queue &q, int rows, int side, const QsaCache &c, 
                     acc = acc << 8;
                     acc = xmx::dpas<8, 8, int32_t, int32_t, uint8_t, uint8_t, xmx::dpas_argument_type::s4, xmx::dpas_argument_type::u8, 128, 256, 256>(acc, bb, a8l);
                     esimd::simd<int32_t, 64> bcc(0);
-                    bcc = xmx::dpas<8, 4, int32_t, int32_t, uint8_t, uint8_t, xmx::dpas_argument_type::s4, xmx::dpas_argument_type::u8, 64, 256, 128>(bcc, bb, a4h);
-                    bcc = bcc << 8;
-                    bcc = xmx::dpas<8, 4, int32_t, int32_t, uint8_t, uint8_t, xmx::dpas_argument_type::s4, xmx::dpas_argument_type::u8, 64, 256, 128>(bcc, bb, a4l);
+                    if constexpr (kRows4) {
+                      bcc = xmx::dpas<8, 4, int32_t, int32_t, uint8_t, uint8_t, xmx::dpas_argument_type::s4, xmx::dpas_argument_type::u8, 64, 256, 128>(bcc, bb, a4h);
+                      bcc = bcc << 8;
+                      bcc = xmx::dpas<8, 4, int32_t, int32_t, uint8_t, uint8_t, xmx::dpas_argument_type::s4, xmx::dpas_argument_type::u8, 64, 256, 128>(bcc, bb, a4l);
+                    }
                     esimd::simd<float, 128> f8 = acc;
                     esimd::simd<float, 64> f4 = bcc;
 #pragma unroll
@@ -457,9 +468,12 @@ sycl::event attend_split(sycl::queue &q, int rows, int side, const QsaCache &c, 
                 esimd::simd<uint32_t, 64> a0 = esimd::slm_block_load<uint32_t, 64>(dg);
                 esimd::simd<uint32_t, 64> a1 = esimd::slm_block_load<uint32_t, 64>(dg + kDgPart);
                 esimd::simd<uint32_t, 64> a2 = esimd::slm_block_load<uint32_t, 64>(dg + 2 * kDgPart);
-                esimd::simd<uint32_t, 32> c0 = esimd::slm_block_load<uint32_t, 32>(dg + 8 * 32);
-                esimd::simd<uint32_t, 32> c1 = esimd::slm_block_load<uint32_t, 32>(dg + kDgPart + 8 * 32);
-                esimd::simd<uint32_t, 32> c2 = esimd::slm_block_load<uint32_t, 32>(dg + 2 * kDgPart + 8 * 32);
+                esimd::simd<uint32_t, 32> c0(0), c1(0), c2(0);
+                if constexpr (kRows4) {
+                  c0 = esimd::slm_block_load<uint32_t, 32>(dg + 8 * 32);
+                  c1 = esimd::slm_block_load<uint32_t, 32>(dg + kDgPart + 8 * 32);
+                  c2 = esimd::slm_block_load<uint32_t, 32>(dg + 2 * kDgPart + 8 * 32);
+                }
                 const esimd::simd<uint8_t, 256> ua0 = a0.template bit_cast_view<uint8_t>(), ua1 = a1.template bit_cast_view<uint8_t>(),
                                                 ua2 = a2.template bit_cast_view<uint8_t>();
                 const esimd::simd<uint8_t, 128> uc0 = c0.template bit_cast_view<uint8_t>(), uc1 = c1.template bit_cast_view<uint8_t>(),
@@ -485,10 +499,12 @@ sycl::event attend_split(sycl::queue &q, int rows, int side, const QsaCache &c, 
                   acc = xmx::dpas<8, 8, int32_t, int32_t, int8_t, uint8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::u8, 128, 512, 256>(acc, bv, ua1);
                   acl = xmx::dpas<8, 8, int32_t, int32_t, int8_t, uint8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::u8, 128, 512, 256>(acl, bv, ua2);
                   esimd::simd<int32_t, 64> bcc(0), bcl(0);
-                  bcc = xmx::dpas<8, 4, int32_t, int32_t, int8_t, uint8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::u8, 64, 512, 128>(bcc, bv, uc0);
-                  bcc = bcc << 8;
-                  bcc = xmx::dpas<8, 4, int32_t, int32_t, int8_t, uint8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::u8, 64, 512, 128>(bcc, bv, uc1);
-                  bcl = xmx::dpas<8, 4, int32_t, int32_t, int8_t, uint8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::u8, 64, 512, 128>(bcl, bv, uc2);
+                  if constexpr (kRows4) {
+                    bcc = xmx::dpas<8, 4, int32_t, int32_t, int8_t, uint8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::u8, 64, 512, 128>(bcc, bv, uc0);
+                    bcc = bcc << 8;
+                    bcc = xmx::dpas<8, 4, int32_t, int32_t, int8_t, uint8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::u8, 64, 512, 128>(bcc, bv, uc1);
+                    bcl = xmx::dpas<8, 4, int32_t, int32_t, int8_t, uint8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::u8, 64, 512, 128>(bcl, bv, uc2);
+                  }
                   esimd::simd<float, 128> f8 = esimd::simd<float, 128>(acc) * 256.f + esimd::simd<float, 128>(acl);
                   esimd::simd<float, 64> f4 = esimd::simd<float, 64>(bcc) * 256.f + esimd::simd<float, 64>(bcl);
 #pragma unroll
@@ -546,12 +562,17 @@ sycl::event attend_split(sycl::queue &q, int rows, int side, const QsaCache &c, 
 
 }  // namespace
 
-sycl::event qsa_attn_pf_xmx_whole(sycl::queue &q, int rows, int side, QsaKv kv, const QsaCache &c, const int32_t *rec, int rstride, int seg_rows,
+sycl::event qsa_attn_pf_xmx_whole(sycl::queue &q, int rows, int group, int side, QsaKv kv, const QsaCache &c, const int32_t *rec, int rstride, int seg_rows,
                                   const qsa_bf16 *qrows, const int32_t *sel, const int32_t *sel_n, float *pend, const QsaPairMail &pair, int pair_parity) {
   if (rows < 1 || side < 0 || side > 1 || !qsa_kv_scaled(kv) || !c.k || !c.v || !c.ks || !c.vs || !c.pages || !qrows || !pend || !pair.peer_inbox || pair.rows_max < 1)
     throw std::invalid_argument("qsa_attn_pf_xmx_whole: rows, the int8 or int8-v4 cache with its scales, q, the pair's states and its mailbox");
-  return qsa_kv_v4(kv) ? attend_split<true>(q, rows, side, c, rec, rstride, seg_rows, sel, sel_n, qrows, pend, pair.peer_inbox, pair.rows_max, pair_parity)
-                       : attend_split<false>(q, rows, side, c, rec, rstride, seg_rows, sel, sel_n, qrows, pend, pair.peer_inbox, pair.rows_max, pair_parity);
+  auto attend = [&]<int G>(std::integral_constant<int, G>) {
+    return qsa_kv_v4(kv) ? attend_split<true, G>(q, rows, side, c, rec, rstride, seg_rows, sel, sel_n, qrows, pend, pair.peer_inbox, pair.rows_max, pair_parity)
+                         : attend_split<false, G>(q, rows, side, c, rec, rstride, seg_rows, sel, sel_n, qrows, pend, pair.peer_inbox, pair.rows_max, pair_parity);
+  };
+  if (group == 12) return attend(std::integral_constant<int, 12>{});
+  if (group == 8) return attend(std::integral_constant<int, 8>{});
+  throw std::invalid_argument("qsa_attn_pf_xmx_whole: 8 or 12 q heads per kv head, got " + std::to_string(group));
 }
 
 }  // namespace xenithium::kernels

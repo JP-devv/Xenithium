@@ -85,12 +85,19 @@ int span_piece(const DenseSpec &sp) {
 void check_spec_spans(const DenseSpec &sp, int64_t size, int cards) {
   const bool rows = sp.split == DenseSpec::Split::rows;
   if (!rows && sp.split != DenseSpec::Split::cols) throw std::runtime_error("dense store: " + sp.name + ": spans need a rows or cols split");
-  if (rows && (!sp.sections.empty() || !sp.row_ranges.empty() || sp.append_heads > 0 || sp.peer_block > 0))
-    throw std::runtime_error("dense store: " + sp.name + ": a row split by spans takes no sections, row_ranges, append_heads or peer rows");
+  if (rows && (!sp.sections.empty() || !sp.row_ranges.empty() || sp.append_heads > 0 || sp.row_heads > 0 || sp.peer_block > 0))
+    throw std::runtime_error("dense store: " + sp.name + ": a row split by spans takes no sections, row_ranges, append_heads, row_heads or peer rows");
   if (sp.spans.cards != cards || !util::card_spans_tile(sp.spans, size, span_piece(sp)))
     throw std::runtime_error("dense store: " + sp.name + ": its spans " + spans_text(sp.spans) + " do not cut its " + std::to_string(size) +
                              (rows ? " rows" : " columns") + " into one part per card (" + std::to_string(cards) + ") of whole " +
                              std::to_string(span_piece(sp)) + "s; take the equal split or spans that tile it");
+}
+
+// Of `n` rows in `heads` heads (fewer than the C cards), the head card c takes whole: C / heads cards hold each one.
+std::pair<int64_t, int64_t> head_rows(const std::string &name, int64_t n, int heads, int c, int C) {
+  if (C % heads || n % heads) throw std::runtime_error("dense store: " + name + ": heads do not divide over the cards");
+  const int64_t rows = n / heads, h = static_cast<int64_t>(c) * heads / C;
+  return {h * rows, (h + 1) * rows};
 }
 
 // The source rows card `c` of `C` holds of spec `sp` (its first tensor, then its appended ones) and its columns.
@@ -108,6 +115,9 @@ void place_rows(const model::Checkpoint &ck, const DenseSpec &sp, int64_t d0, in
       } else if (!sp.row_ranges.empty()) {  // a row subset as one matrix, then its contiguous 1/C
         if (!sp.sections.empty() || !sp.append.empty()) throw std::runtime_error("dense store: " + sp.name + ": row_ranges take no sections / append");
         it.src_rows = model::slice_row_ranges(d0, sp.row_ranges, c, C);
+      } else if (sp.row_heads > 0 && sp.row_heads < C) {  // fewer heads than cards: this card's head whole
+        if (!sp.sections.empty() || sp.peer_block > 0) throw std::runtime_error("dense store: " + sp.name + ": row_heads take no sections / peer rows");
+        it.src_rows = {head_rows(sp.name, d0, sp.row_heads, c, C)};
       } else {
         it.src_rows = slice_rows(d0, sp.sections, c, C);
       }
@@ -168,10 +178,7 @@ void place_rows(const model::Checkpoint &ck, const DenseSpec &sp, int64_t d0, in
       if (layout == W4L::ct_zp || layout == W4L::mlx) it.src_z.push_back(&ck.at(w4_zeros_name(an, layout)));
     }
     if (sp.split == DenseSpec::Split::rows && sp.append_heads > 0 && sp.append_heads < C) {
-      // fewer heads than cards: this card's head whole
-      if (C % sp.append_heads || a_n % sp.append_heads) throw std::runtime_error("dense store: " + an + ": heads do not divide over the cards");
-      const int64_t hr = a_n / sp.append_heads, h = static_cast<int64_t>(c) * sp.append_heads / C;
-      it.src_rows.push_back({h * hr, (h + 1) * hr});
+      it.src_rows.push_back(head_rows(an, a_n, sp.append_heads, c, C));  // fewer heads than cards: this card's head whole
     } else if (sp.split == DenseSpec::Split::rows && by_spans) {
       // the same rows as the first tensor's: row j of each tensor is one output column of the pair they form
       if (a_n != d0)

@@ -15,7 +15,17 @@ namespace xenithium::arch {
 
 // layers = DFlashConfig::layers; dspine = Kind::dspine (no convolution / selector).
 // dense_bytes 1 = int8 per row, 2 = bf16, 4 = int4 by RTN (q, o, gate | up, down; the rest int8).
-std::vector<model::DenseSpec> dflash_dense_plan(const model::Checkpoint &ck, int layers, int dense_bytes, bool dspine = false);
+// kv_heads (DFlashConfig::kv_heads): with fewer kv heads than cards every card holds its kv head's K and V rows whole
+// (dflash_card_kv_heads); 0 = the plain row split.
+std::vector<model::DenseSpec> dflash_dense_plan(const model::Checkpoint &ck, int layers, int dense_bytes, bool dspine = false, int kv_heads = 0);
+
+// The drafter's kv heads on a card: its share, or one that cards / kv_heads cards hold alike, each with its own q heads of
+// it (Qwen4-35B-A3B's drafter on four cards: 16 q / 2 kv heads, 4 q heads and 1 kv head a card).
+[[nodiscard]] constexpr int dflash_card_kv_heads(int kv_heads, int cards) { return kv_heads >= cards ? kv_heads / cards : 1; }
+// The heads split so over `cards` cards: q heads evenly, whole kv heads per card or whole cards per kv head.
+[[nodiscard]] constexpr bool dflash_heads_split(int q_heads, int kv_heads, int cards) {
+  return q_heads % cards == 0 && (kv_heads % cards == 0 || (cards % kv_heads == 0 && q_heads / kv_heads % (cards / kv_heads) == 0));
+}
 
 // The first of the 128 special-token rows a draft vocabulary keeps: the target's first eos id rounded down to 64.
 // Throws when the target names no eos.

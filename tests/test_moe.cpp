@@ -852,7 +852,7 @@ void test_a8(xenithium::Fabric &f, const Model &m, const char *tag) {
 // Every card of the fabric (2, or 4: the four-card wire, MoeWire:quad).
 void test_cards(xenithium::Fabric &f, const Model &m, const char *tag) {
   const int C = static_cast<int>(f.size());
-  const std::string who = std::string(tag) + (C == 2 ? " two cards" : " four cards");
+  const std::string who = std::string(tag) + (C == 2 ? " two cards" : C == k::kCardsMax ? " five cards" : " four cards");
   std::vector<Card> d;
   std::vector<k::MoeShape> s(C, m.s);
   for (int c = 0; c < C; ++c) {
@@ -862,8 +862,8 @@ void test_cards(xenithium::Fabric &f, const Model &m, const char *tag) {
     d[c].wire.error = static_cast<uint32_t *>(f.alloc(c, 4096));
   }
   for (int c = 0; c < C; ++c) {
-    if (C == k::kWireCardsMax) {
-      d[c].wire.quad.card = c;
+    if (C >= k::kWireCardsMax) {
+      d[c].wire.quad.card = c, d[c].wire.quad.cards = C;
       for (int o = 0; o < C; ++o) d[c].wire.quad.inbox[o] = d[o].wire.inbox;
     } else {
       d[c].wire.peer_inbox = d[1 - c].wire.inbox;
@@ -1373,7 +1373,8 @@ void test_rows_quad(xenithium::Fabric &f, const Model &m0, const char *tag, int 
   Model m = m0;
   m.s.tp = true;
   m.s.down_bf16 = true;
-  const int C = k::kWireCardsMax, H = m.s.hidden;
+  const int C = static_cast<int>(f.size()), H = m.s.hidden;
+  const std::string who = std::string(tag) + (C == k::kCardsMax ? " five cards" : " four cards");
   std::vector<Card> d;
   std::vector<k::MoeShape> s(C, m.s);
   std::vector<k::MoeRowsScratch> rs(C);
@@ -1386,6 +1387,7 @@ void test_rows_quad(xenithium::Fabric &f, const Model &m0, const char *tag, int 
   for (auto &v : xv) v = k::bf16_value(k::bf16_bits(nd(rng)));
   const auto xb = bits_of(xv);
   k::WireQuad dq, rq;
+  dq.cards = rq.cards = C;
   for (int c = 0; c < C; ++c) {
     d.push_back(make_card(f, c, m, C));
     s[c] = card_shape(m.s, c, C);
@@ -1465,7 +1467,7 @@ void test_rows_quad(xenithium::Fabric &f, const Model &m0, const char *tag, int 
     bias_text = cmp_text(wc);
     for (int c = 0; c < C; ++c) s[c].w4_bias = false, rs[c].blk = nullptr, rs[c].blk_n = nullptr;
   }
-  expect(bias_ok, std::string(tag) + " four cards, rows " + std::to_string(M) + ": the block gate_up with w4_bias vs the exact rows (<= 2 ulps, <= 5 %) " + bias_text +
+  expect(bias_ok, who + ", rows " + std::to_string(M) + ": the block gate_up with w4_bias vs the exact rows (<= 2 ulps, <= 5 %) " + bias_text +
                       "; every card the same rows");
   // W4A8 on the block kernels (int8 x per 128-k group, int8 h per segment of the card's k): within int8 rounding of
   // the W4A16 rows, every card the same rows, a rerun identical
@@ -1493,11 +1495,11 @@ void test_rows_quad(xenithium::Fabric &f, const Model &m0, const char *tag, int 
     route_ok = route_by_owner_same(f, s[0], M, x[0], d[0].w, rs[0]);
     for (int c = 0; c < C; ++c) rs[c].blk = nullptr, rs[c].blk_n = nullptr;
   }
-  expect(route_ok, std::string(tag) + " four cards, rows " + std::to_string(M) +
+  expect(route_ok, who + ", rows " + std::to_string(M) +
                        ": moe_rows_route over each card's own rows == the whole call's routing and int8 x, bit for bit");
   {
     char w8[220];
-    std::snprintf(w8, sizeof w8, "%s four cards, rows %d: W4A8 blocks vs W4A16 relative rms %.2e (int8 rounding: < 2e-2); every card the same rows; a rerun identical", tag,
+    std::snprintf(w8, sizeof w8, "%s, rows %d: W4A8 blocks vs W4A16 relative rms %.2e (int8 rounding: < 2e-2); every card the same rows; a rerun identical", who.c_str(),
                   M, a8_rel);
     expect(a8_ok, w8);
   }
@@ -1518,11 +1520,14 @@ void test_rows_quad(xenithium::Fabric &f, const Model &m0, const char *tag, int 
   // host reference (test_cards).
   const bool close = cmp.scaled <= 2.0 / 128 && cmp.off * 100 <= cmp.n;
   char what[240];
-  std::snprintf(what, sizeof what, "%s four cards, rows %d: moe_rows vs moe_decode's 4-row slices (four cards, <= 4 ulps) %s; every card the same rows, decode too; a rerun identical; no timeout",
-                tag, M, cmp_text(cmp).c_str());
+  std::snprintf(what, sizeof what, "%s, rows %d: moe_rows vs moe_decode's 4-row slices (the same cards, <= 4 ulps) %s; every card the same rows, decode too; a rerun identical; no timeout",
+                who.c_str(), M, cmp_text(cmp).c_str());
   expect(close && same && dec_same && again && err == 0, what);
-  std::snprintf(what, sizeof what, "%s four cards: moe_rows refuses W4A8 without the block list and rot at 160 columns per card", tag);
-  expect(refused(true, false) && refused(false, true), what);
+  // (whole 64-column halves have segment kernels for both: a call on one card alone would run and wait for the others' sums)
+  if (k::moe_tp_piece(s[0].span()) != k::kMoeSpanHalf) {
+    std::snprintf(what, sizeof what, "%s: moe_rows refuses W4A8 without the block list, and rot, at %d columns on card 0", who.c_str(), s[0].inter_local());
+    expect(refused(true, false) && refused(false, true), what);
+  }
   for (int c = 0; c < C; ++c) {
     for (void *p : mem[c]) f.release(p);
     free_card(f, d[c]);
@@ -2420,6 +2425,10 @@ int main() {
       test_cards(f4, tp4_wide, "model dims, TP4, 128-row scratch");
       for (int M : {1, 37, 300}) test_rows_quad(f4, tp4, "model dims, TP4", M);
       test_rows_w16(f4, tp4, "model dims, TP4", k::kWireCardsMax, 37);
+      Model q4 = make_model(2048, 512, 512, 256, 8, 12, 13u);  // Qwen4-35B-A3B: 128 columns per card
+      q4.s.tp = true;
+      test_cards(f4, q4, "qwen4 dims, TP4");
+      for (int M : {37, 300}) test_rows_quad(f4, q4, "qwen4 dims, TP4", M);
     } else {
       std::printf("[SKIP] four-card MoE: %zu card(s) visible\n", loader.size());
     }
@@ -2428,6 +2437,11 @@ int main() {
       Model tp5 = make_model(2560, 640, 640, 512, 10, 12, 11u);
       tp5.s.tp = true;
       for (int M : {24, 37}) test_rows_w16(f5, tp5, "model dims, TP5", k::kCardsMax, M);
+      Model q5 = make_model(2048, 512, 512, 256, 8, 12, 13u);  // Qwen4-35B-A3B: 96, 96, 96, 96, 128 columns, the shared expert's 32 tiles 6 or 7 a card
+      q5.s.tp = true;
+      test_cards(f5, q5, "qwen4 dims, TP5");
+      for (int M : {37, 300}) test_rows_quad(f5, q5, "qwen4 dims, TP5", M);
+      for (int M : {24, 37}) test_rows_w16(f5, q5, "qwen4 dims, TP5", k::kCardsMax, M);
     } else {
       std::printf("[SKIP] five-card MoE: %zu card(s) visible\n", loader.size());
     }

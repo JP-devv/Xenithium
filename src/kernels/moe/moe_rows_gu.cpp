@@ -30,7 +30,7 @@ std::string blk_refusal(std::string_view who, const MoeShape &s, std::string_vie
          "); the block kernels take " + std::string(takes) + ": " + std::string(fix);
 }
 constexpr std::string_view kBlkFixSegments = "run the segment kernels (no block list)";
-constexpr std::string_view kBlk8Takes = "128, 160, 256, 320 or 512 columns per card";
+constexpr std::string_view kBlk8Takes = "96, 128, 160, 256, 320 or 512 columns per card";
 constexpr std::string_view kBlk8Fix = "give every card one of those spans, or run the prompt path's W4A16 MoE on the segment kernels";
 constexpr int kGroup = 128;
 constexpr int kSeg = kMoeSegRows;
@@ -362,12 +362,13 @@ template <bool BIAS>
 sycl::event gate_up_blk_ti(sycl::queue &q, const MoeShape &s, int max_blks, const bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc) {
   const bool two = (s.hidden / kGroup) % 2 == 0;
   switch (s.inter_local() / kW) {
+    case 6: return two ? gate_up_blk<6, BIAS, 2>(q, s, max_blks, x, w, sc) : gate_up_blk<6, BIAS, 1>(q, s, max_blks, x, w, sc);
     case 8: return two ? gate_up_blk<8, BIAS, 2>(q, s, max_blks, x, w, sc) : gate_up_blk<8, BIAS, 1>(q, s, max_blks, x, w, sc);
     case 10: return two ? gate_up_blk<10, BIAS, 2>(q, s, max_blks, x, w, sc) : gate_up_blk<10, BIAS, 1>(q, s, max_blks, x, w, sc);
     case 16: return two ? gate_up_blk<16, BIAS, 2>(q, s, max_blks, x, w, sc) : gate_up_blk<16, BIAS, 1>(q, s, max_blks, x, w, sc);
     case 20: return two ? gate_up_blk<20, BIAS, 2>(q, s, max_blks, x, w, sc) : gate_up_blk<20, BIAS, 1>(q, s, max_blks, x, w, sc);
     case 32: return two ? gate_up_blk<32, BIAS, 2>(q, s, max_blks, x, w, sc) : gate_up_blk<32, BIAS, 1>(q, s, max_blks, x, w, sc);
-    default: throw std::invalid_argument(blk_refusal("moe_rows_gate_up_blk", s, "128, 160, 256, 320 or 512 columns per card", kBlkFixSegments));
+    default: throw std::invalid_argument(blk_refusal("moe_rows_gate_up_blk", s, "96, 128, 160, 256, 320 or 512 columns per card", kBlkFixSegments));
   }
 }
 
@@ -481,7 +482,7 @@ sycl::event down_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeW
 }
 
 
-// ---- W4A8 blocks at 160 (TP4), 256 or 320 (TP2) or 512 (one card) columns per card --------------------------------
+// ---- W4A8 blocks at 96 / 128 (TP5), 160 (TP4), 256 or 320 (TP2) or 512 (one card) columns per card --------------------------------
 //
 // x: int8 rows with one scale per (row, 128-k group) (row_quant_item). h: int8 list rows with one scale per (row,
 // segment), a segment = this card's k range cut at the down scales' 128-k group bounds (160 columns: two segments,
@@ -492,9 +493,9 @@ sycl::event down_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeW
 constexpr int kK8 = w4a8::kK8, kOp8 = w4a8::kOp8;
 constexpr int kSegPieces8 = kGroup / kK8;  // 32-k pieces in a full segment (one 128-k scale group)
 
-// 32-k pieces per card: 4 (128: Flash-Next's 640 at five cards, Qwen4's 512 at four), 5 (160 columns), 8 (256: Qwen4's 512
+// 32-k pieces per card: 3 (96: Qwen4's 512 on four of five cards), 4 (128: Flash-Next's 640 at five cards, Qwen4's 512 at four), 5 (160 columns), 8 (256: Qwen4's 512
 // at two cards), 10 (320) or 16 (Qwen4's 512 on one card)
-constexpr bool blk8_pieces_ok(int np) { return np == 4 || np == 5 || np == 8 || np == 10 || np == 16; }
+constexpr bool blk8_pieces_ok(int np) { return np == 3 || np == 4 || np == 5 || np == 8 || np == 10 || np == 16; }
 // the first segment's pieces on a card whose `len` columns start at the expert's column `start` (the next segments
 // have kSegPieces8 each, the last the rest)
 constexpr int blk8_first_pieces(util::CardSpan span) {
@@ -791,9 +792,9 @@ sycl::event moe_rows_down2(sycl::queue &q, const MoeShape &s, int max_segs, cons
 
 bool moe_rows_blk_shape(const MoeShape &s) {
   const int I = s.inter_local(), ti = I / kW, PK = moe_tp_piece(s.span());
-  // tile pairs per card: 8 / 16 (Qwen4's 512 columns at four / two cards), 10 / 20 (Flash-Next's 640 at four / two),
+  // tile pairs per card: 6 (Qwen4's 512 columns on four of five cards), 8 / 16 (at four / two cards), 10 / 20 (Flash-Next's 640 at four / two),
   // 32 (Qwen4's 512 on one card)
-  const bool tiles_ok = ti == 8 || ti == 10 || ti == 16 || ti == 20 || ti == 32;
+  const bool tiles_ok = ti == 6 || ti == 8 || ti == 10 || ti == 16 || ti == 20 || ti == 32;
   return I % kW == 0 && tiles_ok && s.hidden % 32 == 0 && s.hidden % kGroup == 0 && I % PK == 0 && I / PK <= 10;
 }
 sycl::event moe_rows_gate_up_blk(sycl::queue &q, const MoeShape &s, int max_blks, const bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc) {
@@ -809,13 +810,14 @@ sycl::event moe_rows_down_blk(sycl::queue &q, const MoeShape &s, int max_blks, c
 
 bool moe_rows_blk8_shape(const MoeShape &s) {
   const int I = s.inter_local();
-  // the blob's k pieces (moe_tp_piece) hold whole 32-k pieces; 160 columns come in 32-k pieces, 256, 320 and 512 in 64-k ones
-  return moe_rows_blk_shape(s) && I % kK8 == 0 && blk8_pieces_ok(I / kK8) && moe_tp_piece(s.span()) == (I / kK8 == 5 ? kK8 : 2 * kK8) && !s.rot;
+  // the blob's k pieces (moe_tp_piece) hold whole 32-k pieces; 96 and 160 columns come in 32-k pieces, 128, 256, 320 and 512 in 64-k ones
+  return moe_rows_blk_shape(s) && I % kK8 == 0 && blk8_pieces_ok(I / kK8) && moe_tp_piece(s.span()) == (I / kK8 % 2 ? kK8 : 2 * kK8) && !s.rot;
 }
 int moe_rows_blk8_hsegs(const MoeShape &s) { return blk8_segments_of(s.span()); }
 sycl::event moe_rows_gate_up8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeWeights &w, const MoeRowsScratch &sc) {
   if (!moe_rows_blk8_shape(s)) throw std::invalid_argument(blk_refusal("moe_rows_gate_up8_blk", s, kBlk8Takes, kBlk8Fix));
   const bool even = (s.hidden / kGroup) % 2 == 0;
+  if (s.inter_local() / kW == 6) return even ? gate_up8_blk<6, 2>(q, s, max_blks, w, sc) : gate_up8_blk<6, 1>(q, s, max_blks, w, sc);
   if (s.inter_local() / kW == 8) return even ? gate_up8_blk<8, 2>(q, s, max_blks, w, sc) : gate_up8_blk<8, 1>(q, s, max_blks, w, sc);
   if (s.inter_local() / kW == 10) return even ? gate_up8_blk<10, 2>(q, s, max_blks, w, sc) : gate_up8_blk<10, 1>(q, s, max_blks, w, sc);
   if (s.inter_local() / kW == 16) return even ? gate_up8_blk<16, 2>(q, s, max_blks, w, sc) : gate_up8_blk<16, 1>(q, s, max_blks, w, sc);
@@ -828,6 +830,11 @@ sycl::event moe_rows_down8_blk(sycl::queue &q, const MoeShape &s, int max_blks, 
   if (s.inter_local() / kK8 == 16) {  // one card of 512: four whole 128-k groups (4 + 4 + 4 + 4)
     if (p1 == 4) return down8_blk<16, 4, 2 * kK8>(q, s, max_blks, w, sc);
     throw std::invalid_argument("moe_rows_down8_blk: a 512-column card starts on a 128-k bound");
+  }
+  if (s.inter_local() / kK8 == 3) {  // 96 columns (Qwen4's 512 on five cards): from column 0 / 288 one segment, 96: 1 + 2, 192: 2 + 1
+    if (p1 == 3) return down8_blk<3, 3, kK8>(q, s, max_blks, w, sc);
+    if (p1 == 2) return down8_blk<3, 2, kK8>(q, s, max_blks, w, sc);
+    return down8_blk<3, 1, kK8>(q, s, max_blks, w, sc);
   }
   if (s.inter_local() / kK8 == 4) {  // 128 columns (five cards of 640): each card one whole 128-k group
     if (p1 == 4) return down8_blk<4, 4, 2 * kK8>(q, s, max_blks, w, sc);

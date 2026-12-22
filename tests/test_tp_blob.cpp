@@ -67,6 +67,9 @@ void test_spans() {
         "the equal split of 640 columns: 640, 320 : 320, 160 x 4");
   CHECK(k::moe_even_spans(512, 2) == table({{0, 256}, {256, 256}}) && k::moe_even_spans(512, 4) == table({{0, 128}, {128, 128}, {256, 128}, {384, 128}}),
         "the equal split of 512 columns: 256 : 256, 128 x 4");
+  const CardSpans five = table({{0, 96}, {96, 96}, {192, 96}, {288, 96}, {384, 128}});
+  CHECK(k::moe_even_spans(512, 5) == five && !k::moe_spans_fault(five, 512, k::kMoeSpanQuarter), "512 columns on five cards: 96 x 4 and 128, whole 32-column pieces");
+  CHECK(k::moe_even_spans(640, 5) == table({{0, 128}, {128, 128}, {256, 128}, {384, 128}, {512, 128}}), "640 columns on five cards: 128 each");
   // what each reader's piece admits
   CHECK(!k::moe_spans_fault(halves, 640, k::kMoeSpanHalf) && !k::moe_spans_fault(quarters, 640, k::kMoeSpanQuarter), "halves in 64s, quarters in 32s are legal");
   CHECK(k::moe_spans_fault(quarters, 640, k::kMoeSpanHalf).has_value(), "160-column quarters are not whole 64-column halves");
@@ -233,6 +236,7 @@ void test_int4() {
   test_cut(f640, table({{0, 352}, {352, 288}}));  // 32-column pieces on both cards
   test_cut(f512, k::moe_even_spans(512, 2));
   test_cut(f512, k::moe_even_spans(512, 4));
+  test_cut(f512, k::moe_even_spans(512, 5));
   test_cut(f512, table({{0, 128}, {128, 384}}));
 }
 

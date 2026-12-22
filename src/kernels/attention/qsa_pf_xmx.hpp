@@ -45,7 +45,7 @@ sycl::event qsa_attn_pf_xmx(sycl::queue &q, int rows, int hkv, int aq, QsaKv kv,
 // heads); the row's final states (o, max, sum) to pend (own heads) and the partner's inbox (pair, pair_parity), as
 // attn's kWhole sends them (int8-v4: o in the rotated basis); pair_combine follows (and adds the V means). No q codes'
 // buffer (made in the work-group).
-sycl::event qsa_attn_pf_xmx_whole(sycl::queue &q, int rows, int side, QsaKv kv, const QsaCache &c, const int32_t *rec, int rstride, int seg_rows,
+sycl::event qsa_attn_pf_xmx_whole(sycl::queue &q, int rows, int group, int side, QsaKv kv, const QsaCache &c, const int32_t *rec, int rstride, int seg_rows,
                                   const qsa_bf16 *qrows, const int32_t *sel, const int32_t *sel_n, float *pend, const QsaPairMail &pair, int pair_parity);
 
 }  // namespace xenithium::kernels

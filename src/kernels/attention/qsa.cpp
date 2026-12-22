@@ -1629,10 +1629,10 @@ sycl::event attn_kv_g(sycl::queue &q, const QsaShape &s, int rows, const QsaCach
   }
 }
 // the attention's q heads per kv head: 12 (one / two cards, or four with the split by tokens), 8 (Qwen4's 16 / 2 heads on
-// one / two cards), 6 (four cards)
+// one / two cards, or four with the split by tokens), 6 (four cards)
 template <bool TREE = false>
 sycl::event attn_kv(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c, const SegW &sw, const QsaScratch &sc, int tpw = 1) {
-  if (s.kv_ways() > 1) return attn_kv_g<12, TREE, true>(q, s, rows, c, sw, sc, tpw);
+  if (s.kv_ways() > 1) return s.grp() == 8 ? attn_kv_g<8, TREE, true>(q, s, rows, c, sw, sc, tpw) : attn_kv_g<12, TREE, true>(q, s, rows, c, sw, sc, tpw);
   switch (s.lgrp()) {
     case 6: return attn_kv_g<6, TREE>(q, s, rows, c, sw, sc, tpw);
     case 8: return attn_kv_g<8, TREE>(q, s, rows, c, sw, sc, tpw);
@@ -1691,12 +1691,13 @@ void decode_middle(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights
 }
 // The heads' split and the attention kernel's groups: 12, 8 or 6 q heads per card and kv head (qwen38's 12 q heads per kv
 // head on one / two / four cards, Qwen4's 8 on one / two, a 6-head model on one / two: every head of a group is computed
-// alike, its bits do not depend on the group's other heads); the split by tokens attends with all 12 q heads of the kv
-// head (Qwen4 on four cards is not built: 4 q heads per card).
+// alike, its bits do not depend on the group's other heads); the split by tokens attends with all 12 (Qwen4: 8) q heads of
+// the kv head. Qwen4 on four cards takes the split by tokens only (the heads split's 4 q heads per card are not built).
 void check_heads(const QsaShape &s, const char *who) {
-  if (!s.split_ok() || (s.lgrp() != 12 && s.lgrp() != 8 && s.lgrp() != 6) || (s.kv_ways() > 1 && s.grp() != 12))
+  const bool built = s.split_ok() && (s.kv_ways() > 1 ? s.grp() == 12 || s.grp() == 8 : s.lgrp() == 12 || s.lgrp() == 8 || s.lgrp() == 6);
+  if (!built)
     throw std::invalid_argument(std::string(who) + ": heads must split over the cards (whole kv heads per card, or a kv head's q heads over its cards); "
-                                "the attention kernel is built for 12, 8 or 6 q heads per card and kv head (the KV split by tokens: 12 per kv head)");
+                                "the attention kernel is built for 12, 8 or 6 q heads per card and kv head (the KV split by tokens: 12 or 8 per kv head)");
 }
 // The split by tokens' scratch and mailbox (rows: the call's rows).
 void check_pair(const QsaShape &s, const float *pend, const QsaPairMail &pm, int rows, const char *who) {
@@ -1740,7 +1741,7 @@ size_t qsa_part_floats_tiles(const QsaShape &s, int rows, int tpw) {
 }
 bool qsa_pf_xmx_fits(const QsaShape &s) {
   if (s.kv != QsaKv::i8 && s.kv != QsaKv::i8v4) return false;
-  if (s.kv_ways() > 1) return s.hkv() == 1 && s.attn_grp() == kQsaPfXmxSplitGroup;
+  if (s.kv_ways() > 1) return s.hkv() == 1 && std::ranges::find(kQsaPfXmxSplitGroups, s.attn_grp()) != kQsaPfXmxSplitGroups.end();
   return std::ranges::find(kQsaPfXmxGroups, s.lgrp()) != kQsaPfXmxGroups.end();
 }
 size_t qsa_pf_xmx_qcode_bytes(const QsaShape &s, int rows) { return static_cast<size_t>(rows) * s.hkv() * qsa_pf_xmx_qcode_row_bytes(s.attn_grp()); }
@@ -1988,7 +1989,7 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   const int tpw = pf_tiles();
   if (rs.prefill_attn == QsaPrefillAttn::xmx && (!qsa_pf_xmx_fits(s) || !rs.xmx_qcodes))
     throw std::invalid_argument("qsa_rows: the xmx prefill attention takes int8 or int8-v4 KV at 6, 8 or 12 q heads per kv head, or with the split by "
-                                "tokens one kv head and its 12 (this card: " + std::to_string(s.lgrp()) + " q heads per kv head, " +
+                                "tokens one kv head and its 8 or 12 (this card: " + std::to_string(s.lgrp()) + " q heads per kv head, " +
                                 std::to_string(s.kv_ways()) + " KV ways), and its q codes' buffer");
   // the integer-XMX form (qsa_pf_xmx.cpp) at the prefill's tiling: a work-group per row ends the row itself or, with the
   // split, sends its states to the pair (per batch, at the batch's rows of the call)
@@ -1996,7 +1997,8 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   // the split by tokens' xmx as one launch over the call's rows (qsa_attn_pf_xmx_whole, XEN_QSA_XMX_WHOLE, on by
   // default) or by batches (qsa_attn_pf_xmx's QsaPfXmxSplit)
   static const bool xmx_whole = util::env_int_or("XEN_QSA_XMX_WHOLE", 1) != 0;
-  const bool split = s.kv_ways() > 1, whole = split && tpw != 1 && (!xmx || xmx_whole);
+  // (the batched form's split is built at 12 q heads per kv head: 8 take the one launch whatever the switch says)
+  const bool split = s.kv_ways() > 1, whole = split && tpw != 1 && (!xmx || xmx_whole || s.attn_grp() != kQsaPfXmxSplitGroup);
   // (attention batch: rs.part_rows rows at the 8-tile tiling without the SIMD split's whole launch, the selects of its
   // 64-row batches first)
   const int ba = tpw != 1 && !whole && (!split || xmx) && rs.part_rows > kQsaRowsBatch ? rs.part_rows / kQsaRowsBatch * kQsaRowsBatch : kQsaRowsBatch;
@@ -2035,7 +2037,7 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
     QsaScratch u = batch_of(0);  // the call's rows of q / sel / sel_n
     u.pend = rs.pend, u.pair = rs.pair, u.pair_parity = rs.pair_parity;
     if (xmx)  // the integer-XMX form (qsa_pf_xmx_whole.cpp): the same states to the pair
-      e.attn = traced(QsaStage::attention, qsa_attn_pf_xmx_whole(q, m, s.kv_side(), s.kv, c, all.rec, all.stride, all.seg_rows, u.q, u.sel, u.sel_n, u.pend,
+      e.attn = traced(QsaStage::attention, qsa_attn_pf_xmx_whole(q, m, s.attn_grp(), s.kv_side(), s.kv, c, all.rec, all.stride, all.seg_rows, u.q, u.sel, u.sel_n, u.pend,
                                                                  u.pair, u.pair_parity));
     else
       e.attn = traced(QsaStage::attention, attn_kv(q, s, m, c, all, u, kQsaSplitPfTiles));

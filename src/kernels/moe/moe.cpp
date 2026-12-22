@@ -44,7 +44,11 @@ constexpr int kOwnerCombineCols = 128;
 constexpr int kRouteLanes = 16;
 // Prefetching the next
 constexpr int kGateUpKSplit = 8;
-constexpr int kDownKSplit = 2;  // (TP4's quarters: 1, moe_decode)
+constexpr int kDownKSplit = 2;  // (TP4's quarters and 128-column spans: 1, moe_decode)
+// A tp card's span of at most one 128-k group: its down reads fastest with one k part, tile pairs from kDownPairMinRows rows.
+bool narrow_span(const MoeShape &s) { return s.tp && s.inter_local() <= kGroup; }
+// The most 16-column tiles of the shared expert a card computes: 1/cards in whole tiles (Qwen4's 32 tiles on five: 6 or 7).
+int shared_tiles_max(const MoeShape &s) { return (s.shared_inter / kW + s.cards - 1) / s.cards; }
 
 template <int M, int PER, bool CPU, bool FULL>
 class MoeRouteK;
@@ -911,8 +915,8 @@ sycl::event gate_up(sycl::queue &q, const MoeShape &s, const bf16 *x_in, const b
   constexpr bool kRowTiers = kR == kRowTierMax && !A8;
   GateUpArgs a{};
   a.H = s.hidden, a.I = s.inter_local(), a.SI = s.shared_inter, a.slots = kM * s.topk, a.topk = s.topk;
-  // A card's shared tiles come from the route record: a fixed 1/cards.
-  const int tps_max = a.SI / kW / s.cards;
+  // A card's shared tiles come from the route record: a fixed 1/cards, in whole tiles.
+  const int tps_max = shared_tiles_max(s);
   a.tiles_i = a.I / kW, a.tiles = std::max(a.tiles_i, tps_max);
   a.HW = std::max(s.inter, a.SI), a.G = a.H / kGroup, a.sgu_tiles = 2 * a.SI / kW;
   a.rt = sc.route, a.h = sc.h, a.lay = w.blob;
@@ -997,7 +1001,7 @@ sycl::event gate_up8g(sycl::queue &q, const MoeShape &s, const bf16 *x_in, const
   constexpr int kHS = kHalvesOf<MC>, kR = MC / kHS;  // 16 rows = two 8-row halves per item (gate_up); 32: four
   constexpr int kAcc = kR * kW, kT = kHalf / kW, kItems = kT * 2 * KS;  // 4 tiles per 64-group
   const int H = s.hidden, I = s.inter_local(), SI = s.shared_inter, slots = kM * s.topk;
-  const int tps_max = SI / kW / s.cards;
+  const int tps_max = shared_tiles_max(s);
   const int tiles_i = I / kW, tiles = std::max(tiles_i, tps_max), groups = (tiles + kT - 1) / kT;
   const int HW = std::max(s.inter, SI), G = H / kGroup, sgu_tiles = 2 * SI / kW, NH = I / kHalf;
   const MoeRoute *rt = sc.route;
@@ -1777,10 +1781,10 @@ sycl::event down_ks(sycl::queue &q, const MoeShape &s, const MoeWeights &w, cons
       if (dks < 2 && rows >= kDownPairMinRows) return down<kM, 1, A8, FH, MC, kQuarter, 2, OV>(q, s, w, sc, live, first);
       return by_ks(std::integral_constant<int, kQuarter>{});
     }
-    // TP5's 128 columns: 64-k halves, tile pairs likewise from kDownPairMinRows rows (XEN_MOE_DOWN_PAIR5 = the rows, 0 off;
+    // 128 columns (Flash-Next at TP5, Qwen4 at TP4): 64-k halves, tile pairs likewise from kDownPairMinRows rows (XEN_MOE_DOWN_PAIR5 = the rows, 0 off;
     // the same bits): 8 streams' down 1.59 -> 1.45 ms a step, 16 streams' 2.64 -> 2.36, a single stream the same
     static const int pair5 = util::env_int_or("XEN_MOE_DOWN_PAIR5", kDownPairMinRows);
-    if (pair5 && s.tp && s.cards == kCardsMax && dks < 2 && rows >= pair5) return down<kM, 1, A8, FH, MC, kHalf, 2, OV>(q, s, w, sc, live, first);
+    if (pair5 && narrow_span(s) && dks < 2 && rows >= pair5) return down<kM, 1, A8, FH, MC, kHalf, 2, OV>(q, s, w, sc, live, first);
   }
   return by_ks(std::integral_constant<int, kHalf>{});
 }
@@ -1887,9 +1891,9 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
   if (sc.stamps) stamp(q, sc.stamps + 1);
   const int ks = gu_ksplit > 0 ? gu_ksplit : kGateUpKSplit;
   // TP4's 160-column quarters read no faster with another split; gate_up ks 4 / 16 are no better than 8.
-  // TP5's 128 columns per card read fastest with one k part too (16 streams, experts per step: 8.40 ms at k split 2 ->
+  // 128 columns per card (TP5; Qwen4 at TP4) read fastest with one k part too (16 streams, experts per step: 8.40 ms at k split 2 ->
   // 7.48 at 1; gate_up 4 / 16 slower than 8)
-  const int dks = dn_ksplit > 0 ? dn_ksplit : s.tp && (moe_tp_piece(s.span()) == kQuarter || s.cards == kCardsMax) ? 1 : kDownKSplit;
+  const int dks = dn_ksplit > 0 ? dn_ksplit : s.tp && (moe_tp_piece(s.span()) == kQuarter || narrow_span(s)) ? 1 : kDownKSplit;
   const int HW = std::max(s.inter, s.shared_inter), hrows = kM * s.topk * kM;  // the routed slots x kM rows
   // A 1-2-row step runs the W4A8 gate_up / down at compute shape 2 (the h / partial layout keeps kM rows; rows >= 2
   // are not written), bit-identical to shape 8. Shape 1 (s8 x s4 DPAS repeat count 1, 2 and 3) changed row 0's bits,
@@ -1984,9 +1988,9 @@ MoeEvents decode_wide(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x
   e.route = route_shape<kM>(q, s, rows, sc.logits, w.router.n, w.blobs, sc.route, sc.hits);
   if (sc.stamps) stamp(q, sc.stamps + 1);
   const int ks = gu_ksplit > 0 ? gu_ksplit : kGateUpKSplit;
-  // TP5's 128 columns per card read fastest with one k part too (16 streams, experts per step: 8.40 ms at k split 2 ->
+  // 128 columns per card (TP5; Qwen4 at TP4) read fastest with one k part too (16 streams, experts per step: 8.40 ms at k split 2 ->
   // 7.48 at 1; gate_up 4 / 16 slower than 8)
-  const int dks = dn_ksplit > 0 ? dn_ksplit : s.tp && (moe_tp_piece(s.span()) == kQuarter || s.cards == kCardsMax) ? 1 : kDownKSplit;
+  const int dks = dn_ksplit > 0 ? dn_ksplit : s.tp && (moe_tp_piece(s.span()) == kQuarter || narrow_span(s)) ? 1 : kDownKSplit;
   const int live = std::min(rows * s.topk, s.per_card());  // the route lists no more slots than the card has experts
   const SlotSplit split = split_slots(live, rows);
   e.gate_up = gate_up_slots<kM>(q, s, x, x, w, sc, ks, live, split);
@@ -2017,7 +2021,7 @@ MoeEvents moe_decode(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x,
       s.experts > kMoeMaxExperts || s.topk < 1 || s.topk > kMoeMaxTopk || s.experts % 4)
     throw std::invalid_argument("moe_decode: shape");
   if (s.cards == kWireCardsMax && !s.tp) throw std::invalid_argument("moe_decode: four cards run the expert TP layout only (no EP4)");
-  if (s.hidden % kGroup || s.inter % kGroup || s.shared_inter % (kKCall * s.cards) || (s.shared_inter / kW) % s.cards ||
+  if (s.hidden % kGroup || s.inter % kGroup || s.shared_inter % kKCall || s.shared_inter % kW || s.shared_inter / kW < s.cards ||
       s.hidden % kCombineCols)
     throw std::invalid_argument("moe_decode: hidden and inter must be multiples of 128 (shared inter split by 16-k calls)");
   if (w.router.n < s.experts + 1 || w.router.k != s.hidden || w.router.kind != DenseKind::bf16)

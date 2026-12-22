@@ -215,11 +215,13 @@ inline constexpr std::array<int, 3> kQsaPfXmxGroups{6, 8, 12};
 // The group of its instance for the KV split by tokens (Flash-Next on four cards: one kv head per card, its 12 q heads
 // in the work-group over the card's half of the tokens).
 inline constexpr int kQsaPfXmxSplitGroup = 12;
+// ... and the one-launch form's (qsa_attn_pf_xmx_whole): Qwen4-35B-A3B's 8 beside Flash-Next's 12.
+inline constexpr std::array<int, 2> kQsaPfXmxSplitGroups{8, 12};
 // q's codes per (row, kv head) the xmx kernel reads (QsaRowsScratch::xmx_qcodes) at `group` q heads per kv head: three
 // int8 digits of 256 dims per head, then the heads' fp32 scales in a 64-byte slot (6,208 bytes at 8 heads).
 constexpr int qsa_pf_xmx_qcode_row_bytes(int group) { return 3 * kQsaDim * group + 64; }
 // The xmx kernel serves this card's shape: int8 or int8-v4 KV, and the heads split (a group of kQsaPfXmxGroups) or
-// the split by tokens at kQsaPfXmxSplitGroup.
+// the split by tokens at a group of kQsaPfXmxSplitGroups.
 bool qsa_pf_xmx_fits(const QsaShape &s);
 // Bytes of xmx_qcodes for `rows` rows on this card (the attention's group: QsaShape::attn_grp()).
 size_t qsa_pf_xmx_qcode_bytes(const QsaShape &s, int rows);

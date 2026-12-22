@@ -3,6 +3,7 @@
 #include "xenithium/arch/qwen38/settings.hpp"
 #include "xenithium/kernels/attention/qsa_ref.hpp"  // kQsaV4Scales (host-only constants)
 #include "xenithium/kernels/moe/fp8_experts.hpp"   // kFp8Block (host-only)
+#include "xenithium/kernels/moe/tp_blob.hpp"       // moe_even_spans (host-only)
 
 #include <algorithm>
 #include <cmath>
@@ -581,6 +582,12 @@ class Qwen38 final : public model::Arch {
 };
 
 // ---------------------------------------------------------------- budget
+// The expert columns on five cards: a fifth each, or 32-column pieces with the rest on the last cards (moe_even_spans).
+static bool five_card_columns(int inter) {
+  constexpr int kCards = 5;
+  return !kernels::moe_spans_fault(kernels::moe_even_spans(inter, kCards), inter, kernels::kMoeSpanQuarter);
+}
+
 // Per-card bytes of the deployment the engine is built for: TP over the cards for the
 // dense trunk, attention heads and vocab; EP for the routed experts; router, indexer and
 // PLE weights replicated (every card must compute bit-identical routing / selection);
@@ -590,7 +597,7 @@ model::Budget Qwen38::budget(const model::Checkpoint &ck, const model::DeployPar
   // TP5: attention (QSA, GDN, KV) over four of them, the rest (experts by columns, head, shared expert) over five
   const int A = p.cards > 4 ? 4 : p.cards;
   if (p.cards < 1 || p.cards > 5 || (c_.kv_heads % A && A % c_.kv_heads) || c_.q_heads % A || c_.lin_v_heads % A ||
-      (p.cards != 5 && c_.experts % p.cards) || (p.cards == 5 && c_.moe_inter % p.cards) || c_.vocab % p.cards)
+      (p.cards != 5 && c_.experts % p.cards) || (p.cards == 5 && !five_card_columns(c_.moe_inter)) || c_.vocab % p.cards)
     throw std::runtime_error("qwen38 budget: the head/expert/vocab counts do not split over " + std::to_string(p.cards) + " cards");
   if (p.dense_bytes != 1 && p.dense_bytes != 2) throw std::runtime_error("dense_bytes must be 1 or 2");
   if (p.kv_bytes != 1 && p.kv_bytes != 2) throw std::runtime_error("kv_bytes must be 1 or 2");

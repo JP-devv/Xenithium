@@ -72,7 +72,7 @@ ModelVram card_vram(const Config &cfg, const ModelOptions &opt, const ModelDims 
     if (!opt.dflash_dir.empty() && card < attn_cards(d.cards)) {
       const DFlashConfig dc = DFlashConfig::load(opt.dflash_dir);
       one += static_cast<size_t>(dc.layers) * kKvVectors * static_cast<size_t>(dflash_ring_rows(dc.window, step_capacity(opt))) *
-             static_cast<size_t>(dc.kv_heads / attn_cards(d.cards)) * static_cast<size_t>(dc.head_dim) * 2;
+             static_cast<size_t>(dflash_card_kv_heads(dc.kv_heads, attn_cards(d.cards))) * static_cast<size_t>(dc.head_dim) * 2;
     }
     v.state_bytes += page(fork_pages_bytes(d));
     v.scratch_bytes += page(one);                                      // the staging buffer
@@ -465,7 +465,7 @@ size_t GdnOwnerBytes::card_bytes() const { return x_q + x_s + x_ab + static_cast
 
 DFlashRowBytes dflash_row_bytes(const Config &cfg, const ModelOptions &opt, int drafter_cards, int kv_heads, int head_dim, int window) {
   const size_t R = static_cast<size_t>(std::min(opt.prefill_chunk, dflash_ring_rows(window, step_capacity(opt))));
-  const size_t kv_n = kKvVectors * static_cast<size_t>(kv_heads / drafter_cards) * static_cast<size_t>(head_dim);
+  const size_t kv_n = kKvVectors * static_cast<size_t>(dflash_card_kv_heads(kv_heads, drafter_cards)) * static_cast<size_t>(head_dim);
   return DFlashRowBytes{.part = R * static_cast<size_t>(cfg.hidden) * 4, .ykv = R * kv_n * 4};
 }
 

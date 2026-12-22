@@ -116,7 +116,7 @@ void qsa_prefill_options(const serve::Options &o, const Config &c, ModelOptions 
     if (!fits && o.qsa_prefill == "xmx")
       throw serve::OptionError(backend_rule(BackendRule::qsa_prefill_xmx),
                                "--qsa-prefill xmx: the integer-XMX prompt attention is built for --kv int8 or int8-v4 at 6, 8 or 12 q heads per kv head"
-                               " on a card, or with --kv-split tokens at one kv head and its 12; here --kv " + o.kv + ", " + std::to_string(s.lgrp()) +
+                               " on a card, or with --kv-split tokens at one kv head and its 8 or 12; here --kv " + o.kv + ", " + std::to_string(s.lgrp()) +
                                " q heads per kv head at --tp " + std::to_string(o.tp) + " (" + std::to_string(s.kv_ways()) +
                                " KV ways): take auto or simd");
     if (fits) mo.qsa_prefill = kernels::QsaPrefillAttn::xmx;

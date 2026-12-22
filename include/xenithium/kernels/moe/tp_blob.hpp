@@ -44,8 +44,10 @@ void moe_check_span(util::CardSpan span, int inter, int piece, std::string_view 
 void moe_check_spans(const util::CardSpans &spans, int inter, int piece, std::string_view who);
 
 // The equal split of `inter` columns over `cards` cards (1 .. util::kCardSpansMax): card c's columns
-// [c inter / cards, (c + 1) inter / cards) when that is whole tiles, which every setup ran before spans. Whether a
-// reader can take the result is moe_span_fault's question, per piece.
+// [c inter / cards, (c + 1) inter / cards) when that is whole tiles, which every setup ran before spans. When it is not
+// whole 32-column blob pieces, the nearest split that is, the remainder on the last cards (Qwen4's 512 columns on five
+// cards: 96, 96, 96, 96, 128, the wide span on the card without attention). Whether a reader can take the result is
+// moe_span_fault's question, per piece.
 [[nodiscard]] util::CardSpans moe_even_spans(int inter, int cards);
 
 // The down codes' k piece of a card's blob: 64-k half blocks while the span starts and ends on halves (one card, two

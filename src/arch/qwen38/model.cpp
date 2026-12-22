@@ -716,7 +716,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         if (opt.qsa_prefill == k::QsaPrefillAttn::xmx) {
           if (!k::qsa_pf_xmx_fits(qsh))
             throw std::invalid_argument("qwen38 model: the xmx prefill attention takes int8 or int8-v4 KV at 6, 8 or 12 q heads per kv head on a card, "
-                                        "or with the split by tokens one kv head and its 12 (" + std::to_string(qsh.lgrp()) + " here)");
+                                        "or with the split by tokens one kv head and its 8 or 12 (" + std::to_string(qsh.lgrp()) + " here)");
           r.prefill_attn = k::QsaPrefillAttn::xmx;
           r.xmx_qcodes = static_cast<uint8_t *>(dev(pz.qsa_xmx_qcodes));
         }

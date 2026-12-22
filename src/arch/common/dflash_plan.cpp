@@ -11,7 +11,7 @@
 
 namespace xenithium::arch {
 
-std::vector<model::DenseSpec> dflash_dense_plan(const model::Checkpoint &ck, int layers, int dense_bytes, bool dspine) {
+std::vector<model::DenseSpec> dflash_dense_plan(const model::Checkpoint &ck, int layers, int dense_bytes, bool dspine, int kv_heads) {
   using S = model::DenseSpec;
   if (dense_bytes != 1 && dense_bytes != 2 && dense_bytes != 4) throw std::invalid_argument("dflash plan: dense_bytes 1 (int8), 2 (bf16) or 4 (int4 by RTN)");
   const S::Store mat = dense_bytes == 2 ? S::Store::bf16 : S::Store::i8;
@@ -65,6 +65,7 @@ std::vector<model::DenseSpec> dflash_dense_plan(const model::Checkpoint &ck, int
     add(L + "post_attention_layernorm.weight", S::Split::replicate, S::Store::raw, l);
     add_mat(L + "self_attn.q_proj", S::Split::rows, big, l);
     add_mat(L + "self_attn.k_proj", S::Split::rows, mat, l, {L + "self_attn.v_proj"});
+    out.back().row_heads = out.back().append_heads = kv_heads;
     add_mat(L + "self_attn.o_proj", S::Split::cols, big, l);
     add(L + "self_attn.q_norm.weight", S::Split::replicate, S::Store::raw, l);
     add(L + "self_attn.k_norm.weight", S::Split::replicate, S::Store::raw, l);

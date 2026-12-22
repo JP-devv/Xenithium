@@ -1,7 +1,6 @@
 // Xenithium · the routed experts' per-card blob under expert TP: span legality, the layout, the cut from a full blob.
 #include "xenithium/kernels/moe/tp_blob.hpp"
 
-#include <array>
 #include <cstring>
 #include <stdexcept>
 
@@ -52,9 +51,9 @@ util::CardSpans moe_even_spans(int inter, int cards) {
   if (cards < 1 || cards > util::kCardSpansMax || inter < 0 || inter % kMoeSpanTile)
     throw std::invalid_argument("moe_even_spans: " + std::to_string(inter) + " expert columns over " + std::to_string(cards) + " cards; whole " +
                                 std::to_string(kMoeSpanTile) + "-column tiles over 1 to " + std::to_string(util::kCardSpansMax) + " cards");
-  std::array<uint32_t, util::kCardSpansMax> alike;
-  alike.fill(1);
-  return util::card_spans(inter, kMoeSpanTile, 0, std::span<const uint32_t>(alike.data(), static_cast<size_t>(cards)));
+  const util::CardSpans even = util::even_card_spans(inter, kMoeSpanTile, cards);
+  if (!moe_spans_fault(even, inter, kMoeSpanQuarter) || inter % kMoeSpanQuarter || inter / kMoeSpanQuarter < cards) return even;
+  return util::even_card_spans(inter, kMoeSpanQuarter, cards);
 }
 
 MoeBlobLayout moe_tp_layout(int hidden, int inter, util::CardSpan span, size_t *stride) {
