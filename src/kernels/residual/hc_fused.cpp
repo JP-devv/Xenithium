@@ -179,19 +179,20 @@ sycl::event norm_reg(sycl::queue &q, const HcShape &s, int rows, bf16 *res, cons
 // split::wait_flag_line_quad: every work-group waits for itself), then every item sums its kSumCols-column chunks of the
 // row (split::owner_value: pair_split_finish's arithmetic, the copied rows read past L2), writes them to the sum's rows
 // and to SLM, and after a barrier each (stream, part) item runs norm_reg's body with its block values from SLM.
-constexpr int kSumNormHidden = 2560, kSumNormPer = kSumNormHidden / kNormParts;  // norm_reg's 320 values per item
 constexpr int kSumNormItems = kStreams * kNormParts;
-constexpr int kSumCols = split::kCols, kSumChunks = kSumNormHidden / kSumCols;
-constexpr uint32_t kSumNormBlockBytes = kSumNormHidden * sizeof(bf16);  // SLM: the row's block, then the partials
-static_assert(kSumNormHidden % kSumCols == 0 && kSumNormPer % kNormChunk == 0 && kSumCols % kNormChunk == 0, "whole chunks");
+constexpr int kSumCols = split::kCols;
 
-template <bool ADD, int B16>
+template <bool ADD, int B16, int H>
 class HcSumNorm;
 
-template <bool ADD, int B16>  // B16: the sum's operands (split::operand's W: 0 fp32, 1 bf16, 2 half)
+// H: hidden, norm_reg's widths (Flash-Next's 2560 = 320 values per item, Qwen4-35B-A3B's 2048 = 256).
+// B16: the sum's operands (split::operand's W: 0 fp32, 1 bf16, 2 half)
+template <bool ADD, int B16, int H>
 sycl::event sum_norm(sycl::queue &q, const HcShape &s, const QuadOwnerSum &os, bf16 *res, const float *inj, int inj_ld, int inj_col, const bf16 *w,
                      bf16 *xn) {
-  constexpr int S = kStreams, H = kSumNormHidden;
+  constexpr int S = kStreams, kPer = H / kNormParts, kChunks = H / kSumCols;
+  constexpr uint32_t kBlockBytes = H * sizeof(bf16);  // SLM: the row's block, then the partials
+  static_assert(H % kSumCols == 0 && kPer % kNormChunk == 0 && kSumCols % kNormChunk == 0, "whole chunks");
   const float eps = s.eps;
   const float *own = os.own, *b0 = os.slot[0], *b1 = os.slot[1], *b2 = os.slot[2], *b3 = os.slot[3], *b4 = os.slot[4], *ap = os.add_p, *as = os.add_scale;
   const uint32_t *flags = os.recv_flags;
@@ -203,9 +204,9 @@ sycl::event sum_norm(sycl::queue &q, const HcShape &s, const QuadOwnerSum &os, b
   uint64_t *span = os.wait_span;
   bf16 *out = os.out;
   const uint32_t zero = static_cast<uint32_t>(os.rows < 0);  // 0: a kernel argument, unknown to the compiler (mail::opaque)
-  return q.parallel_for<HcSumNorm<ADD, B16>>(
+  return q.parallel_for<HcSumNorm<ADD, B16, H>>(
       sycl::nd_range<1>(static_cast<size_t>(os.rows) * kSumNormItems, kSumNormItems), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-        esimd::slm_init<kSumNormBlockBytes + kSumNormItems * sizeof(float)>();
+        esimd::slm_init<kBlockBytes + kSumNormItems * sizeof(float)>();
         const int row = static_cast<int>(it.get_group(0)), lid = static_cast<int>(it.get_local_id(0));
         if (lid == 0) {
           const uint64_t t0 = split::wait_flag_line_quad(flags, card, seq, wait_cycles, error, cards, silent);
@@ -213,7 +214,7 @@ sycl::event sum_norm(sycl::queue &q, const HcShape &s, const QuadOwnerSum &os, b
         }
         esimd::barrier();
         const float *const b[kCardsMax] = {b0, b1, b2, b3, b4};
-        for (int j = lid; j < kSumChunks; j += kSumNormItems) {
+        for (int j = lid; j < kChunks; j += kSumNormItems) {
           const size_t off = static_cast<size_t>(row) * H + static_cast<size_t>(j) * kSumCols;
           const esimd::simd<bf16, kSumCols> v = split::owner_value<ADD, B16, true>(card, own, b, ap, ADD ? as[row] : 0.f, off, zero, five);
           v.copy_to(out + off);
@@ -221,14 +222,14 @@ sycl::event sum_norm(sycl::queue &q, const HcShape &s, const QuadOwnerSum &os, b
         }
         esimd::barrier();
         const int st = lid / kNormParts, p = lid % kNormParts;
-        const size_t base = (static_cast<size_t>(row) * S + st) * H + static_cast<size_t>(p) * kSumNormPer;
+        const size_t base = (static_cast<size_t>(row) * S + st) * H + static_cast<size_t>(p) * kPer;
         const float m = combine_scale(inj + static_cast<size_t>(row) * inj_ld, inj_col, st, S);
         auto block_chunk = [&](int j) SYCL_ESIMD_FUNCTION {
-          const uint32_t at = static_cast<uint32_t>((p * kSumNormPer + j * kNormChunk) * sizeof(bf16));
+          const uint32_t at = static_cast<uint32_t>((p * kPer + j * kNormChunk) * sizeof(bf16));
           return esimd::simd<float, kNormChunk>(esimd::slm_block_load<bf16, kNormChunk>(at));
         };
-        norm_part<true, kSumNormPer>(res, base, block_chunk, m, w + static_cast<size_t>(st) * H,
-                                     kSumNormBlockBytes + static_cast<uint32_t>(st * kNormParts * sizeof(float)), p, H, eps, xn);
+        norm_part<true, kPer>(res, base, block_chunk, m, w + static_cast<size_t>(st) * H,
+                                     kBlockBytes + static_cast<uint32_t>(st * kNormParts * sizeof(float)), p, H, eps, xn);
       });
 }
 
@@ -675,11 +676,11 @@ sycl::event hc_combine_norm_fast(sycl::queue &q, const HcShape &s, int rows, hc_
                : norm_fast<false>(q, s, rows, res, nullptr, nullptr, 0, 0, norm_w, xn);
 }
 
-bool hc_sum_norm_supported(const HcShape &s) { return s.streams == kStreams && s.hidden == kSumNormHidden; }
+bool hc_sum_norm_supported(const HcShape &s) { return s.streams == kStreams && (s.hidden == 2560 || s.hidden == 2048); }
 
 sycl::event hc_sum_combine_norm(sycl::queue &q, const HcShape &s, const QuadOwnerSum &sum, hc_bf16 *res, const float *inj, int inj_ld, int inj_col,
                                 const hc_bf16 *norm_w, hc_bf16 *xn) {
-  if (!hc_sum_norm_supported(s) || sum.n != s.hidden) throw std::invalid_argument("hc_sum_combine_norm: 4 streams of 2560, the sum over hidden");
+  if (!hc_sum_norm_supported(s) || sum.n != s.hidden) throw std::invalid_argument("hc_sum_combine_norm: 4 streams of 2560 or 2048, the sum over hidden");
   if (sum.rows < 1 || !sum.own || !sum.out || !sum.recv_flags || !sum.error || !inj || !res || !norm_w || !xn)
     throw std::invalid_argument("hc_sum_combine_norm: rows, the sum's buffers, the injection logits, res, the norm weights and xn");
   if (sum.cards != kWireCardsMax && sum.cards != kCardsMax) throw std::invalid_argument("hc_sum_combine_norm: a four- or five-card sum");
@@ -687,9 +688,13 @@ sycl::event hc_sum_combine_norm(sycl::queue &q, const HcShape &s, const QuadOwne
     if (c != sum.card && !sum.slot[c]) throw std::invalid_argument("hc_sum_combine_norm: every source card's slot");
   const bool add = sum.add_p != nullptr;
   if (add != (sum.add_scale != nullptr)) throw std::invalid_argument("hc_sum_combine_norm: the shared term's rows and scales together");
-  if (sum.bf16 && sum.half) return add ? sum_norm<true, 2>(q, s, sum, res, inj, inj_ld, inj_col, norm_w, xn) : sum_norm<false, 2>(q, s, sum, res, inj, inj_ld, inj_col, norm_w, xn);
-  if (add) return sum.bf16 ? sum_norm<true, 1>(q, s, sum, res, inj, inj_ld, inj_col, norm_w, xn) : sum_norm<true, 0>(q, s, sum, res, inj, inj_ld, inj_col, norm_w, xn);
-  return sum.bf16 ? sum_norm<false, 1>(q, s, sum, res, inj, inj_ld, inj_col, norm_w, xn) : sum_norm<false, 0>(q, s, sum, res, inj, inj_ld, inj_col, norm_w, xn);
+  auto run = [&](auto width) {
+    constexpr int H = decltype(width)::value;
+    if (sum.bf16 && sum.half) return add ? sum_norm<true, 2, H>(q, s, sum, res, inj, inj_ld, inj_col, norm_w, xn) : sum_norm<false, 2, H>(q, s, sum, res, inj, inj_ld, inj_col, norm_w, xn);
+    if (add) return sum.bf16 ? sum_norm<true, 1, H>(q, s, sum, res, inj, inj_ld, inj_col, norm_w, xn) : sum_norm<true, 0, H>(q, s, sum, res, inj, inj_ld, inj_col, norm_w, xn);
+    return sum.bf16 ? sum_norm<false, 1, H>(q, s, sum, res, inj, inj_ld, inj_col, norm_w, xn) : sum_norm<false, 0, H>(q, s, sum, res, inj, inj_ld, inj_col, norm_w, xn);
+  };
+  return s.hidden == 2048 ? run(std::integral_constant<int, 2048>{}) : run(std::integral_constant<int, 2560>{});
 }
 
 sycl::event hc_up_mix(sycl::queue &q, const HcShape &s, int rows, const float *lora, int lora_ld, const DenseWeights &up, const hc_bf16 *xn,

@@ -1096,6 +1096,10 @@ class Model {
   struct PfRun;  // a prefill call between its parts (prefill.cpp)
   void pf_start(const int32_t *tokens, int m, int row_base, const std::function<void(int, int)> &on_rows, int32_t next_after);
   void pf_layers(int count);  // the next `count` layers of the pending call
+  // pf_layers of a short call, each card's launches of every layer on its own host thread (prefill.cpp, "short calls by card")
+  bool pf_by_card() const;
+  void pf_layers_by_card(int count);
+  void pf_card_layers(int c, int l0, int l1);
   // Prompt-call graphs (prefill.cpp): the next `count` layers from a recorded graph when the call has one (recorded
   // here on the call's kPfGraphRecordAt-th run), else pf_layers. A recorded graph serves every call with the same key:
   // everything the layers' launches take from the host.

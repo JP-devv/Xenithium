@@ -437,8 +437,9 @@ static void test_quad_split(const xenithium::l0::Loader &loader) {
 // card the sum's own rows, the combined residual and the normalised streams byte-equal, the other rows of the sum
 // untouched (a sentinel), no timeout. The fp32, bf16 and fp32 + shared-term sums; owner row counts equal and unequal.
 // The last card's partials leave only after the other cards' consumers are queued, so their in-kernel waits spin.
-static void test_quad_sum_norm(const xenithium::l0::Loader &loader) {
-  constexpr int kC = 4, kRowsMax = 1040, kH = 2560, kS = 4, kW = kS * kH, kLora = 352, kInjCol = 320;
+static void test_quad_sum_norm(const xenithium::l0::Loader &loader, int hidden) {
+  constexpr int kC = 4, kRowsMax = 1040, kS = 4, kLora = 352, kInjCol = 320;
+  const int kH = hidden, kW = kS * kH;
   const k::HcShape hs{kS, kH, kInjCol, 1e-6f};
   xenithium::Fabric f(loader, {0, 1, 2, 3}, false);
   float *part[kC], *addp[kC], *adds[kC], *inj[kC];
@@ -575,7 +576,7 @@ static void test_quad_sum_norm(const xenithium::l0::Loader &loader) {
         f.compute(c).memcpy(&x, sp[c].error, 4).wait();
         e |= x;
       }
-      expect(differ == 0 && touched == 0 && e == 0, std::string("hc_sum_combine_norm four cards, ") + md.name + ", " + std::to_string(rows) +
+      expect(differ == 0 && touched == 0 && e == 0, std::string("hc_sum_combine_norm four cards, hidden ") + std::to_string(kH) + ", " + md.name + ", " + std::to_string(rows) +
                                                         " rows: the sum's rows, res and xn == pair_split_finish (owner) + hc_combine_norm_fast" +
                                                         (differ ? " (" + std::to_string(differ) + " words differ)" : "") +
                                                         (touched ? " (" + std::to_string(touched) + " words of other owners' rows written)" : "") + (e ? " TIMEOUT" : ""));
@@ -1130,7 +1131,7 @@ int main() {
                                                                     (over ? " (" + std::to_string(over) + " over the bound)" : "") + (e[0] | e[1] ? " TIMEOUT" : ""));
     }
   test_pair_split_by_card(loader);
-  if (loader.size() >= 4) test_quad(loader), test_quad_split(loader), test_quad_sum_norm(loader), test_owner(loader);
+  if (loader.size() >= 4) test_quad(loader), test_quad_split(loader), test_quad_sum_norm(loader, 2560), test_quad_sum_norm(loader, 2048), test_owner(loader);
   else std::printf("[SKIP] four-card wires: %zu card(s) visible\n", loader.size());
   if (loader.size() >= 5) test_penta(loader), test_owner(loader, k::kCardsMax, false), test_owner(loader, k::kCardsMax, true);
   else std::printf("[SKIP] five-card wires: %zu card(s) visible\n", loader.size());

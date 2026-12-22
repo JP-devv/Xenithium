@@ -58,7 +58,7 @@ sycl::event hc_up_mix(sycl::queue &q, const HcShape &s, int rows, const float *l
 // hc_combine_norm_fast with a pending block whose rows are still a four-card owner sum (comm/wire.hpp QuadOwnerSum):
 // one launch waits for the other cards' partials, writes the sum's own rows (pair_split_finish's bits; its other readers
 // find them as before) and combines + norms those rows, the same bits as pair_split_finish + hc_combine_norm_fast on
-// res / inj / xn at the sum's first own row. Saves the sum's wait and sum launches. 4 streams of hidden 2560.
+// res / inj / xn at the sum's first own row. Saves the sum's wait and sum launches. 4 streams of hidden 2560 or 2048.
 bool hc_sum_norm_supported(const HcShape &s);
 sycl::event hc_sum_combine_norm(sycl::queue &q, const HcShape &s, const QuadOwnerSum &sum, hc_bf16 *res, const float *inj, int inj_ld, int inj_col,
                                 const hc_bf16 *norm_w, hc_bf16 *xn);

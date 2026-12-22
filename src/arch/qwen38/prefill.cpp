@@ -281,7 +281,8 @@ void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::func
       w0 += (ln.m + 3) / 4;
       R.lanes.push_back(ln);
     }
-    R.moe_lanes = static_cast<int>(m < kPfMoeTwoCallRows ? R.lanes.size() : (R.lanes.size() + 1) / 2);
+    static const int moe_two = util::env_int_or("XEN_PF_MOE2_FROM", kPfMoeTwoCallRows);
+    R.moe_lanes = static_cast<int>(m < moe_two ? R.lanes.size() : (R.lanes.size() + 1) / 2);
     const Card &K0 = *cards_[0];
     // by owner rows only where every card runs the W4A8 blocks: their instances are per column count
     const auto runs_w4a8_blocks = [this](const std::unique_ptr<Card> &card) {
@@ -612,7 +613,8 @@ int Model::pf_lane_count(int m) const {
   // the diagnostics that read a card's whole chunk state mid-call keep every row on every card
   const bool whole_state = pf_trace_ || calib_cap_ || calib_hook_ || pf_eprof();
   if (!pf_owner_cards() || !ms_.shape.tp || whole_state || m < pf_owner_min_rows()) return 0;
-  const int lanes = m < kPfTwoLaneRows ? 1 : m < kPfFourLaneRows ? 2 : kPfLanesMax;
+  static const int two = util::env_int_or("XEN_PF_LANES2_FROM", kPfTwoLaneRows), four = util::env_int_or("XEN_PF_LANES4_FROM", kPfFourLaneRows);
+  const int lanes = m < two ? 1 : m < four ? 2 : kPfLanesMax;
   return nc_ == 2 ? std::min(lanes, kPfOwnerLanesTp2) : lanes;
 }
 
@@ -797,7 +799,8 @@ void Model::pf_lane_mixers(int layer, PfMixer which) {
   // launch, which waits for the other cards' partials itself: two launches less a lane, the same bits. The consumer's
   // sum (QuadOwnerSum) is the four-card owner sum; two cards finish the lane's sum before the mixer.
   const bool sum_in_mixer = has_block && nc_ >= k::kWireCardsMax && k::hc_sum_norm_supported(hs_.shape);
-  if (pf_par() && feature < 0 && (sum_in_mixer || !has_block)) {
+  // an attention-input feature reads the shared xa rows (pf_lane_feature); a streams'-mean one is made below
+  if (pf_par() && (feature < 0 || df_feature_xa()) && (sum_in_mixer || !has_block)) {
     // Each card's launches of every lane on its own thread: the host sets up every lane first (the pending sums'
     // operands, the shares and their sequence numbers, in lane order as below), then each card runs its lanes in order.
     const int lanes = static_cast<int>(R.lanes.size());
@@ -814,6 +817,7 @@ void Model::pf_lane_mixers(int layer, PfMixer which) {
     } else if (gdn_in) {
       const std::array<PfShared, 3> s = pf_gdn_owner_sets();
       sets.assign(s.begin(), s.end());
+      if (feature >= 0) sets.push_back(pf_shared([](Card &K) { return K.pf.xa; }, row_bytes));  // (its int8 rows alone are shared otherwise)
     } else {
       sets.push_back(attention ? pf_shared([](Card &K) { return K.pf.xa; }, row_bytes) : pf_shared([](Card &K) { return K.pf.xm; }, row_bytes));
     }
@@ -1682,6 +1686,97 @@ void Model::pf_layers(int count) {
   if ((pf_dprof() || pf_sprof()) && R.l == L) R.sub_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - R.t_sub0).count();
 }
 
+// ---- short calls by card --------------------------------------------------------------------------------------------
+// A call under the owner rows' threshold holds every row on every card, and its device time is that of its launches (~45
+// a layer and card): one host thread that submits every card's launches one after another takes longer than the cards do
+// (four cards: ~7,000 launches, 28 ms, against ~15 ms of device time). Here each card's launches of every layer come from
+// that card's thread (pf_pool_), without a meeting point between the threads: the sums run on the rows wire's mailboxes,
+// whose waits are inside the kernels (the split sums' copies need every card's launches in one place, and give the same
+// bits), and a launch's parity follows from its layer.
+bool Model::pf_by_card() const {
+  const PfRun &R = *pf_run_;
+  static const bool on = util::env_int_or("XEN_PF_BY_CARD", 1) != 0;
+  return on && nc_ >= k::kWireCardsMax && pf_par() && !pf_sprof() && !pf_phases_on() && R.lanes.empty() && ms_.shape.tp && !R.fetch && !steer_ && !calib_cap_ &&
+         !calib_hook_ && !v_calib_sum(0, qs_.layers.front()) && R.m <= cards_[0]->pf.pw.rows_max && R.m <= cards_[0]->pf.mw.rows_max;
+}
+
+void Model::pf_layers_by_card(int count) {
+  PfRun &R = *pf_run_;
+  const int l_end = std::min(cfg_.layers, R.l + count);
+  auto run = [&](int l0, int l1) {
+    if (l0 >= l1) return;
+    pf_each([&](int c) { pf_card_layers(c, l0, l1); });
+    for (int l = l0; l < l1; ++l) {
+      pf_pair_parity_ ^= 1, pf_moe_parity_ ^= 1;
+      if (cfg_.full_attention[l]) pf_kv_parity_ ^= 1;
+    }
+    R.l = l1;
+  };
+  if (R.l <= ps_.layer && ps_.layer < l_end) {  // the PLE rows are read while the cards run the layers before them
+    run(R.l, ps_.layer);
+    pf_ple_rows();
+  }
+  run(R.l, l_end);
+}
+
+// Card c's launches of layers [l0, l1): pf_layers' for one card, with the sums on the rows wire.
+void Model::pf_card_layers(int c, int l0, int l1) {
+  PfRun &R = *pf_run_;
+  auto &q = fab_.compute(c);
+  Card &K = *cards_[static_cast<size_t>(c)];
+  k::HcState &st = R.cs[static_cast<size_t>(c)];
+  const int m = R.m, H = cfg_.hidden, per = ms_.shape.per_card();
+  int pair = pf_pair_parity_, kv = pf_kv_parity_, moe = pf_moe_parity_;
+  auto mix = [&](const bf16 *block, const k::HcWeights &w, bf16 *out) {
+    k::hc_mixer_rows_passes(q, hs_.shape, 0, m, st, block, w, K.pf.hc, out);
+    k::hc_mixer_rows_flip(st, w);
+  };
+  k::PairRowsWire pw = K.pf.pw;
+  pw.split = false;
+  k::MoeRowsWire mw = K.pf.mw;
+  mw.split = false;
+  const bool moe16 = K.pf.split.bf16 && pf_moe_bf16(opt_.prefill_wire_bf16 && nc_ > na_);  // (as pf_layers': a row's bits do not depend on its call's size)
+  mw.w16 = moe16 ? (K.pf.split.half ? 2 : 1) : 0;
+  for (int l = l0; l < l1; ++l) {
+    const bf16 *block = l > 0 ? K.pf.ym : nullptr;
+    if (l == ps_.layer) {
+      if (block) k::hc_combine(q, hs_.shape, m, st, block);
+      block = nullptr;
+      k::ple_rows(q, ps_.shape, m, R.pos0, reinterpret_cast<const bf16 *>(pf_ple_), ps_.w[c], K.ple_st, K.pf.ple, st.residual(), K.pf.words);
+    }
+    mix(block, hs_.attn[c][l], K.pf.xa);
+    if (dflash_ && df_feat_at_[static_cast<size_t>(l)] >= 0 && c < dflash_->cards()) {
+      const int feature = df_feat_at_[static_cast<size_t>(l)];
+      if (df_feature_xa()) dflash_->capture(c, q, feature, K.pf.xa, m, dflash_->prefill_features(c));
+      else dflash_->capture_mean(c, q, feature, st.residual(), hs_.shape.streams, m, dflash_->prefill_features(c));
+    }
+    if (c >= na_) {  // TP5's fifth card: + 0 into the attention sum
+      k::pair_reduce_rows(q, m, H, K.pf.zero, wire_of(pw), pair, K.pf.ya);
+    } else if (!cfg_.full_attention[l]) {
+      k::GdnRowsState rs;
+      rs.rec = K.pf.words;
+      rs.bufs = K.gst[static_cast<size_t>(l)];
+      rs.accept = K.pf.words + k::kSegAccept;
+      rs.pos = opt_.gdn_scan ? static_cast<int>(R.pos0) : -1;
+      k::gdn_rows(q, gs_.shape_of(c), m, K.pf.xa, gs_.w[c][l], rs, K.pf.gdn, wire_of(pw), pair, K.pf.ya);
+    } else {
+      k::QsaRowsScratch sc = K.pf.qsa;
+      sc.pair_parity = kv;
+      if (R.mr_rows) sc.rope_rows = K.pf.mrope_rows + static_cast<size_t>(kMrLead) * k::kQsaRopeRow;
+      k::qsa_rows(q, qs_.shape_of(c), m, K.pf.xa, qs_.w[c][l], K.qc[static_cast<size_t>(l)], K.rope, K.pf.words, k::kSegRec, R.pos0, K.qsc, sc, wire_of(pw), pair,
+                  K.pf.ya, R.qsa_bound);
+      kv ^= 1;
+    }
+    pair ^= 1;
+    mix(K.pf.ya, hs_.mlp[c][l], K.pf.xm);
+    k::MoeWeights w = ms_.w[c][l];
+    w.blobs = K.tab + static_cast<size_t>(l) * per;
+    if (K.cold) w.cold = K.cold + static_cast<size_t>(l) * per;
+    k::moe_rows(q, ms_.shape_of(c), m, K.pf.xm, w, K.pf.moe, wire_of(mw), moe, K.pf.ym, opt_.prefill_moe_a8);
+    moe ^= 1;
+  }
+}
+
 // ---- prompt-call graphs ---------------------------------------------------------------------------------------------
 // ModelOptions::prefill_graphs. A prompt call's layers (or a part's) recorded into one SYCL graph per card and
 // replayed, as the decode steps are (model.cpp, "step graphs"). The launches' host values are the key (PfGraphKey);
@@ -1720,13 +1815,13 @@ std::optional<Model::PfGraphKey> Model::pf_graph_key(int count) const {
 
 void Model::pf_layers_run(int count) {
   const auto key = pf_graph_key(count);
-  if (!key) return pf_layers(count);
+  if (!key) return pf_by_card() ? pf_layers_by_card(count) : pf_layers(count);
   if (pf_run_->l <= ps_.layer && ps_.layer < key->layer_end) pf_ple_rows();  // a graph reads them as it replays
   if (!pf_graphs_) pf_graphs_ = std::make_unique<PfGraphs>();
   PfGraphs &G = *pf_graphs_;
   if (!G.map.contains(*key)) {
     if (G.seen.size() >= static_cast<size_t>(kPfGraphSeenMax)) G.seen.clear();
-    if (++G.seen[*key] < kPfGraphRecordAt) return pf_layers(count);
+    if (++G.seen[*key] < kPfGraphRecordAt) return pf_by_card() ? pf_layers_by_card(count) : pf_layers(count);
     G.seen.erase(*key);
     if (!pf_record_graph(*key, count)) return;  // the layers ran launch by launch
   }
