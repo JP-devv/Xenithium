@@ -44,6 +44,11 @@ struct PromptSegment {
 
 class Tokenizer;  // xenithium/text/tokenizer.hpp
 
+// A tool's (an OpenAI tools item) arguments schema for a grammar, from its function.parameters: arguments are a JSON
+// object, so a missing, non-object or empty schema is any object with no named parameters, and one without a top-level
+// type gets "object". The tool-call grammar and tool_choice named / required use it.
+json::Value tool_arguments_schema(const json::Value &tool);
+
 // A rendered prompt's ids: each segment tokenized on its own (special: Tokenizer::encode, else encode_data), the ids
 // concatenated. The server, the bake's calibration and the chat test read render_segments through it.
 std::vector<int32_t> encode_segments(const Tokenizer &tok, std::span<const PromptSegment> segments);
@@ -66,6 +71,7 @@ class OutputParser {
   virtual ~OutputParser() = default;
   virtual void feed(std::string_view text, std::vector<Delta> &out) = 0;
   virtual void finish(std::vector<Delta> &out) = 0;  // end of generation: release everything held back
+  virtual void cut() {}  // before finish: the reply stopped at its token limit, not at an end the model chose
   virtual int tool_calls() const = 0;  // tool calls emitted so far
   // Tool-call markup was seen (a call, possibly dropped: no tools, a malformed call); a
   // non-streaming result strips the content then (finish_content).
@@ -131,6 +137,13 @@ class ChatFormat {
   virtual bool system_turns_anywhere() const { return false; }
   // Whether reasoning_effort sets a reasoning level (qwen4: low, high, xhigh), beyond turning thinking on or off.
   virtual bool effort_levels() const { return false; }
+  // The xgrammar structural tag that constrains a tool call the model starts (XEN_TOOL_GRAMMAR); text outside a call
+  // stays free. strict: one of `tools` (an OpenAI tools array) with its parameters' names and types; else the call's
+  // markup only (any name, any values). Null: the format has none.
+  virtual json::Value tool_call_grammar(const json::Value &tools, bool parallel_calls, bool strict = true) const {
+    (void)tools, (void)parallel_calls, (void)strict;
+    return {};
+  }
 };
 
 // The chat format of a key (model:Arch:chat_format: the arch id, or a checkpoint family's such as qwen4); nullptr when

@@ -774,6 +774,13 @@ class Model {
   // Each of the slot's last DFlash chain drafts' probability under the drafter (arch::DFlash::draft_probs; empty after
   // a tree or without the drafter).
   std::vector<float> draft_probs(int slot) const;
+  const std::vector<int32_t> &draft_cands(int slot) const {
+    static const std::vector<int32_t> none;
+    return dflash_ ? dflash_->draft_cands(slot) : none;
+  }
+  void want_draft_cands(int slot, bool on) {
+    if (dflash_) dflash_->want_draft_cands(slot, on);
+  }
   // Whether verify_batch of these slots with these rows each (in step order) would replay a recorded step graph now:
   // the key it would take (rows, segment word, parities, bound bucket) is in the graph cache. No graph is recorded.
   [[nodiscard]] bool verify_replays(std::span<const int> seg_slots, std::span<const int> rows) const;
@@ -981,7 +988,7 @@ class Model {
   void logits(int rows, std::vector<float> &out);
   // Each row's sampling candidates instead of the whole row: both cards' top T 16-column tiles by the bf16-rounded
   // maximum (arch::HeadCands), ids / vals [rows][n], n = 2 x T x 16 returned; vals as logits().
-  int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals);
+  int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals, const uint64_t *const *masks = nullptr);
   // The next verify_batch queues logits_cands(its rows, T)'s selection behind its step (StepModel::cands_ahead).
   void cands_ahead(int T) { cands_ahead_T_ = T; }
   // Log-softmax statistics of the head's current rows on the cards (kernels/head/logprob.hpp):

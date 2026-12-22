@@ -43,6 +43,12 @@ option(XENITHIUM_POLL_FENCE_SYSTEM "Build the cross-card wait loops with system-
 if(XENITHIUM_POLL_FENCE_SYSTEM)
   add_compile_definitions(XENITHIUM_POLL_FENCE_SYSTEM)
 endif()
+# Structured output beyond JSON schemas (regex, grammars, structural tags) through xgrammar
+# (https://github.com/mlc-ai/xgrammar, Apache-2.0), built from a checkout given here with its dlpack and picojson
+# submodules: `git clone --branch v0.2.9 https://github.com/mlc-ai/xgrammar && git -C xgrammar submodule update --init
+# 3rdparty/dlpack 3rdparty/picojson`. OFF: those requests answer 400 and nothing else changes.
+option(XENITHIUM_XGRAMMAR "Structured output through xgrammar (regex, grammars, structural tags)" OFF)
+set(XENITHIUM_XGRAMMAR_SOURCE "" CACHE PATH "an xgrammar checkout (XENITHIUM_XGRAMMAR=ON)")
 # Device-code AOT at link time runs one backend compile per split module; the jobs run them in parallel (the same
 # device images, a much shorter link).
 set(XENITHIUM_LINK_JOBS "16" CACHE STRING "parallel device-code compiles per SYCL link")

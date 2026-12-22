@@ -31,10 +31,15 @@ class HeadCands {
   // logits[c]: card c's device rows [rows][vpc] (stride vpc). Submits on each card's compute queue (after the step that
   // wrote them), waits, and fills ids / vals [rows][n] with n = cards x P x T x 16 per row (global ids, bf16-rounded values;
   // card 0's tiles first, ascending; P = kernels::head_select_parts(vpc): 1 under TP2, 2 for TP1's whole vocabulary). Returns n.
-  int run(const std::vector<const float *> &logits, int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals);
-  // The same launches and copies submitted without waiting (behind the step that writes the rows): the next run of the
-  // same (rows, T) only waits and unpacks. drop() forgets them (the rows are about to be written again).
-  void queue(const std::vector<const float *> &logits, int rows, int T);
+  // masks (optional): per row the allowed tokens (bit t of word t / 64 over `vocab` tokens; null row = no mask): each
+  // card selects that row's tiles by their best allowed value (kernels::head_cand_tiles' mask), so the row's allowed
+  // candidates decide it on the host (core::BatchEngine::masked_cands, selected).
+  int run(const std::vector<const float *> &logits, int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals,
+          const uint64_t *const *masks = nullptr, int64_t vocab = 0);
+  // The same launches without masks, submitted without waiting (behind the step that writes the rows): the next run of
+  // the same (rows, T) without a mask only waits and unpacks; a masked one selects again. drop() forgets them (the rows
+  // are about to be written again).
+  void queue(const std::vector<const float *> &logits, int rows, int T) { submit(logits, rows, T, false); }
   void drop() { queued_ = false; }
 
  private:
@@ -44,9 +49,12 @@ class HeadCands {
   std::vector<int32_t *> tiles_;
   int32_t *host_tiles_ = nullptr;  // pinned [cards][rows][kHeadTilesMax]
   float *host_vals_ = nullptr;     // pinned [cards][rows][kHeadTilesMax][16]
+  std::vector<uint16_t *> masks_;  // per card [rows][vpc / 16]: each tile's allowed columns
+  uint16_t *host_masks_ = nullptr;  // pinned [cards][rows][vpc / 16]
   bool queued_ = false;            // queue()'s launches are in flight or done for (q_rows_, q_T_)
   int q_rows_ = 0, q_T_ = 0;
-  std::vector<sycl::event> q_ev_;  // [card] the last copy
+  std::vector<sycl::event> q_ev_;  // [card] the last launch (the gather)
+  void submit(const std::vector<const float *> &logits, int rows, int T, bool masked);  // masked: under host_masks_
 };
 
 }  // namespace xenithium::arch
