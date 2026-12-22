@@ -5,6 +5,7 @@
 #include "xenithium/arch/muse_glimmer/vision_device.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <fcntl.h>
 #include <stdexcept>
@@ -75,6 +76,16 @@ struct MuseVisionTower::Card {
   int32_t *idx[2] = {nullptr, nullptr}, *inv[2] = {nullptr, nullptr}, *cuw[2] = {nullptr, nullptr};
   int32_t *merge_idx = nullptr;
   float *attn_scale = nullptr;
+};
+
+// One encode under way: its tables and the next unit (-1 the embedding, 0 .. layers - 1 the blocks, layers the merge).
+struct MuseVisionTower::Job {
+  const MuseVisionInput *in = nullptr;
+  std::vector<void *> dst;
+  int slots = 0, merged = 0;
+  MusePermute perm[2];  // 0: window, 1: full
+  int prev_perm = -1;
+  int next = -1;
 };
 
 size_t MuseVisionTower::bytes_on(const MuseVisionConfig &vc, int max_patches, int cards, int c,
@@ -250,15 +261,51 @@ void MuseVisionTower::alloc_scratch() {
   for (size_t c = 0; c < cards_.size(); ++c) wait(static_cast<int>(c));
 }
 
-void MuseVisionTower::encode(const MuseVisionInput &in, const std::vector<void *> &dst) {
+void MuseVisionTower::encode_begin(const MuseVisionInput &in, const std::vector<void *> &dst) {
+  if (job_) throw std::logic_error("muse vision tower: an encode is under way");
   if (dst.size() != fab_.size()) throw std::invalid_argument("muse vision tower: rows on " + std::to_string(dst.size()) + " cards, the fabric has " +
                                                              std::to_string(fab_.size()));
-  const int H = vc_.hidden, heads = vc_.heads, hd = vc_.head_dim();
   const int gh = in.gh, gw = in.gw, frames = in.frames;
   const int per = gh * gw, slots = per * frames;
   if (frames <= 0 || per <= 0 || (gh % vc_.merge) || (gw % vc_.merge) || slots > max_patches_)
     throw std::invalid_argument("muse vision tower: an image does not fit the tower's scratch");
-  const int merged = slots / (vc_.merge * vc_.merge);
+  job_ = std::make_unique<Job>();
+  job_->in = &in, job_->dst = dst, job_->slots = slots, job_->merged = slots / (vc_.merge * vc_.merge);
+}
+
+bool MuseVisionTower::encode_advance(double budget_ms) {
+  if (!job_) throw std::logic_error("muse vision tower: encode_advance without an encode under way");
+  using Clock = std::chrono::steady_clock;
+  const auto t0 = Clock::now();
+  Job &j = *job_;
+  for (double unit_ms = 0;;) {
+    const auto u0 = Clock::now();
+    if (j.next < 0) embed_part(j);
+    else if (j.next < vc_.layers) block_part(j);
+    else merge_part(j);
+    if (++j.next > vc_.layers) {
+      job_.reset();
+      return true;
+    }
+    if (budget_ms <= 0) continue;
+    wait(0);  // a part ends with the card idle, and the unit's time says whether another fits
+    const auto now = Clock::now();
+    unit_ms = std::chrono::duration<double, std::milli>(now - u0).count();
+    if (std::chrono::duration<double, std::milli>(now - t0).count() + unit_ms > budget_ms) return false;
+  }
+}
+
+void MuseVisionTower::encode_drop() {
+  if (!job_) return;
+  wait(0);  // the units queued finish before the scratch is free
+  job_.reset();
+}
+
+// The host tables, the upload, the patch embedding.
+void MuseVisionTower::embed_part(Job &j) {
+  const MuseVisionInput &in = *j.in;
+  const int H = vc_.hidden, hd = vc_.head_dim();
+  const int gh = in.gh, gw = in.gw, frames = in.frames, per = gh * gw, slots = j.slots, merged = j.merged;
   Card &C = *cards_[0];
   sycl::queue &q = fab_.compute(0);
   const size_t rh = static_cast<size_t>(slots) * static_cast<size_t>(H);
@@ -273,8 +320,9 @@ void MuseVisionTower::encode(const MuseVisionInput &in, const std::vector<void *
   for (int f = 0; f < frames; ++f)
     std::copy(grid_one.begin(), grid_one.end(), grid_all.begin() + static_cast<size_t>(f) * per * static_cast<size_t>(H));
 
-  const MusePermute pw = muse_window_permute(frames, gh, gw, kMuseVisionWindow, false);
-  const MusePermute pf = muse_window_permute(frames, gh, gw, kMuseVisionWindow, true);
+  MusePermute &pw = j.perm[0], &pf = j.perm[1];
+  pw = muse_window_permute(frames, gh, gw, kMuseVisionWindow, false);
+  pf = muse_window_permute(frames, gh, gw, kMuseVisionWindow, true);
   const MuseRope rw = muse_rope(pw.pos, vc_.rope_theta, hd);
   const MuseRope rf = muse_rope(pf.pos, vc_.rope_theta, hd);
   const std::vector<int> mi = muse_merge_indices(gh, gw);
@@ -309,44 +357,53 @@ void MuseVisionTower::encode(const MuseVisionInput &in, const std::vector<void *
   muse_grid_add(q, slots, H, C.grid, C.x[0]);
   k::vit_layer_norm(q, slots, H, C.x[0], C.ln_pre_g, C.ln_pre_b, static_cast<float>(kLnEps), C.xsrc);
 
-  // ---- 50 blocks --------------------------------------------------------------------------------------------
+}
+
+void MuseVisionTower::block_part(Job &j) {
+  Card &C = *cards_[0];
+  sycl::queue &q = fab_.compute(0);
+  const int H = vc_.hidden, heads = vc_.heads, hd = vc_.head_dim(), slots = j.slots, l = j.next;
   // Q, K and V write disjoint slices of each packed [Q | K | V] row.
   const int qkv_stride = 3 * H;
   const k::VitLinearShape qkv_shape{.n = H, .k = H, .lda = H, .ldo = qkv_stride, .act = k::VitAct::none, .bias = true, .residual = false};
   const k::VitLinearShape proj_shape{.n = H, .k = H, .lda = H, .ldo = H, .act = k::VitAct::none, .bias = true, .residual = true};
   const k::VitLinearShape fc1_shape{.n = vc_.inter, .k = H, .lda = H, .ldo = vc_.inter, .act = k::VitAct::gelu_erf, .bias = true, .residual = false};
   const k::VitLinearShape fc2_shape{.n = H, .k = vc_.inter, .lda = vc_.inter, .ldo = H, .act = k::VitAct::none, .bias = true, .residual = true};
-  int prev_perm = -1;
   kB *const xp = C.x[0], *const attn_residual = C.x[1];
-  for (int l = 0; l < vc_.layers; ++l) {
-    const int perm = vc_.full[l] ? 1 : 0;
-    if (perm != prev_perm) {
-      if (prev_perm >= 0) muse_inverse_gather(q, slots, H, C.inv[prev_perm], xp, C.xsrc);
-      muse_gather(q, slots, H, C.idx[perm], C.xsrc, xp);
-      prev_perm = perm;
-    }
-    const Card::Block &B = C.blocks[static_cast<size_t>(l)];
-    k::vit_layer_norm(q, slots, H, xp, B.n1g, B.n1b, static_cast<float>(kLnEps), C.xn);
-    const k::VitRows<kB> qkv{.data = C.qkv, .row_words = qkv_stride};
-    k::vit_linear(q, slots, qkv_shape, C.xn, B.qw, B.qb, nullptr, C.qkv);
-    k::vit_linear(q, slots, qkv_shape, C.xn, B.kw, B.kb, nullptr, C.qkv + H);
-    k::vit_linear(q, slots, qkv_shape, C.xn, B.vw, B.vb, nullptr, C.qkv + 2 * H);
-    muse_rope_apply(q, slots, heads, hd, C.cs[perm], C.sn[perm], qkv);
-    const MusePermute &p = perm == 0 ? pw : pf;
-    for (size_t w = 0; w + 1 < p.cuw.size(); ++w) {
-      const int first = p.cuw[w], rows = p.cuw[w + 1] - first;
-      if (rows <= 0) continue;
-      const k::VitRows<const kB> q_rows{.data = C.qkv + static_cast<size_t>(first) * qkv_stride, .row_words = qkv_stride};
-      const k::VitRows<const kB> kv_rows{.data = C.qkv + H + static_cast<size_t>(first) * qkv_stride, .row_words = qkv_stride};
-      k::vit_attention(q, rows, heads, hd, q_rows, kv_rows, C.attn_scale, C.attn_o + static_cast<size_t>(first) * H);
-    }
-    k::vit_linear(q, slots, proj_shape, C.attn_o, B.pw, B.pb, xp, attn_residual);
-    k::vit_layer_norm(q, slots, H, attn_residual, B.n2g, B.n2b, static_cast<float>(kLnEps), C.xn);
-    k::vit_linear(q, slots, fc1_shape, C.xn, B.fc1w, B.fc1b, nullptr, C.mlp);
-    k::vit_linear(q, slots, fc2_shape, C.mlp, B.fc2w, B.fc2b, attn_residual, xp);
+  const int perm = vc_.full[l] ? 1 : 0;
+  if (perm != j.prev_perm) {
+    if (j.prev_perm >= 0) muse_inverse_gather(q, slots, H, C.inv[j.prev_perm], xp, C.xsrc);
+    muse_gather(q, slots, H, C.idx[perm], C.xsrc, xp);
+    j.prev_perm = perm;
   }
+  const Card::Block &B = C.blocks[static_cast<size_t>(l)];
+  k::vit_layer_norm(q, slots, H, xp, B.n1g, B.n1b, static_cast<float>(kLnEps), C.xn);
+  const k::VitRows<kB> qkv{.data = C.qkv, .row_words = qkv_stride};
+  k::vit_linear(q, slots, qkv_shape, C.xn, B.qw, B.qb, nullptr, C.qkv);
+  k::vit_linear(q, slots, qkv_shape, C.xn, B.kw, B.kb, nullptr, C.qkv + H);
+  k::vit_linear(q, slots, qkv_shape, C.xn, B.vw, B.vb, nullptr, C.qkv + 2 * H);
+  muse_rope_apply(q, slots, heads, hd, C.cs[perm], C.sn[perm], qkv);
+  const MusePermute &p = j.perm[perm];
+  for (size_t w = 0; w + 1 < p.cuw.size(); ++w) {
+    const int first = p.cuw[w], rows = p.cuw[w + 1] - first;
+    if (rows <= 0) continue;
+    const k::VitRows<const kB> q_rows{.data = C.qkv + static_cast<size_t>(first) * qkv_stride, .row_words = qkv_stride};
+    const k::VitRows<const kB> kv_rows{.data = C.qkv + H + static_cast<size_t>(first) * qkv_stride, .row_words = qkv_stride};
+    k::vit_attention(q, rows, heads, hd, q_rows, kv_rows, C.attn_scale, C.attn_o + static_cast<size_t>(first) * H);
+  }
+  k::vit_linear(q, slots, proj_shape, C.attn_o, B.pw, B.pb, xp, attn_residual);
+  k::vit_layer_norm(q, slots, H, attn_residual, B.n2g, B.n2b, static_cast<float>(kLnEps), C.xn);
+  k::vit_linear(q, slots, fc1_shape, C.xn, B.fc1w, B.fc1b, nullptr, C.mlp);
+  k::vit_linear(q, slots, fc2_shape, C.mlp, B.fc2w, B.fc2b, attn_residual, xp);
+}
+
+void MuseVisionTower::merge_part(Job &j) {
+  Card &C = *cards_[0];
+  sycl::queue &q = fab_.compute(0);
+  const int H = vc_.hidden, slots = j.slots, merged = j.merged;
+  const std::vector<void *> &dst = j.dst;
   // ---- inverse gather -> ln_post -> pixel-shuffle merge -----------------------------------------------------
-  muse_inverse_gather(q, slots, H, C.inv[prev_perm], xp, C.xsrc);
+  muse_inverse_gather(q, slots, H, C.inv[j.prev_perm], C.x[0], C.xsrc);
   k::vit_layer_norm(q, slots, H, C.xsrc, C.ln_post_g, C.ln_post_b, static_cast<float>(kLnEps), C.xn);
   muse_merge_shuffle(q, merged, H, C.merge_idx, C.xn, C.merged);
 

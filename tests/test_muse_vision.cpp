@@ -139,6 +139,13 @@ int main() {
       expect(static_cast<int64_t>(g.height / 28) * (g.width / 28) <= mg::kMuseMaxMergedTokens,
              "resize " + std::to_string(r.h) + " within 4096 merged tokens");
     }
+    for (const auto &[h, w] : std::vector<std::pair<int, int>>{{1024, 1024}, {1080, 1920}, {4000, 300}, {28, 120000}}) {  // a server's lower cap
+      mg::MuseGrid g;
+      std::string err;
+      const bool ok = mg::muse_smart_resize(h, w, g, err, v.patch, v.merge, 1337);
+      expect(ok && g.height >= 28 && g.width >= 28 && g.height % 28 == 0 && g.width % 28 == 0 && (g.height / 28) * (g.width / 28) <= 1337,
+             "resize " + std::to_string(h) + "x" + std::to_string(w) + " under a cap of 1,337 tokens -> " + std::to_string(g.height) + "x" + std::to_string(g.width));
+    }
     {
       mg::MuseGrid g;
       std::string err;

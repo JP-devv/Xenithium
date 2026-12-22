@@ -17,18 +17,17 @@ void StepModelAdapter::begin(int slot) {
 
 bool StepModelAdapter::prefill_inputs_begin(int slot, const int32_t *tokens, int n) {
   (void)slot;  // the images are the store's, not the slot's
-  // Muse's tower encodes synchronously in prepare(), so there is nothing to run ahead of the prefill.
-  if (m_.muse_vision()) return false;
+  if (m_.muse_vision()) return m_.muse_vision()->encode_ahead(tokens, n);
   return m_.vision() && m_.vision()->encode_ahead(tokens, n);
 }
 
 bool StepModelAdapter::prefill_inputs_advance(double budget_ms) {
-  if (m_.muse_vision()) return true;
+  if (m_.muse_vision()) return m_.muse_vision()->encode_advance(budget_ms);
   return !m_.vision() || m_.vision()->encode_advance(budget_ms);
 }
 
 void StepModelAdapter::prefill_inputs_abort() {
-  if (m_.muse_vision()) return;
+  if (m_.muse_vision()) return m_.muse_vision()->encode_drop();
   if (m_.vision()) m_.vision()->encode_drop();
 }
 

@@ -417,16 +417,18 @@ std::unique_ptr<server::MediaHook> make_vision_hook(arch::VisionStore &store, co
 
 namespace {
 
+// The most merged tokens of an image: the model's own cap, or fewer where the server's pixel cap is lower.
+int muse_token_cap(const arch::muse_glimmer::MuseVisionConfig &vc, int64_t max_pixels) {
+  const int64_t side = static_cast<int64_t>(vc.patch) * vc.merge;
+  return static_cast<int>(std::clamp<int64_t>(max_pixels / (side * side), 1, arch::muse_glimmer::kMuseMaxMergedTokens));
+}
+
 // Resize once, then pack images and videos with the same temporal-major patch layout.
 bool muse_patchify(const arch::muse_glimmer::MuseVisionConfig &vc, const util::Image &img, int64_t max_pixels,
                    arch::muse_glimmer::MuseVisionInput &out, std::string &err, bool video = false) {
   using namespace xenithium::arch::muse_glimmer;
   MuseGrid g;
-  if (!muse_smart_resize(img.h, img.w, g, err, vc.patch, vc.merge)) return false;
-  if (static_cast<int64_t>(g.height) * g.width > max_pixels) {
-    err = "the image is larger than the server's image cap";
-    return false;
-  }
+  if (!muse_smart_resize(img.h, img.w, g, err, vc.patch, vc.merge, muse_token_cap(vc, max_pixels))) return false;
   util::Image rs;
   model::resize_bicubic_u8(img, g.width, g.height, rs);
   out.frames = 1;  // one temporal group: patch_temporal frames are already packed into each patch row
@@ -474,12 +476,8 @@ class MuseVisionHook final : public server::MediaHook {
     if (vi.rotation % 180 == 90) std::swap(H, W);
     const std::vector<int64_t> idx = model::video_frame_indices(vi.total_frames, vi.fps, video_fps_, 4, 768);
     arch::muse_glimmer::MuseGrid g;
-    if (!arch::muse_glimmer::muse_smart_resize(H, W, g, err, vc.patch, vc.merge)) return false;
+    if (!arch::muse_glimmer::muse_smart_resize(H, W, g, err, vc.patch, vc.merge, muse_token_cap(vc, std::min(video_max_pixels_, st_.max_pixels)))) return false;
     const int rh = g.height, rw = g.width;
-    if (static_cast<int64_t>(rh) * rw > std::min<int64_t>(video_max_pixels_, st_.max_pixels)) {
-      err = "the video's frames are larger than the server's image cap";
-      return false;
-    }
     std::vector<util::Image> rs;
     size_t got = 0;
     bool bad = false;

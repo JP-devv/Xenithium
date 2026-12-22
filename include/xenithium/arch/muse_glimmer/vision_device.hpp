@@ -96,12 +96,21 @@ class MuseVisionTower {
   int max_patches() const { return max_patches_; }
   int out_dim() const { return out_proj_; }
 
-  // Encode one image/video temporal patch. `dst` is a device buffer [R][out_proj=6656] bf16 on every card; the
-  // tower writes card 0's copy and broadcasts it to the other cards' pools. Blocks until written.
-  void encode(const MuseVisionInput &in, const std::vector<void *> &dst);
+  // Encode one image/video temporal patch in parts. `dst` is a device buffer [R][out_proj=6656] bf16 on every card; the
+  // tower writes card 0's copy and broadcasts it to the other cards' pools. encode_begin only records the work (`in`
+  // stays valid until the end); encode_advance runs about budget_ms of it in whole units (the upload and patch
+  // embedding, each block, the merge and projection), at least one, <= 0 = the rest; true once written. Between parts
+  // the cards are idle: the engine runs its steps there.
+  void encode_begin(const MuseVisionInput &in, const std::vector<void *> &dst);
+  [[nodiscard]] bool encode_advance(double budget_ms);
+  void encode_drop();
 
  private:
   struct Card;
+  struct Job;
+  void embed_part(Job &j);
+  void block_part(Job &j);
+  void merge_part(Job &j);
   void load_weights(const model::Checkpoint &ck);
   void alloc_scratch();
   void *device_alloc(int c, size_t bytes);
@@ -114,6 +123,7 @@ class MuseVisionTower {
   int out_proj_ = 0;  // model.vision_projection.weight's first dimension (6656)
   std::vector<float> host_pos_;  // f32 [pos_height][pos_width][hidden] for the host muse_grid_embed
   std::vector<std::unique_ptr<Card>> cards_;
+  std::unique_ptr<Job> job_;  // the encode under way
   std::vector<void *> owned_;
 };
 
@@ -139,7 +149,14 @@ class MuseVisionStore {
     ~Lease();
   };
 
+  // Any thread. The image under its content hash: one already held keeps its ids and rows (a chat sends its images again
+  // every turn). nullptr + err when the pool cannot hold it now.
   std::shared_ptr<Lease> add(MuseVisionInput &&in, std::string &err);
+  // Engine thread, as arch::VisionStore's: the encodes ahead of the prefill calls, in parts between other streams' steps;
+  // prepare() maps the ids and encodes what is still missing.
+  bool encode_ahead(const int32_t *tokens, int m);
+  [[nodiscard]] bool encode_advance(double budget_ms);
+  void encode_drop();
   void prepare(const int32_t *tokens, int m, int32_t *out);
   int32_t image_token() const { return vc_.image_token; }
   int32_t video_token() const { return vc_.video_token; }
@@ -161,17 +178,20 @@ class MuseVisionStore {
     uint64_t used = 0;
     std::unique_ptr<MuseVisionInput> input;
   };
-  int64_t alloc_rows(int tokens);
+  int64_t alloc_rows(int tokens) const;  // first fit between the held images; -1 = no room (the caller evicts)
+  void collect_unencoded(const int32_t *tokens, int m);
+  uint64_t key_of(int64_t id) const;  // the image a virtual id names (mu_ held); 0 = none
   void release(uint64_t key);
   std::vector<void *> rows_of(int64_t row) const;
 
   Fabric &fab_;
   std::unique_ptr<MuseVisionTower> tower_;
   MuseVisionConfig vc_;
-  int64_t vocab_ = 0, rows_ = 0, rows_allocated_ = 0;
+  int64_t vocab_ = 0, rows_ = 0;
   std::vector<void *> pool_;
-  std::mutex mu_;
-  std::mutex encode_mu_;  // the tower is a single shared device: one encode at a time
+  mutable std::mutex mu_;
+  std::vector<uint64_t> queue_;  // engine thread: images to encode, in order, each holding a reference
+  uint64_t in_tower_ = 0;        // engine thread: the one under way (it holds its reference too); 0 = none
   std::unordered_map<uint64_t, Entry> by_key_;
   std::map<int64_t, uint64_t> by_base_;
   int64_t next_base_ = 0;
