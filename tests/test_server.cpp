@@ -352,6 +352,26 @@ void reference_distribution(const std::vector<float> &raw, const core::SamplingP
 }
 
 void test_sampler_fast() {
+  // Full-vocabulary web-chat sampling, including a peak in a partial final block.
+  for (int v : {255, 256, 257, 262144}) {
+    core::SamplingParams p;
+    p.temperature = 0.7f;
+    p.top_k = 0;
+    p.top_p = 0.95f;
+    p.min_p = 0.005f;
+    p.presence_penalty = 0.6f;
+    std::vector<float> logits(v, -30.0f);
+    for (int i = 0; i < v; i += 521) logits[i] = 4.0f;
+    logits[1] = 4.5f;
+    logits[v - 1] = 6.0f;
+    core::Sampler sampler(p, {});
+    sampler.accept(1);
+    std::vector<int32_t> ids, ref;
+    std::vector<double> weights, expected;
+    sampler.distribution(logits.data(), v, ids, weights);
+    reference_distribution(logits, p, {}, {1}, nullptr, ref, expected);
+    expect(ids == ref && weights == expected, "sampler: min_p block filtering matches reference V=" + std::to_string(v));
+  }
   std::mt19937_64 rng(5);
   std::normal_distribution<float> nd(0.0f, 3.0f);
   int cases = 0, bad = 0;
@@ -639,6 +659,8 @@ class FakeModel final : public core::StepModel {
   // One snapshot's host bytes as a real store reports them (the engine's stats multiply them by the snapshots held)
   static constexpr uint64_t kSnapHostBytes = 3 << 20;
   std::optional<uint64_t> snap_host_bytes() const override { return kSnapHostBytes; }
+  int budget_align = 0;
+  int prefill_budget_align() const override { return budget_align ? budget_align : snap_align(); }
   int snap_align() const override { return align; }
   int snap_save(int s) override {
     if (hist_.at(static_cast<size_t>(s)).size() % static_cast<size_t>(align) != 0) ++snap_errors, ++errors;
@@ -3520,7 +3542,7 @@ void test_batch_engine() {
            "batch engine: sampled MTP on two slots, same seed -> the same 40 tokens");
   }
   // the prefill budget while requests decode, shortest prompt first, prompt logprobs
-  {
+  for (bool aligned : {false, true}) {
     const auto long_p = prompt_of(9, 600), mid_p = prompt_of(10, 300);
     std::vector<int32_t> solo_long, solo_mid;
     for (int which = 0; which < 2; ++which) {
@@ -3539,6 +3561,7 @@ void test_batch_engine() {
       (which ? solo_mid : solo_long) = c.toks[1];
     }
     FakeModel fm(3, 8192, 256, V);
+    fm.budget_align = aligned ? 64 : 0;
     fm.pf_us_fixed = 2000;  // 2 ms + 0.05 ms per row: a 6 ms stall budget fits 80 rows -> 64
     fm.pf_us_row = 50;
     core::BatchConfig bc;
@@ -3572,9 +3595,8 @@ void test_batch_engine() {
     for (size_t i = 0; i < fm.pf_log.size(); ++i) {
       const auto &pc = fm.pf_log[i];
       if (pc.slot == 0) continue;
-      if (pc.n > 64) std::printf("  pf call slot %d n %d steps %d\n", pc.slot, pc.n, pc.steps_before);
-      budget &= pc.n <= 64;
-      if (pc.n == 0) budget = false;
+      // A final aligned call absorbs a short tail even with token-level snapshots.
+      budget &= aligned ? (pc.n >= 64 && pc.n < 128) : (pc.n > 0 && pc.n <= 64);
     }
     // slots: request 2 and 3 got slots 1 and 2 in admission order
     int pf_long = 0, pf_mid = 0, last_mid = -1, first_long_after = -1;
@@ -3586,7 +3608,7 @@ void test_batch_engine() {
     for (size_t i = 0; i < fm.pf_log.size(); ++i)
       if (fm.pf_log[i].slot == 1 && static_cast<int>(i) < last_mid) ++long_calls;
     (void)mid_done_at, (void)long_after_mid, (void)first_long_after;
-    expect(budget && pf_long == 600 && pf_mid == 300, "batch engine: while a request decodes, prefill calls take <= 64 rows (stall budget)");
+    expect(budget && pf_long == 600 && pf_mid == 300, "batch engine: while a request decodes, prefill calls respect the stall budget and model alignment");
     expect(long_calls <= 1, "batch engine: the shorter prompt prefills first (the long one ran " + std::to_string(long_calls) + " calls before it finished)");
     expect(c.toks[2] == solo_long && c.toks[3] == solo_mid, "batch engine: budgeted prefill + decode interleaving == each alone");
     expect(fm.errors == 0, "batch engine: no slot misuse with the prefill budget");
