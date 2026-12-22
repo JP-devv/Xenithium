@@ -17,6 +17,86 @@ using namespace chat::detail;
 
 namespace {
 
+// The structural tag of xgrammar's qwen_3_5 builtin (builtin_structural_tag.py) for Qwen XML tool calls
+// (<tool_call>\n<function=NAME>\n<parameter=K>\nV\n</parameter>...): once the model writes "<tool_call>"
+// the call is in that form and is one of the offered tools' names, then that tool's parameters (qwen_xml: a string raw, anything else as
+// JSON) with their schema's names, types and required set. Reasoning markers stay outside it.
+// The markup alone (XEN_TOOL_GRAMMAR syntax): "<function=" any name ">\n", then any number of "<parameter=" any name
+// ">\n" any text "\n</parameter>\n", then the call's end; the name and the values are the model's.
+Value qwen_xml_call_markup() {
+  auto rx = [](const char *p) {
+    Value v = Value::object();
+    v.set("type", Value::string("regex"));
+    v.set("pattern", Value::string(p));
+    return v;
+  };
+  auto seq = [](Value a, Value b) {
+    Value e = Value::array();
+    e.push(std::move(a));
+    e.push(std::move(b));
+    Value v = Value::object();
+    v.set("type", Value::string("sequence"));
+    v.set("elements", std::move(e));
+    return v;
+  };
+  Value any = Value::object();
+  any.set("type", Value::string("any_text"));
+  Value param = Value::object();
+  param.set("type", Value::string("tag"));
+  param.set("begin", Value::string("<parameter="));
+  param.set("content", seq(rx("[^<>\\n]+>\\n"), std::move(any)));
+  param.set("end", Value::string("\n</parameter>\n"));
+  Value ptags = Value::array();
+  ptags.push(std::move(param));
+  Value params = Value::object();
+  params.set("type", Value::string("tags_with_separator"));
+  params.set("tags", std::move(ptags));
+  params.set("separator", Value::string(""));
+  params.set("at_least_one", Value::boolean(false));
+  params.set("stop_after_first", Value::boolean(false));
+  Value call = Value::object();
+  call.set("type", Value::string("tag"));
+  call.set("begin", Value::string("<tool_call>\n<function="));
+  call.set("content", seq(rx("[^<>\\n]+>\\n"), std::move(params)));
+  call.set("end", Value::string("</function>\n</tool_call>"));
+  return call;
+}
+
+Value qwen_xml_tool_grammar(const Value &tools, bool parallel_calls, bool strict) {
+  Value tags = Value::array();
+  if (!strict) tags.push(qwen_xml_call_markup());
+  else for (const Value &t : tools.arr) {
+    const Value *f = t.get_object("function");
+    const std::string *name = f ? f->get_string("name") : nullptr;
+    if (!name) continue;
+    Value content = Value::object();
+    content.set("type", Value::string("json_schema"));
+    content.set("json_schema", text::tool_arguments_schema(t));
+    content.set("style", Value::string("qwen_xml"));
+    Value tag = Value::object();
+    tag.set("type", Value::string("tag"));
+    tag.set("begin", Value::string("<tool_call>\n<function=" + *name + ">\n"));
+    tag.set("content", std::move(content));
+    tag.set("end", Value::string("\n</function>\n</tool_call>"));
+    tags.push(std::move(tag));
+  }
+  if (tags.arr.empty()) return Value();
+  Value trig = Value::array(), ex = Value::array();
+  trig.push(Value::string("<tool_call>"));  // the opening alone: other spacing or a JSON-style call cannot follow it
+  ex.push(Value::string("<think>"));
+  ex.push(Value::string("</think>"));
+  Value fmt = Value::object();
+  fmt.set("type", Value::string("triggered_tags"));
+  fmt.set("triggers", std::move(trig));
+  fmt.set("tags", std::move(tags));
+  fmt.set("excludes", std::move(ex));
+  fmt.set("stop_after_first", Value::boolean(!parallel_calls));
+  Value out = Value::object();
+  out.set("type", Value::string("structural_tag"));
+  out.set("format", std::move(fmt));
+  return out;
+}
+
 class Glm47Chat final : public text::ChatFormat {
  public:
   bool render(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::string &out, std::string &err) const override {
@@ -57,6 +137,9 @@ class Glm47Chat final : public text::ChatFormat {
 class Qwen3Chat final : public text::ChatFormat {
  public:
   explicit Qwen3Chat(ChatTemplate t) : tpl_(t) {}
+  Value tool_call_grammar(const Value &tools, bool parallel_calls, bool strict) const override {
+    return tpl_ == ChatTemplate::qwen38 ? qwen_xml_tool_grammar(tools, parallel_calls, strict) : Value();
+  }
   bool render(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::string &out,
               std::string &err) const override {
     std::vector<Message> msgs;
@@ -114,6 +197,9 @@ class Qwen4Chat final : public text::ChatFormat {
   bool join_tool_parts() const override { return false; }
   bool system_turns_anywhere() const override { return true; }
   bool effort_levels() const override { return true; }
+  Value tool_call_grammar(const Value &tools, bool parallel_calls, bool strict) const override {
+    return qwen_xml_tool_grammar(tools, parallel_calls, strict);
+  }
   bool render_segments(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::vector<text::PromptSegment> &out,
                        std::string &err) const override {
     std::vector<Message> msgs;
@@ -238,6 +324,9 @@ class JinjaChat final : public text::ChatFormat {
   std::unique_ptr<text::OutputParser> parser_no_tool_calls(bool thinking) const override { return base_->parser_no_tool_calls(thinking); }
   void finish_content(std::string &content, bool tool_markup) const override { base_->finish_content(content, tool_markup); }
   bool exclude_tools_on_none() const override { return base_->exclude_tools_on_none(); }
+  Value tool_call_grammar(const Value &tools, bool parallel_calls, bool strict) const override {
+    return base_->tool_call_grammar(tools, parallel_calls, strict);
+  }
 
  private:
   std::unique_ptr<text::ChatFormat> base_;
@@ -251,6 +340,15 @@ class JinjaChat final : public text::ChatFormat {
 std::unique_ptr<ChatFormat> make_jinja_chat_format(std::unique_ptr<ChatFormat> base, std::shared_ptr<const jinja::Template> tpl, json::Value globals,
                                                    bool keep_developer) {
   return std::make_unique<JinjaChat>(std::move(base), std::move(tpl), std::move(globals), keep_developer);
+}
+
+Value tool_arguments_schema(const Value &tool) {
+  const Value *f = tool.get_object("function");
+  const Value *given = f ? f->get("parameters") : nullptr;
+  Value s = given && given->is_object() ? *given : Value::object();
+  if (s.obj.empty()) s.set("properties", Value::object());
+  if (!s.get("type")) s.set("type", Value::string("object"));
+  return s;
 }
 
 std::unique_ptr<ChatFormat> make_chat_format(ChatTemplate t) {

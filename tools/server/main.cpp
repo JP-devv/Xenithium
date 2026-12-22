@@ -194,6 +194,8 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.unequal_segments = o.unequal_segments != 0;
   bc.lookup = o.lookup;
   bc.lookup_deep = o.lookup_deep != 0;
+  bc.jump_forward = o.jump_forward != 0;
+  bc.grammar_draft_pick = o.grammar_draft_pick != 0;
   bc.conf_rows = o.conf_rows != 0;
   return bc;
 }
@@ -366,6 +368,8 @@ int server_main(int argc, char **argv) {
   if (scfg.thinking)
     std::fprintf(stderr, "server: thinking %s for chat requests without enable_thinking / reasoning_effort (--thinking)\n",
                  *scfg.thinking ? "on" : "off");
+  scfg.constraint_in_prompt = o.constraint_in_prompt != 0;
+  scfg.tool_grammar = o.tool_grammar == "off" ? 0 : o.tool_grammar == "strict" ? 2 : 1;
   scfg.eos_ids = eos;
   scfg.vocab = vocab;  // token masks cover the logits row (structured output); 0 with the stub
   scfg.media = backend ? backend->media() : nullptr;  // Image input (--vision 1)

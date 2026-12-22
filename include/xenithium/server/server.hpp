@@ -33,6 +33,7 @@
 
 #include "xenithium/core/engine.hpp"
 #include "xenithium/util/machine.hpp"
+#include "xenithium/util/json.hpp"
 #include "xenithium/util/secrets.hpp"
 #include "xenithium/server/http.hpp"
 #include "xenithium/text/chat.hpp"
@@ -161,6 +162,11 @@ struct Config {
   // chat_template_kwargs) thinks: the launch's default as enable_thinking. nullopt = the chat format's own default. A
   // request's own value always wins, so the default never meets an effort it conflicts with.
   std::optional<bool> thinking;
+  // Structured output's request defaults (a request's constraint_in_prompt / tool_grammar overrides each): the format named
+  // at the end of the last user message (detail::constraint_note), and tool_choice auto calls constrained to the offered
+  // tools (ChatFormat::tool_call_grammar).
+  bool constraint_in_prompt = true;
+  int tool_grammar = 1;  // 0 off, 1 syntax (a call is well-formed; any name and values), 2 strict (offered tools, their types)
   // Structured output: the logits row length the token masks cover (0 = the tokenizer's
   // ids) and the ids that may end a constrained document.
   int64_t vocab = 0;
@@ -246,5 +252,13 @@ class Server {
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
+
+namespace detail {
+// The request's output constraint as one line for the model (XEN_CONSTRAINT_IN_PROMPT / constraint_in_prompt):
+// xg_kind = text::XgrammarKind. Empty: nothing to tell.
+std::string constraint_note(const json::Value& schema, bool constrained, bool raw_choice, bool xg_on, int xg_kind, const std::string& xg_source);
+// `messages` with the note added to the last user message; without one, to the system message, or a new one first
+json::Value with_constraint_note(const json::Value& messages, const std::string& note);
+}  // namespace detail
 
 }  // namespace xenithium:server
