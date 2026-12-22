@@ -372,7 +372,8 @@ std::pair<double, double> BatchEngine::pf_fit() const {
 // Counted (grammar_*). Returns true when forced tokens were put in: r.jf_from = the first forced row's draft index.
 bool BatchEngine::jump_forward(Req &r) {
   r.jf_from = 0;
-  if (!r.constraint || r.drafts.empty() || r.lk_used) return false;
+  // while the constraint waits and no draft starts it, every draft is allowed: its state is not copied
+  if (r.drafts.empty() || r.lk_used || !constrains(r, r.drafts.data(), static_cast<int>(r.drafts.size()))) return false;
   const int n = static_cast<int>(r.drafts.size());
   const bool tree = !r.tree.empty();
   if (tree) {  // a preorder tree of these drafts (parents before children), or left as it is
@@ -384,6 +385,11 @@ bool BatchEngine::jump_forward(Req &r) {
   const int kC = cv.width, cpos = cfg_.grammar_draft_pick ? cv.positions() : 0;
   int rejected = 0, picked = 0;
   bool jf = false;
+  // position i's candidate of rank q, or -1 outside the vocabulary: a mask has no bit for it, a verify row no embedding
+  auto cand = [&](int i, int q) {
+    const int32_t t = cv.ids[static_cast<size_t>(i) * static_cast<size_t>(kC) + static_cast<size_t>(q)];
+    return t >= 0 && t < m_.vocab() ? t : -1;
+  };
   // XEN_GRAMMAR_DRAFT_LOG: the first ruled-out draft of a chain (a tree: its first draft), its candidates and which
   // the grammar allows there (mk: the mask before it), the forced run from there
   auto log_reject = [&](int pos, const uint64_t *mk, TokenConstraint &c) {
@@ -395,8 +401,8 @@ bool BatchEngine::jump_forward(Req &r) {
     if (pos < cv.positions()) {
       x.have = true;
       for (int q = 0; q < std::min<int>(kC, static_cast<int>(std::size(x.cand))); ++q) {
-        x.cand[q] = cv.ids[static_cast<size_t>(pos) * kC + static_cast<size_t>(q)];
-        if (mask_allows(mk, x.cand[q])) x.allowed |= static_cast<uint16_t>(1u << q);
+        x.cand[q] = cand(pos, q);
+        if (x.cand[q] >= 0 && mask_allows(mk, x.cand[q])) x.allowed |= static_cast<uint16_t>(1u << q);
       }
     }
     std::vector<int32_t> f;
@@ -416,7 +422,7 @@ bool BatchEngine::jump_forward(Req &r) {
       }
       bool got = false;
       for (int q = 0; i < cpos && q < kC && !got; ++q) {
-        const int32_t x = cv.ids[static_cast<size_t>(i) * kC + static_cast<size_t>(q)];
+        const int32_t x = cand(i, q);
         got = x >= 0 && x != t && c.try_accept(x);
         if (got) r.drafts[static_cast<size_t>(i)] = x;
       }
@@ -485,7 +491,7 @@ bool BatchEngine::jump_forward(Req &r) {
     } else {  // no node left: a chain of the drafter's best candidates
       r.tree.clear();
       r.drafts.clear();
-      for (int i = 0; i < std::min(n, cpos); ++i) r.drafts.push_back(cv.ids[static_cast<size_t>(i) * kC]);
+      for (int i = 0; i < std::min(n, cpos) && cand(i, 0) >= 0; ++i) r.drafts.push_back(cand(i, 0));
       if (auto c = r.constraint->clone()) walk(*c, n);
     }
   }

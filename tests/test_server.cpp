@@ -1186,6 +1186,7 @@ class FakeModel final : public core::StepModel {
   bool tree = false;
   // cands = draft_cands: the target's 16 best tokens at each draft position (the DFlash drafter's top-16)
   bool cands = false;
+  bool foreign_cands = false;  // every other candidate, the best one first, is an id outside the vocabulary
   std::vector<std::vector<int32_t>> cands_;
   int want_on = 0, want_off = 0;  // want_draft_cands calls
   void want_draft_cands(int, bool on) override { ++(on ? want_on : want_off); }
@@ -1434,6 +1435,7 @@ class FakeModel final : public core::StepModel {
           return va != vb ? va > vb : a < b;
         });
         cv.insert(cv.end(), ids.begin(), ids.begin() + 16);
+        for (size_t q = cv.size() - 16; foreign_cands && q < cv.size(); q += 2) cv[q] = vocab_ + static_cast<int32_t>(q);
         hh.push_back(x);
       }
     }
@@ -1605,7 +1607,18 @@ class HashMask final : public core::TokenConstraint {
   }
   int32_t waiting_for() const override { return wait_; }
   bool starts_at(int32_t t) const override { return wait_ >= 0 && (t == wait_ || t == with_); }
-  std::unique_ptr<core::TokenConstraint> clone() const override { return std::make_unique<HashMask>(*this); }
+  bool try_accept(int32_t t) override {
+    if (t < 0 || t >= V_) {  // a mask has no bit for it: the engine must not ask
+      ++foreign_asks;
+      return false;
+    }
+    return core::TokenConstraint::try_accept(t);
+  }
+  std::unique_ptr<core::TokenConstraint> clone() const override {
+    ++clones;
+    return std::make_unique<HashMask>(*this);
+  }
+  inline static std::atomic<int> foreign_asks{0}, clones{0};
   static uint64_t util_mix(uint64_t x) {
     x ^= x >> 33;
     x *= 0xff51afd7ed558ccdull;
@@ -1979,6 +1992,7 @@ struct ConstrainedRun {
   std::map<uint64_t, std::vector<int32_t>> toks;
   core::Stats st;
   int errors = 0;
+  int oov_rows = 0;               // verify rows outside the vocabulary
   int want_on = 0, want_off = 0;  // the engine's want_draft_cands calls
 };
 ConstrainedRun run_constrained(uint64_t seed0, int prompt0, const std::function<std::shared_ptr<core::ConstraintSpec>()> &spec,
@@ -2011,6 +2025,7 @@ ConstrainedRun run_constrained(uint64_t seed0, int prompt0, const std::function<
   e.stop();
   out.toks = c.toks;
   out.errors = fm.errors;
+  out.oov_rows = fm.oov_rows;
   out.want_on = fm.want_on, out.want_off = fm.want_off;
   return out;
 }
@@ -2160,6 +2175,47 @@ void test_grammar_draft_pick() {
   expect(s1.grammar_trimmed_drafts > 0 && s3.grammar_trimmed_drafts > 0 && s3.grammar_rejected_drafts >= s3.grammar_trimmed_drafts,
          "grammar draft pick: ruled-out rows not verified (chain " + std::to_string(s1.grammar_trimmed_drafts) + ", tree " +
              std::to_string(s3.grammar_trimmed_drafts) + " of " + std::to_string(s3.grammar_rejected_drafts) + " dropped nodes)");
+}
+
+// A drafter's candidates outside the vocabulary: the picks skip them (a mask has no bit there), no verify row gets one,
+// and the output stays plain decoding's.
+void test_foreign_draft_cands() {
+  const int V = 4096;
+  auto run = [&](int depth, bool tree) {
+    return run_constrained(
+        91, 60, [&] { return std::make_shared<HashMaskSpec>(V, 300, -1); },
+        [&](FakeModel &fm) {
+          fm.depth = depth;
+          fm.tree = tree;
+          fm.cands = fm.foreign_cands = depth > 0;
+        },
+        [](core::BatchConfig &) {});
+  };
+  HashMask::foreign_asks = 0;
+  const auto plain = run(0, false), chain = run(3, false), tree = run(7, true);
+  expect(plain.toks.size() == 6 && plain.toks == chain.toks && plain.toks == tree.toks && chain.errors + tree.errors == 0,
+         "grammar draft pick: candidates outside the vocabulary, output == plain decoding");
+  expect(HashMask::foreign_asks == 0 && chain.oov_rows + tree.oov_rows == 0 && chain.st.grammar_picked_drafts > 0,
+         "grammar draft pick: candidates outside the vocabulary are skipped (" + std::to_string(HashMask::foreign_asks) + " asked of the grammar, " +
+             std::to_string(chain.oov_rows + tree.oov_rows) + " verify rows, " + std::to_string(chain.st.grammar_picked_drafts) + " picks)");
+}
+
+// A constraint that waits (a thinking chat's </think>) with no draft that starts it: its state is not copied.
+void test_waiting_constraint_not_copied() {
+  const int V = 4096;
+  auto run = [&](int depth, bool tree) {
+    return run_constrained(
+        17, 40, [&] { return std::make_shared<HashMaskSpec>(V, 300, V); },  // waits for an id no model writes
+        [&](FakeModel &fm) {
+          fm.depth = depth;
+          fm.tree = tree;
+        },
+        [](core::BatchConfig &) {});
+  };
+  HashMask::clones = 0;
+  const auto plain = run(0, false), chain = run(3, false), tree = run(7, true);
+  expect(plain.toks.size() == 6 && plain.toks == chain.toks && plain.toks == tree.toks && HashMask::clones == 0,
+         "constraint: one that still waits is not copied while drafting (" + std::to_string(HashMask::clones) + " copies)");
 }
 
 // Constrained requests verify draft trees (each walked row under the mask its path left): == plain decoding, with and
@@ -8968,6 +9024,8 @@ int main() {
   test_masked_trees();
   test_constraint_failure();
   test_jump_forward();
+  test_foreign_draft_cands();
+  test_waiting_constraint_not_copied();
   test_grammar_draft_pick();
   test_constraint_note();
   test_cand_fallback();
