@@ -114,11 +114,12 @@ Value qwen_xml_parameter(const std::string &name, const Value &schema, const Val
     const bool by_line = parser == ToolArgs::qwen4_detector;  // only a "</parameter>" that starts a line ends a value
     Value text = typed("any_text"), cuts = Value::array(), tag = typed("tag");
     cuts.push(Value::string("</function>"));
-    if (!by_line) cuts.push(Value::string("<parameter="));
+    if (!by_line)
+      for (const char *mark : {"<parameter=", "</parameter"}) cuts.push(Value::string(mark));
     text.set("excludes", std::move(cuts));
     tag.set("begin", Value::string("<parameter=" + name + ">\n"));
     tag.set("content", std::move(text));
-    tag.set("end", Value::string(by_line ? "\n</parameter>" : "</parameter>"));
+    tag.set("end", Value::string("\n</parameter>"));
     return line_of(std::move(tag));
   }
   Value props = Value::object(), required = Value::array(), one = typed("object");
@@ -204,8 +205,7 @@ Value qwen_xml_tool_grammar(const Value &tools, bool parallel_calls, bool strict
   if (tags.arr.empty()) return Value();
   Value trig = Value::array(), ex = Value::array();
   trig.push(Value::string("<tool_call>"));  // the opening alone: other spacing or a JSON-style call cannot follow it
-  ex.push(Value::string("<think>"));
-  ex.push(Value::string("</think>"));
+  ex.push(Value::string("<think>"));  // not </think>: a grammar that started at a draft in the reasoning must let it end
   Value fmt = Value::object();
   fmt.set("type", Value::string("triggered_tags"));
   fmt.set("triggers", std::move(trig));

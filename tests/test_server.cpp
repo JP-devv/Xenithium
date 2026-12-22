@@ -4091,6 +4091,7 @@ ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
       auto made = [](const std::string &ps) { return "<tool_call>\n<function=run>\n" + ps + "</function>\n</tool_call>"; };
       const std::pair<std::string, bool> rtexts[] = {{made(cmd + mode), true}, {made(cmd + to + env + mode), true}, {made(cmd + env + to + mode), true}, {made(cmd + mode + env + to), true},
                                                      {made(env + cmd + mode + to), true}, {made(tagged + mode), true}, {"<tool_call>\n<function=now>\n</function>\n</tool_call>", true},
+                                                     {made(cmd + mode) + "\nLooks right.\n</think>\n\n" + made(cmd + mode), true},  // an example in the reasoning, then the call
                                                      {made(cmd), false}, {made(cmd + env + to), false}, {made(mode), false},
                                                      {made(cmd + "<parameter=timeout>\nsoon\n</parameter>\n" + mode), false}, {made(cmd + "<parameter=mode>\nc\n</parameter>\n"), false},
                                                      {made(cmd + mode + "<parameter=cwd>\n/\n</parameter>\n"), false}, {made(cmd + mode + "<parameter=env>\n{\"CI\": 1}\n</parameter>\n"), false}};
