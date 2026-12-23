@@ -1529,6 +1529,7 @@ class Model {
     int64_t pos = 0, rope_delta = 0;
     kernels::PleContext ple;
     int64_t df_from = 0;
+    MropeState mrope;  // the sequence's M-RoPE positions at pos (PfRun::mr_snap)
   };
   Capture capt_;
   // a piece of card c's capture: kind 0 = a GDN layer's S, 1 / 2 = its window 0 / 1, 3 = a QSA layer's ring, 4 = the PLE ring,

@@ -259,7 +259,6 @@ void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::func
   Seq &sq = seqs_[static_cast<size_t>(R.slot)];
   R.pos0 = sq.pos;
   R.gp0 = sq.gdn_par;  // the slot's GDN parity: its previous step wrote window / log [gp0 ^ 1]
-  R.mr_rows = pf_mrope_rows(R, sq);  // M-RoPE: the rows' deltas (records below) and composed rows
   if (const int lanes = pf_lane_count(m); lanes > 0) {  // the rows by owner, in lanes
     // A lane ends where a call may end and keep every bit: at a position that is a multiple of kPfLaneAlign, at least
     // kPfOwnerMinRows rows from the lane's start and from the call's end (a live resume's call starts at any position,
@@ -309,6 +308,8 @@ void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::func
       for (int c = 0; c < nc_; ++c) cap_ev_[c].wait();  // the buffer's last copy to the host (a snap_take's) is done
     }
   }
+  // M-RoPE: the rows' deltas (records below) and composed rows, and the positions at R.snap (so after the block above)
+  R.mr_rows = pf_mrope_rows(R, sq);
   const int32_t *tk = R.tokens.data();
 
   // PLE rows of the whole chunk (host): made by pf_ple_rows when the PLE layer is next, so the host's table read runs
@@ -2305,7 +2306,7 @@ void Model::pf_finish() {
   if (R.snap >= 0 && R.snap_ple_rows == k::kPleRing && (!mtp_ || R.snap_mtp) && (!dflash_ || R.snap_df)) {
     const size_t ring_bytes = static_cast<size_t>(k::kPleRing) * ps_.shape.width() * sizeof(bf16);
     for (int c = 0; c < nc_; ++c) cap_ev_[c] = fab_.compute(c).memcpy(cap_piece(c, 4, -1), cap_ple_host_, ring_bytes, R.snap_ple_ev);
-    capt_ = Capture{true, R.slot, R.snap_par, R.snap, sq.rope_delta, R.snap_ple, sq.df_from};
+    capt_ = Capture{true, R.slot, R.snap_par, R.snap, sq.rope_delta, R.snap_ple, sq.df_from, R.mr_snap};
   }
   if (steer_ && next_after < 0) steer_->track.prompt_row(R.slot, {steer_->route_pin, static_cast<size_t>(W)});  // (the head's wait is behind)
   pf_run_.reset();
@@ -2685,7 +2686,8 @@ void Model::set_vision(VisionStore *v) {
 // get_rope_index (text: P + delta on every axis; an image's token k: (s, s + k / gw, s + k % gw)). A call with no image
 // row, whose first block opens on text too, ropes by records (kSegRope = tier + delta, the delta constant over the
 // call): returns false. Otherwise composes every row, and the rows before pos0 that open its first block, into
-// mr_rows_host_ and returns true. R gets each row's delta and the slot's positions after the call.
+// mr_rows_host_ and returns true. R gets each row's delta, the slot's positions after the call and, with an in-call
+// snapshot (R.snap), those after the row before it.
 // Not covered: a decode / verify step that closes a block whose first token is an image row (a prompt ending less than
 // four rows after an image, which the chat templates never do: their tail follows <|vision_end|>) ropes that block's
 // compressed key as text at the slot's delta. The drafters (MTP slices, DFlash) rope by their own positions: their
@@ -2693,7 +2695,7 @@ void Model::set_vision(VisionStore *v) {
 bool Model::pf_mrope_rows(PfRun &R, const Seq &sq) {
   using Thw = MropeState::Thw;
   R.mr_delta.clear();
-  R.mr_after = sq.mrope;
+  R.mr_after = R.mr_snap = sq.mrope;
   if (!mrope_on_) return false;
   const int m = R.m;
   if (m > pf_rows_) throw std::logic_error("qwen38 model: a prompt call past the M-RoPE rows buffer");
@@ -2709,10 +2711,17 @@ bool Model::pf_mrope_rows(PfRun &R, const Seq &sq) {
   // the positions after the call keep the last kQsaCompress rows: a short call's rows and the ones before it
   for (int j = 1; j <= k::kQsaCompress - std::min(m, k::kQsaCompress) && P0 - j >= 0; ++j) after.keep(P0 - j, sq.mrope.before(P0 - j));
   int64_t d = sq.mrope.delta;
+  const auto keep = [&](int64_t P, const Thw &v) {  // row P's positions; d is the delta of the rows after it
+    after.keep(P, v);
+    if (P + 1 != R.snap) return;
+    R.mr_snap = after;
+    R.mr_snap.delta = d;
+    R.mr_snap.end = R.snap;
+  };
   if (!any) {  // text from the slot's delta: the records rope it
     for (int r = 0; r < m; ++r) {
       const int64_t p = P0 + r + d;
-      after.keep(P0 + r, {p, p, p});
+      keep(P0 + r, {p, p, p});
     }
     return false;
   }
@@ -2732,7 +2741,7 @@ bool Model::pf_mrope_rows(PfRun &R, const Seq &sq) {
     if (std::ranges::min(thw) < 0 || sq.rope_delta + std::ranges::max(thw) >= rope_rows_)
       throw std::logic_error("qwen38 model: an M-RoPE position outside the rope table");
     mrope_.compose(table, k::kQsaRot, thw.data(), out + static_cast<size_t>(r) * k::kQsaRopeRow);
-    after.keep(P, thw);
+    keep(P, thw);
   }
   after.delta = d;
   return true;

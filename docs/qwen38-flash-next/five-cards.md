@@ -781,6 +781,15 @@ What ran on this branch's head (oneAPI DPC++ 2026.2.0, compute runtime 26.35.397
   at 4K and 128K, every prompt == plain greedy; the prefix probe, 24 of 24 with DFlash and int8-v4;
   `server-checks.py` the same seven checks, every one passing; a DFlash and an MTP standard run, quality 100%, no
   failed request, no mailbox error, no draft outside the vocabulary.
+- **Images and the snapshot inside a call** (2026-12-23): that snapshot (`XEN_SNAP_INSIDE`, four and five cards) did not
+  keep the sequence's M-RoPE positions, and its record kept those of the sequence that used it before. A chat with
+  images that continued from the cache read on at shifted positions; so could a text chat after an image chat's record;
+  and a position below zero in a call with an image stopped the server ("an M-RoPE position outside the rope table").
+  It now stores the positions at the cut. The prefix probe has 8 more checks for it (32: a cut inside an image, a cut
+  between two images of one call, a text prompt and an image prompt in a record an image prompt used before), bit for
+  bit against a cold run cut there: with MTP on five and four cards, and with DFlash and int8-v4 on five. On a server
+  (MTP, 8K chunks), six second turns after images give the same text and log-probabilities from the cache as without
+  it (none of the six did before), and the requests that stopped the old build all get their answer.
 
 The half conversion in the `wire` gate's host reference is written out (ties to even, subnormals): this host library's
 `sycl::half(float)` is off by one step for about 3 values in 100,000, and the cards' kernels match IEEE.

@@ -170,6 +170,7 @@ int Model::snap_take() {
     if (!r.host[c]) r.host[c] = fab_.alloc_host(std::max<size_t>(snap_bytes(c), 4096));
   r.pos = capt_.pos;
   r.rope_delta = capt_.rope_delta;
+  r.mrope = capt_.mrope;
   r.gdn_par = capt_.gdn_par;
   r.ple = capt_.ple;
   r.df_from = capt_.df_from;
