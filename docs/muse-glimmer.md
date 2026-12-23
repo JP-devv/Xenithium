@@ -122,4 +122,5 @@ on oneDNN (`XEN_PREFILL_GEMM=onednn-all`, `XEN_PREFILL_GEMM_ROWS=256`) and the o
 scheme is on (`prefill_defer`), which together take prefill from ~4.7k to ~5.4k tok/s at 2K.
 
 Without the drafter, single-stream decode was 69–70 tok/s. Host gates `muse_glimmer`,
-`muse-math` and `muse-vision` pass.
+`muse-math`, `muse-vision` and `muse-cpu-kernels` pass. The CPU kernels (host-only references for the
+prep, int8-fast attention and packed W4A16 rows / swiglu) build without oneAPI; see [CPU kernels](cpu-kernels.md).

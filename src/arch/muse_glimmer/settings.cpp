@@ -13,13 +13,15 @@ namespace st = settings;
 st::Profile settings_profile(const model::ModelConfig *) {
   st::Profile p = qwen35::runtime_profile({.arch = "muse_glimmer", .drafts = true});
   using C = st::Capability;
-  p.has = {C::dense_runtime_cards, C::lm_head_formats, C::dense_step, C::gqa_prefill, C::adapters, C::yarn, C::vision,
-           C::block_drafter, C::drafter_switch, C::segment_rows, C::draft_scheduling, C::draft_trees, C::decode_numerics,
-           C::int4_prefill_gemm, C::int4_prefill_numerics, C::onednn_prefill};
+  p.has = {C::dense_runtime_cards, C::lm_head_formats, C::two_stage_head, C::dense_step, C::gqa_prefill, C::adapters, C::yarn,
+           C::vision, C::block_drafter, C::drafter_switch, C::segment_rows, C::draft_scheduling, C::draft_trees,
+           C::decode_numerics, C::int4_prefill_gemm, C::int4_prefill_numerics, C::onednn_prefill};
   p.reads.push_back("XEN_DRAFTER_INT4");  // the DFlash matrices run int4 on the W4A16 decode GEMMs
   qwen35::refuse_dense27_features(p);
   // the decode attention numerics run on Muse's own group-16 head_dim 128 decode kernel (gqa.cpp attn_seg128)
   std::erase_if(p.refuses_unread, [](const st::Unread &r) { return r.key == "XEN_DECODE_ATTN"; });
+  // the int8 wire is shape-generic (the pair sums group 32 columns; hidden 6656 is a multiple)
+  std::erase_if(p.narrow, [](const st::Narrow &n) { return n.key == "XEN_WIRE"; });
   // the W4A8 prefill GEMMs (oneDNN, wide or every matrix) are shape-generic: Muse's projections are aligned too
   std::erase_if(p.refuses_unread, [](const st::Unread &r) { return r.key == "XEN_PREFILL_GEMM"; });
   p.rules.insert(p.rules.begin(), st::Rule{.id = "mtp-depth.no-mtp-layer", .keys = {"XEN_MTP_DEPTH"}, .when = st::never(), .why = "no MTP layer"});
