@@ -79,8 +79,10 @@ cards holds one kv head whole and takes half of its 16 q heads:
 Two kinds of sums run on four cards:
 - Each decode step sums on the four-card recursive-doubling mailbox, (p0 + p1) + (p2 + p3).
 - A prompt's many-row sums run on the four-card split sum: each card adds its quarter of the rows in the same order,
-  then copies the quarter back. As at TP2, the producers send the other cards' rows first, and the consumers norm
-  their own rows before the rest arrive (`send` / `defer`).
+  then copies the quarter back.
+- From 512 rows, as at TP2, the producers send the other cards' rows first. Each card then norms only its own quarter
+  and shares that quarter's W4A8 codes in place of the summed rows, which halves the bytes copied back.
+  The quarters' cuts are rounded to multiples of 4, so every card's rows start on whole codes.
 
 Decode step graphs (`XEN_STEP_GRAPHS`) are on by default at TP4, because an eager four-card step waits on the host's
 launches. Draft trees stay off at every card count, since the tree verify's side rows are not window-aware. The DFlash 2
@@ -95,16 +97,16 @@ XEN_DRAFTER_MODEL=/path/to/muse-glimmer-1.5-30B-assistant scripts/start-server.s
 
 | Metric | 2 cards (TP2) | 4 cards (TP4) |
 |---|---:|---:|
-| Single-stream decode (benchmark mix) | 266 tok/s | 363 tok/s |
-| Agentic mix | 244 tok/s | 312 tok/s |
-| Total tok/s at 1 / 2 / 4 / 8 / 16 streams | 198 / 343 / 505 / 659 / 826 | 262 / 426 / 597 / 784 / 994 |
-| Prefill at 2K / 8K / 32K | 5,543 / 5,732 / 5,364 tok/s | 5,281 / 5,832 / 5,838 tok/s |
-| Prefill at 64K / 128K | 4,879 / 3,991 tok/s | 5,557 / 4,963 tok/s |
-| Decode at 32K / 109K of context | 143 / 130 tok/s | 201 / 173 tok/s |
+| Single-stream decode (benchmark mix) | 266 tok/s | 361 tok/s |
+| Agentic mix | 244 tok/s | 319 tok/s |
+| Total tok/s at 1 / 2 / 4 / 8 / 16 streams | 198 / 343 / 505 / 659 / 826 | 264 / 418 / 608 / 789 / 998 |
+| Prefill at 2K / 8K / 32K | 5,543 / 5,732 / 5,364 tok/s | 6,136 / 6,652 / 6,406 tok/s |
+| Prefill at 64K / 128K | 4,879 / 3,991 tok/s | 6,063 / 5,352 tok/s |
+| Decode at 32K / 109K of context | 143 / 130 tok/s | 220 / 176 tok/s |
 | Quality (34 answers) | 97.1 % | 97.1 % |
 
-At TP4 the prompt speed is bound by the split sums. On this host the four cards share PCIe switch uplinks, and a
-4,096-row chunk moves about 82 MB per card for each sum, so a chunk's sums take about as long as its compute.
+At TP4 the prompt speed is bound by the split sums. On this host the four cards share PCIe switch uplinks, and the
+sums of a 4,096-row chunk take about as long as its compute.
 
 ## Images
 
