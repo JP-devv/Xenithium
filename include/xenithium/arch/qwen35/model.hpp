@@ -238,6 +238,13 @@ struct ModelOptions {
   // fa attention body on the int8 or bf16 KV; set_prefill_options switches the page count on a model loaded with N > 0
   // (the bounds and the page-set scratch are the load's). 0 = dense prefill.
   int prefill_select = 0;
+  // The budget policy: 0 = fixed (prefill_select pages), 1 = third (max(4, ceil(P / 3)) pages of the visible range,
+  // capped at kGqaSelMax; the selection activates once P passes that budget). Muse's sliding layers keep the window
+  // boundary pages dense and their local pages are min(16, max(1, budget / 8)).
+  int prefill_select_mode = 0;
+  // The page summaries (0 = off, 1 = page): every dropped page contributes one int8 mean K / V synthetic token
+  // (gqa_summary.hpp); the load allocates the summary storage (the prefill's scratch must be present).
+  int prefill_summary = 0;
   bool page_bounds() const { return attn_select > 0 || prefill_select > 0; }  // the caches keep every page's key bounds
   // A sequence measures its own page counts. On its first select_self selected steps every
   // head keeps attn_select pages and the model reads the page scores the select launch computes anyway; from them
@@ -704,6 +711,11 @@ class Model {
   void set_prefill_options(const ModelOptions &o);
   void check_attn_qk(const ModelOptions &o) const;  // prefill_attn_qk vs the KV dtype / attention body / p_lo
   void check_prefill_select(const ModelOptions &o) const;  // prefill_select vs the arch, the KV dtype, the attention body and its numerics
+  // The page selection of a prefill call at layer l (kernels::GqaRowsSelect): the fixed / third budget mode, the
+  // per-call forced pages and the protected range. Muse's sliding (windowed / ring) layers keep the dense walk (the
+  // window boundary pages are not summarized yet); their full / NoPE layers select. dense_last: the call's last block
+  // keeps every page.
+  kernels::GqaRowsSelect prefill_rows_select(int l, int m, int pos0, bool dense_last) const;
   void check_decode_attn(const StepOptions &o) const;  // attn_qk / attn_p_lo vs the arch, the KV dtype, page selection
   // prefill_a8_body -1 (auto) resolved by the card count: TP2 = kernel body 3 = slm above 128 rows (its consumers' GEMMs
   // run under the split sums' side-queue sends) and direct on calls of <= 128 rows (no sends there), TP1 = kA8BodyTp1

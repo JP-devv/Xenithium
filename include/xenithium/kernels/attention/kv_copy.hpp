@@ -11,7 +11,16 @@
 #include <cstdint>
 #include <vector>
 
+#if __has_include(<sycl/sycl.hpp>)
 #include <sycl/sycl.hpp>
+#else
+namespace sycl {
+inline namespace _V1 {
+class queue;
+class event;
+}  // namespace _V1
+}  // namespace sycl
+#endif
 
 namespace xenithium::kernels {
 

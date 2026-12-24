@@ -17,9 +17,11 @@ xenithium_test(muse_glimmer LIBS xenithium_model)  # muse_glimmer: config parse,
 xenithium_test(muse-math)  # host contract for the Muse math: norms, weightless q/k scale, NEOX RoPE, gate, softcap
 xenithium_test(muse-vision LIBS xenithium_model)  # Muse vision config + preprocessing tables (resize, grid embed, windows, rope, merge)
 xenithium_test(muse-cpu-kernels LIBS xenithium_pack)  # host CPU kernels: Muse prep / int8-fast attention + packed W4A16 rows / swiglu
+xenithium_test(muse-summary LIBS xenithium_pack)  # host array-summary layout, reference, and lifecycle contract
 xenithium_test(adapter LIBS xenithium_model)  # a PEFT LoRA directory: refusals by name, the qwen35 placement on one and two cards
 xenithium_test(dense-layout LIBS xenithium_model)  # a dense plan's slices per card on a synthetic checkpoint: the equal split, span tables, the MLP's columns and their guard
 xenithium_test(qsa-host LIBS xenithium_pack)
+xenithium_test(gqa-summary LIBS xenithium_pack)  # page summaries: layout / bind bytes, mean + int8 quantization vs the host reference, lifecycle
 xenithium_test(ple-host LIBS xenithium_model xenithium_quant)
 xenithium_test(ocast-host LIBS xenithium_model)  # activation steering: the bundle file, routes, profiles, think exit, loops, the state over drafts and trees
 xenithium_test(eval LIBS xenithium_eval Threads::Threads)
@@ -94,6 +96,8 @@ add_executable(xenithium-xrv-qsa-trained-score xrv_qsa_trained_score.cpp)
 xenithium_sycl(xenithium-xrv-qsa-trained-score)
 target_link_libraries(xenithium-xrv-qsa-trained-score PRIVATE xenithium_kernels)
 xenithium_test(gqa GPU LIBS xenithium_kernels)
+  xenithium_test(muse-summary-gpu GPU LIBS xenithium_kernels)  # Muse page-summary range maintenance, invalidation, and COW copy
+  xenithium_test(gqa-summary-gpu GPU TIMEOUT 600 LIBS xenithium_kernels)  # page summaries: device kernels vs the host reference, lifecycle, ring, COW, TP2 head split
 xenithium_test(tqsa-accept GPU LIBS xenithium_kernels)  # XEN_ACCEPT_BATCH: batched == per-segment accept, byte for byte
 xenithium_test(gqa128 GPU TIMEOUT 600 LIBS xenithium_kernels)
 xenithium_test(gqa-flint GPU TIMEOUT 600 LIBS xenithium_kernels)

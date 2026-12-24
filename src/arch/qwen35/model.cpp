@@ -1423,7 +1423,15 @@ void Model::kv_upload() {
   kvp_.clear_dirty();
 }
 
-size_t Model::ring_bytes_of(int c) const { return sliding_ring_bytes(attn_, ring_rows_, opt_.slots, c); }
+size_t Model::ring_bytes_of(int c) const {
+  size_t b = sliding_ring_bytes(attn_, ring_rows_, opt_.slots, c);
+  if (opt_.prefill_summary > 0) {  // the ring pages' summaries (one per ring physical page, every sliding layer)
+    const auto as = attn_.shape_of(c);
+    for (int l : attn_.layers)
+      if (const int rp = attn_.ring_pages(l, ring_rows_); rp > 0) b += static_cast<size_t>(rp) * static_cast<size_t>(opt_.slots) * k::gqa_summary_page_bytes(as);
+  }
+  return b;
+}
 
 size_t sliding_ring_bytes(const AttnSet &attn, int ring_rows, int slots, int card) {
   const auto as = attn.shape_of(card);
@@ -1439,7 +1447,15 @@ size_t sliding_ring_bytes(const Config &cfg, const ModelOptions &opt, int cards)
   const ModelDims dims = model_dims(cfg, run, cards, eight_rows);
   const AttnSet attn = AttnSet::layout(cfg, cards, run.kv);
   size_t most = 0;
-  for (int c = 0; c < cards; ++c) most = std::max(most, sliding_ring_bytes(attn, dims.ring_rows, run.slots, c));
+  for (int c = 0; c < cards; ++c) {
+    size_t b = sliding_ring_bytes(attn, dims.ring_rows, run.slots, c);
+    if (run.prefill_summary > 0) {  // the ring pages' summaries
+      const auto as = attn.shape_of(c);
+      for (int l : attn.layers)
+        if (const int rp = attn.ring_pages(l, dims.ring_rows); rp > 0) b += static_cast<size_t>(rp) * static_cast<size_t>(run.slots) * k::gqa_summary_page_bytes(as);
+    }
+    most = std::max(most, b);
+  }
   return most;
 }
 
@@ -1449,7 +1465,7 @@ size_t Model::kv_page_bytes(int c) const {  // one physical page of every attent
                      (opt_.page_bounds() ? k::gqa_page_bound_bytes(as) : 0);  // the key bounds
   size_t paged = 0;
   for (int l : attn_.layers) paged += attn_.ring_pages(l, ring_rows_) == 0;  // arch flint: the sliding layers' rings are apart
-  return one * paged + (mtp_ ? mtp_->kv_page_bytes(c) : 0);
+  return one * paged + (opt_.prefill_summary > 0 ? k::gqa_summary_page_bytes(as) * paged : 0) + (mtp_ ? mtp_->kv_page_bytes(c) : 0);
 }
 
 double Model::vram_free_gib() {
@@ -1559,11 +1575,24 @@ void Model::kv_alloc(int64_t pool, KvBlocks blocks) {
           pool_buffers.want(kc.ks, card_alloc_bytes(RP * k::gqa_page_scale_floats(as) * 4));
           pool_buffers.want(kc.vs, card_alloc_bytes(RP * k::gqa_page_vscale_floats(as) * 4));
         }
+        if (opt_.prefill_summary > 0) {  // the ring pages' summaries (a ring page summarizes its current logical page)
+          pool_buffers.want(kc.sum.k, card_alloc_bytes(RP * k::gqa_summary_kv_page_bytes(as)));
+          pool_buffers.want(kc.sum.v, card_alloc_bytes(RP * k::gqa_summary_kv_page_bytes(as)));
+          pool_buffers.want(kc.sum.ks, card_alloc_bytes(RP * k::gqa_summary_sc_page_bytes(as)));
+          pool_buffers.want(kc.sum.vs, card_alloc_bytes(RP * k::gqa_summary_sc_page_bytes(as)));
+          pool_buffers.want(kc.sum.count, card_alloc_bytes(RP * k::gqa_summary_sc_page_bytes(as)));
+          pool_buffers.want(kc.sum.valid, card_alloc_bytes(RP * k::gqa_summary_valid_page_bytes()));
+          kc.sum.hkv = as.hkv();
+          kc.sum.dim = as.head_dim;
+          kc.sum.page_stride = k::gqa_summary_page_stride(as);
+          kc.sum.max_pages = static_cast<int>(RP);
+        }
         kc.pages = cd.ring_table;
         kc.max_tokens = static_cast<int>(cap_);
         kc.slot_pages = rp;
         kc.ring_pages = rp;
         ring_bytes += RP * k::gqa_page_total_bytes(as);
+        if (opt_.prefill_summary > 0) ring_bytes += RP * k::gqa_summary_page_bytes(as);
         continue;
       }
       pool_buffers.want(kc.k, card_alloc_bytes(P * k::gqa_page_kv_bytes(as)));
@@ -1576,6 +1605,18 @@ void Model::kv_alloc(int64_t pool, KvBlocks blocks) {
         pool_buffers.want(kc.kmin, card_alloc_bytes(P * k::gqa_page_bound_bytes(as) / 2));
         pool_buffers.want(kc.kmax, card_alloc_bytes(P * k::gqa_page_bound_bytes(as) / 2));
       }
+      if (opt_.prefill_summary > 0) {  // every page's summary (one int8 mean K / V per page and kv head)
+        pool_buffers.want(kc.sum.k, card_alloc_bytes(P * k::gqa_summary_kv_page_bytes(as)));
+        pool_buffers.want(kc.sum.v, card_alloc_bytes(P * k::gqa_summary_kv_page_bytes(as)));
+        pool_buffers.want(kc.sum.ks, card_alloc_bytes(P * k::gqa_summary_sc_page_bytes(as)));
+        pool_buffers.want(kc.sum.vs, card_alloc_bytes(P * k::gqa_summary_sc_page_bytes(as)));
+        pool_buffers.want(kc.sum.count, card_alloc_bytes(P * k::gqa_summary_sc_page_bytes(as)));
+        pool_buffers.want(kc.sum.valid, card_alloc_bytes(P * k::gqa_summary_valid_page_bytes()));
+        kc.sum.hkv = as.hkv();
+        kc.sum.dim = as.head_dim;
+        kc.sum.page_stride = k::gqa_summary_page_stride(as);
+        kc.sum.max_pages = static_cast<int>(P);
+      }
       kc.pages = pg;
       kc.max_tokens = static_cast<int>(cap_);
       kc.slot_pages = slot_pages;
@@ -1584,6 +1625,11 @@ void Model::kv_alloc(int64_t pool, KvBlocks blocks) {
       kv_mem_[static_cast<size_t>(c)].push_back(fab_.alloc(static_cast<size_t>(c), bytes));
       return kv_mem_[static_cast<size_t>(c)].back();
     });
+    for (int l : attn_.layers) {  // a fresh pool has no valid summaries, regardless of prior device contents
+      k::GqaCache &kc = cd.kv[l];
+      if (kc.sum.ok())
+        fab_.compute(static_cast<size_t>(c)).memset(kc.sum.valid, 0, static_cast<size_t>(kc.sum.max_pages) * k::gqa_summary_valid_page_bytes());
+    }
     kv_bytes_[static_cast<size_t>(c)] = P * kv_page_bytes(c) + ring_bytes;
   }
   if (mtp_) {
@@ -1865,6 +1911,7 @@ std::vector<k::KvPageBuf> Model::kv_page_bufs(int c) const {  // every paged KV 
       bufs.push_back({kc.kmin, k::gqa_page_bound_bytes(as) / 2});
       bufs.push_back({kc.kmax, k::gqa_page_bound_bytes(as) / 2});
     }
+    if (kc.sum.ok()) k::gqa_summary_page_bufs(as, kc.sum, bufs);  // the page summaries (COW copies them with the page)
   }
   if (mtp_)
     for (const auto &b : mtp_->kv_page_bufs(c)) bufs.push_back(b);
@@ -2662,6 +2709,7 @@ int64_t Model::page_bound_errors(int slot, std::span<const int> pages) {
     std::vector<float> scales(tokens, 1.f);
     std::vector<bf16> stored_min(dims), stored_max(dims);
     for (const k::GqaCache &kc : attn.caches) {
+      if (!kc.kmin || !kc.kmax) continue;  // Muse's dense sliding rings have no selector bounds
       for (const int page : pages) {
         int32_t table_entry = 0;
         q.memcpy(&table_entry, kc.pages + static_cast<size_t>(slot) * kc.slot_pages + page, sizeof(table_entry)).wait();
@@ -2704,11 +2752,14 @@ void Model::close_pages(std::span<const int64_t> pos_before) {
     if (sl.empty()) return;
     for (size_t c = 0; c < cards_.size(); ++c) {
       const AttnCaches attn = attn_caches(c);
-      if (attn.caches.empty()) continue;
+      std::vector<k::GqaCache> bounded;
+      for (const k::GqaCache &cache : attn.caches)
+        if (cache.kmin && cache.kmax) bounded.push_back(cache);  // dense Muse rings stay unselected
+      if (bounded.empty()) continue;
       const k::GqaShape shape = attn_.shape_of(static_cast<int>(c), attn.layer0);
       for (size_t i0 = 0; i0 < sl.size(); i0 += k::kGqaMoveSegs)
-        for (size_t j = 0; j < attn.caches.size(); j += k::kGqaMoveCaches)
-          k::gqa_bounds_pages(fab_.compute(c), shape, attn.caches.data() + j, static_cast<int>(std::min<size_t>(k::kGqaMoveCaches, attn.caches.size() - j)),
+        for (size_t j = 0; j < bounded.size(); j += k::kGqaMoveCaches)
+          k::gqa_bounds_pages(fab_.compute(c), shape, bounded.data() + j, static_cast<int>(std::min<size_t>(k::kGqaMoveCaches, bounded.size() - j)),
                               sl.data() + i0, pg.data() + i0, static_cast<int>(std::min<size_t>(k::kGqaMoveSegs, sl.size() - i0)));
     }
     return;
@@ -2719,10 +2770,13 @@ void Model::close_pages(std::span<const int64_t> pos_before) {
     if (seqs_[static_cast<size_t>(slot)].pos / k::kQsaPage == page) continue;  // still writing the page
     for (size_t c = 0; c < cards_.size(); ++c) {
       const AttnCaches attn = attn_caches(c);
-      if (attn.caches.empty()) continue;
+      std::vector<k::GqaCache> bounded;
+      for (const k::GqaCache &cache : attn.caches)
+        if (cache.kmin && cache.kmax) bounded.push_back(cache);  // dense Muse rings stay unselected
+      if (bounded.empty()) continue;
       const k::GqaShape shape = attn_.shape_of(static_cast<int>(c), attn.layer0);
-      for (size_t j = 0; j < attn.caches.size(); j += k::kGqaMoveCaches)
-        k::gqa_bounds_page(fab_.compute(c), shape, attn.caches.data() + j, static_cast<int>(std::min<size_t>(k::kGqaMoveCaches, attn.caches.size() - j)), slot,
+      for (size_t j = 0; j < bounded.size(); j += k::kGqaMoveCaches)
+        k::gqa_bounds_page(fab_.compute(c), shape, bounded.data() + j, static_cast<int>(std::min<size_t>(k::kGqaMoveCaches, bounded.size() - j)), slot,
                            static_cast<int>(page));
     }
   }
@@ -2816,11 +2870,62 @@ void Model::check_attn_qk(const ModelOptions &o) const {  //
   if (o.prefill_attn_qk == 2 && o.prefill_attn_p_lo) throw std::invalid_argument("qwen35 model: prefill_attn_qk 2 runs with prefill_attn_p_lo false");
 }
 
+k::GqaRowsSelect Model::prefill_rows_select(int l, int m, int pos0, bool dense_last) const {
+  k::GqaRowsSelect sel;
+  sel.pages = opt_.prefill_select;
+  sel.dense_last_block = dense_last;
+  sel.budget_mode = opt_.prefill_select_mode == 1 ? k::kGqaSelThird : k::kGqaSelFixed;
+  if (opt_.prefill_select <= 0) return sel;
+  if (cfg_.muse) {
+    // The full / NoPE and sliding / ring layers all use the ported selector. The first row block stays dense as the
+    // window-boundary safeguard; dense_last_block protects the call's last block as before.
+    const int w = attn_.window.empty() ? 0 : attn_.window[static_cast<size_t>(l)];
+    const bool ring_sel = false;  // Muse rings carry no selector bounds yet; keep them dense
+    if (w > 0 && !ring_sel) { sel.pages = 0; return sel; }
+    if (sel.budget_mode == k::kGqaSelThird) {
+      // the per-call budget comes from the computed pages in gqa_rows; the forced pages are Muse's
+      sel.sink = 1;
+      sel.local = 1;  // gqa_rows sets local = min(16, max(1, budget / 8)) in third mode
+    } else {
+      sel.sink = 1;
+      sel.local = 16;
+    }
+    if (w > 0 && ring_sel) {
+      // ring-aware: the window-boundary blocks (a block whose rows' window starts inside it) stay dense; protect
+      // the first block and the call's last block (dense_last_block already does the last)
+      sel.protect_lo = 0, sel.protect_hi = 1;
+    }
+  }
+  (void)m, (void)pos0;
+  return sel;
+}
+
 void Model::check_prefill_select(const ModelOptions &o) const {
   if (o.prefill_select == 0) return;
   if (o.prefill_select < 32 || o.prefill_select > k::kGqaSelMax) throw std::invalid_argument("qwen35 model: prefill_select 0 or 32..4096 pages");
-  if (cfg_.flint || cfg_.llama())
-    throw std::invalid_argument("qwen35 model: page-selected prefill (prefill_select) is built for qwen35 (6 q heads per kv head, head_dim 256)");
+  if (o.prefill_select_mode < 0 || o.prefill_select_mode > 1) throw std::invalid_argument("qwen35 model: prefill_select_mode 0 (fixed) or 1 (third)");
+  if (o.prefill_summary < 0 || o.prefill_summary > 1) throw std::invalid_argument("qwen35 model: prefill_summary 0 (off) or 1 (page)");
+  if (o.prefill_summary > 0 && o.kv != k::QsaKv::i8) throw std::invalid_argument("qwen35 model: page summaries (prefill_summary) run on the int8 KV");
+  if (o.prefill_summary > 0 && !cfg_.muse) throw std::invalid_argument("qwen35 model: page summaries (prefill_summary) are built for the Muse shape");
+  if (cfg_.llama())
+    throw std::invalid_argument("qwen35 model: page-selected prefill (prefill_select) is built for qwen35 (6 q heads per kv head, head_dim 256) and Muse (16 q heads per kv head, head_dim 128)");
+  if (cfg_.muse) {
+    // the validated Muse shape: group 16, head_dim 128, the fa body (3), no slices, the int8 / bf16 KV and the exact
+    // or int8-fast numerics; the decode selection (attn_select) stays the dense 27B's.
+    const k::GqaShape as = attn_.shape_of(0);
+    if (as.head_dim != 128 || as.grp() != 16 || !as.muse)
+      throw std::invalid_argument("qwen35 model: page-selected prefill on Muse is built for head_dim 128, 16 q heads per kv head");
+    if (o.attn_select > 0) throw std::invalid_argument("qwen35 model: page-selected decode (attn_select) is not built for Muse");
+    if (o.prefill_slices || o.prefill_attn_slices || o.prefill_attn != k::kGqaAttnFa)
+      throw std::invalid_argument("qwen35 model: page-selected prefill (prefill_select) runs the many-row fa attention body (prefill_attn 3, no slices)");
+    const bool exact = o.prefill_attn_qk == 0 && o.prefill_attn_p_lo, int8_fast = o.prefill_attn_qk == 1 && !o.prefill_attn_p_lo;
+    if (!(exact || (o.kv == k::QsaKv::i8 && int8_fast) || (o.kv == k::QsaKv::bf16 && o.prefill_attn_qk == 0 && !o.prefill_attn_p_lo)))
+      throw std::invalid_argument("qwen35 model: page-selected prefill on Muse runs the exact attention numerics on the int8 or bf16 KV, int8 q.k with P hi only "
+                                  "(int8-fast) on the int8 KV, or P hi only on the bf16 KV");
+    return;
+  }
+  if (cfg_.flint)
+    throw std::invalid_argument("qwen35 model: page-selected prefill (prefill_select) is built for qwen35 (6 q heads per kv head, head_dim 256) and Muse (16 q heads per kv head, head_dim 128)");
   if (o.prefill_slices || o.prefill_attn_slices || o.prefill_attn != k::kGqaAttnFa)
     throw std::invalid_argument("qwen35 model: page-selected prefill (prefill_select) runs the many-row fa attention body (prefill_attn 3, no slices)");
   const bool exact = o.prefill_attn_qk == 0 && o.prefill_attn_p_lo, hi_only = o.prefill_attn_qk == 0 && !o.prefill_attn_p_lo;
@@ -2861,6 +2966,8 @@ void Model::set_prefill_options(const ModelOptions &o) {
   opt_.prefill_attn_p_lo = o.prefill_attn_p_lo;
   opt_.prefill_attn_qk = o.prefill_attn_qk;
   opt_.prefill_select = o.prefill_select;
+  opt_.prefill_select_mode = o.prefill_select_mode;
+  opt_.prefill_summary = o.prefill_summary;
   opt_.prefill_w4_dequant = o.prefill_w4_dequant;
   k::w4a16_pf_set_dequant(o.prefill_w4_dequant);
   if (o.prefill_w4_a8)  // the scratch is reserved at load when W4A8 was on then
@@ -3608,7 +3715,7 @@ bool Model::pf_step(int layers) {
             // workspace is populated for a different slot. Keep batched QKV/O.
             k::gqa_rows(q, as, sg.m, cd.pf_xn + r0 * static_cast<size_t>(H), w, kv_view(cd.kv[l], sg.slot), cd.rope, cd.pf_pos + r0 / 4, static_cast<int>(sg.pos), ss,
                         C > 1 ? &pw : nullptr, pf_parity_, cd.pf_mix + r0 * static_cast<size_t>(H), opt_.prefill_attn, opt_.prefill_attn_rows, opt_.prefill_attn_p_lo,
-                        opt_.prefill_attn_qk, k::GqaRowsSelect{.pages = opt_.prefill_select, .dense_last_block = sg.next < 0},
+                        opt_.prefill_attn_qk, prefill_rows_select(l, sg.m, static_cast<int>(sg.pos), sg.next < 0),
                         segment_plan.pages?&segment_plan:nullptr);
             if(pf_merged && l==3 && c==0)
               std::fprintf(stderr,"QSA_MERGED_PREFILL slot=%d pos=%lld rows=%d route=%s\n",sg.slot,
@@ -3621,7 +3728,7 @@ bool Model::pf_step(int layers) {
         const auto e = k::gqa_rows(fab_.compute(c), ash, m, cd.pf_xn, attn_.w[c][l], kv_view(cd.kv[l], slot_), cd.rope, cd.pf_pos,
                                    static_cast<int>(pos_), sc, C > 1 ? &pw : nullptr, pf_parity_, cd.pf_mix, opt_.prefill_attn, opt_.prefill_attn_rows,
                                    opt_.prefill_attn_p_lo, opt_.prefill_attn_qk,
-                                   k::GqaRowsSelect{.pages = opt_.prefill_select, .dense_last_block = ends_prompt},
+                                   prefill_rows_select(l, m, static_cast<int>(pos_), ends_prompt),
                                    pf_plan[c].pages ? &pf_plan[c] : nullptr);
         if (pf_plan[c].pages) {
           const uint64_t bit=uint64_t(1)<<trained_qsa_layer_[l];

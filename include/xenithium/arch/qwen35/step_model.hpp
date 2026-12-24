@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "xenithium/arch/qwen35/model.hpp"
+#include "xenithium/util/env.hpp"
 #include "xenithium/core/batch_engine.hpp"
 
 namespace xenithium::arch::qwen35 {
@@ -32,7 +33,10 @@ class StepModelAdapter final : public core::StepModel {
   void note_prompt(int slot,int64_t total,int64_t restored) override { m_.note_prompt(slot,total,restored); }
   void prefill(int slot, const int32_t *tokens, int n, int32_t next) override;
   // a call in parts of whole layers: other slots decode between the parts
-  int prefill_layers() const override { return m_.config().layers; }
+  int prefill_layers() const override {
+    static const int n = util::env_int_or("XEN_PREFILL_LAYERS", 0);
+    return n > 0 ? std::min(n, m_.config().layers) : m_.config().layers;
+  }
   void prefill_begin(int slot, const int32_t *tokens, int n, int32_t next) override;
   bool prefill_advance(int layers) override { return m_.prefill_advance(layers); }
   void prefill_abort() override { m_.prefill_abort(); }

@@ -103,6 +103,8 @@ struct Options {
   int w4_items = 1024;  // qwen35
   int attn_select = 0;  // qwen35
   int prefill_select = 0;  // qwen35: page-selected prefill attention, pages; 0 = dense
+  std::string prefill_select_mode = "fixed";  // fixed | third: fixed = prefill_select pages; third = a third of the visible pages (max(4, ceil(P/3)) <= 4096)
+  std::string prefill_summary = "off";  // off | page: one int8 K/V summary per dropped page, attended as a synthetic token
   std::string select_heads = "auto";  // qwen35: auto = each sequence measures its heads' page counts (--attn-select) | same
   std::string decode_attn = "auto";  // qwen35: auto | exact | fast | int8 | int8-fast; auto = int8-fast on the int8 KV with dense attention, else exact
   std::string decode_w4 = "exact";  // qwen35: exact | a8: the decode int4 GEMMs on int8 activations; opt-in

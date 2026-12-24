@@ -1298,11 +1298,14 @@ sycl::event gqa_attn_sdpa(sycl::queue &q, const GqaShape &s, int m, int pos0, co
 GqaEvents gqa_rows(sycl::queue &q, const GqaShape &s, int m, const bf16 *x, const GqaWeights &w, const GqaCache &c, const bf16 *rope,
                    const int32_t *pos4, int pos0, const GqaRowsScratch &sc, const PairRowsWire *wire, int wire_parity, bf16 *out, int attn,
                    int rows_per_group, bool p_lo, int qk, const GqaRowsSelect &select, const GqaTrainedPrefill *trained) {
-  if (trained && (attn != kGqaAttnFa || select.pages || w.sinks || qk != 1 || p_lo || gqa_attn_fa_rows(s, rows_per_group) != trained->rows_per_group))
+  // The model supplies the per-layer policy, including ring-aware sliding
+  // layers. Keep a local copy so validation and dispatch use the same policy.
+  GqaRowsSelect selected = select;
+  if (trained && (attn != kGqaAttnFa || selected.pages || w.sinks || qk != 1 || p_lo || gqa_attn_fa_rows(s, rows_per_group) != trained->rows_per_group))
     throw std::invalid_argument("gqa_rows: trained prefill requires the stock K8V4 int8-fast FA shape");
   if (attn < kGqaAttnBatch || attn > kGqaAttnSdpa) throw std::invalid_argument("gqa_rows: attention body 0..4");
-  if (select.pages > 0 && attn != kGqaAttnFa) throw std::invalid_argument("gqa_rows: page selection runs the fa attention body (attention 3)");
-  if (select.pages > 0 && (!c.kmin || !sc.sel.valid())) throw std::invalid_argument("gqa_rows: page selection needs the cache's key bounds and the page-set scratch");
+  if (selected.pages > 0 && attn != kGqaAttnFa) throw std::invalid_argument("gqa_rows: page selection runs the fa attention body (attention 3)");
+  if (selected.pages > 0 && (!c.kmin || !sc.sel.valid())) throw std::invalid_argument("gqa_rows: page selection needs the cache's key bounds and the page-set scratch");
   if (qk && attn != kGqaAttnFa) throw std::invalid_argument("gqa_rows: int8 q.k is the fa body's (attention 3)");
   if (s.head_dim != kD && attn != kGqaAttnBatch && attn != kGqaAttnFa)  // (kGqaAttnSdpa checks its own shape)
     throw std::invalid_argument("gqa_rows: the staged / block attention bodies are built for head_dim 256 (attention 0 or 3 at 128)");
@@ -1326,17 +1329,40 @@ GqaEvents gqa_rows(sycl::queue &q, const GqaShape &s, int m, const bf16 *x, cons
   const GqaScratch all{sc.y, sc.q, sc.part, sc.attn, sc.partial};
   e.prep = prep_kv(q, s, m, w, c, rope, SegW{pos4, 0, 0}, all);
   if (c.kmin) gqa_bounds_range(q, s, c, pos0, m);  // the chunk's pages' key bounds
+  // the page summaries (gqa_summary.hpp): the K / V writes invalidate the pages they touched, the completed pages of
+  // the chunk are summarized before the selection reads them (a decode write leaves them invalid until a later prefill)
+  if (c.sum.ok()) {
+    // the summary API wants the slot's table with a slot stride (the one-slot view's slot_pages is 0): a view with the
+    // stride set to the table's own length (the slot's pages are c.pages[0 .. cap/64))
+    GqaCache cs = c;
+    if (cs.slot_pages < 1) cs.slot_pages = c.max_tokens / kPage;
+    gqa_summary_invalidate(q, s, cs, c.sum, pos0 / kPage, (pos0 + m - 1) / kPage + 1);
+    const int summary_lo = s.window > 0 && pos0 + 1 > s.window ? pos0 + 1 - s.window : 0;
+    gqa_summary_range(q, s, cs, c.sum, summary_lo, pos0 + m);
+  }
   const bool fl = s.head_dim == 128 && (s.grp() == 8 || s.grp() == 16);  // arch flint (grp 8) / Muse (grp 16): the fa body takes the window / ring
   if (block && (s.window > 0 || w.sinks) && !(fl && attn == kGqaAttnFa))
     throw std::invalid_argument("gqa_rows: a window / sinks run on the batch body (attention 0) or, at grp 8 / 16, the fa body (3)");
   if (c.ring_pages > 0 && (s.window <= 0 || c.ring_pages < (s.window + m - 2) / kTile + 2))
     throw std::invalid_argument("gqa_rows: the KV ring must hold the window and the chunk (ring_pages >= (window + m - 2) / 64 + 2)");
   // page sets once the call's context passes the budget (under it every row block would keep all its
-  // pages: the dense body, bit for bit)
+  // pages: the dense body, bit for bit). The budget of a call: select.pages in fixed mode, max(4, ceil(P / 3)) in
+  // third mode (P the visible pages of the call, capped at kGqaSelMax); the same computed budget activates the call.
   const GqaPageSets *page_sets = nullptr;
-  if (select.pages > 0 && (pos0 + m + kPage - 1) / kPage > select.pages) {
-    gqa_select_rows(q, s, m, pos0, gqa_attn_fa_rows(s, rows_per_group), c, sc.q, select, sc.sel);
-    page_sets = &sc.sel;
+  if (selected.pages > 0) {
+    const int block_rows = gqa_attn_fa_rows(s, rows_per_group);
+    const int visible_lo = s.window > 0 && pos0 + 1 > s.window ? (pos0 + 1 - s.window) / kPage : 0;
+    const int P = (pos0 + m + kPage - 1) / kPage - visible_lo;
+    GqaRowsSelect sel = selected;
+    if (sel.budget_mode == kGqaSelThird) {
+      const int bud = std::min(kGqaSelMax, std::max(4, (P + 2) / 3));
+      sel.pages = bud;
+      if (s.muse) sel.local = std::min(16, std::max(1, bud / 8));
+    }
+    if (P > sel.pages) {
+      gqa_select_rows(q, s, m, pos0, block_rows, c, sc.q, sel, sc.sel);
+      page_sets = &sc.sel;
+    }
   }
   if (attn == kGqaAttnSdpa) e.attn = e.merge = gqa_attn_sdpa(q, s, m, pos0, c, sc.y, ldy, sc.q, sc.attn, sc);
   else if (attn == kGqaAttnFa) {

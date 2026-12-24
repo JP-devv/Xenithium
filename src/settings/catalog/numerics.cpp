@@ -23,6 +23,8 @@ constexpr Choice kW4ItemsChoices[] = {{"512"}, {"1024"}};
 constexpr Choice kAttnSelectChoices[] = {{"0", "off (dense)"}, {"512"}, {"1024"}, {"2048"}};
 constexpr Choice kSelectHeadsChoices[] = {{"auto", "auto (each request measures its heads)"}, {"same", "same (the count for every head)"}};
 constexpr Choice kPrefillSelectChoices[] = {{"0", "off (dense)"}, {"512"}, {"1024"}, {"2048"}};
+constexpr Choice kPrefillSelectModeChoices[] = {{"fixed", "fixed (prefill_select pages)"}, {"third", "third (a third of the visible pages)"}};
+constexpr Choice kPrefillSummaryChoices[] = {{"off", "off"}, {"page", "page (one summary per dropped page)"}};
 constexpr Choice kDecodeW4Choices[] = {{"exact", "exact (bf16 activations)"}, {"a8", "a8 (int8 activations, numerics change)"}};
 constexpr Choice kDecodeAttnChoices[] = {{"auto", "auto (int8-fast on int8 KV, else exact)"}, {"exact", "exact (hi + lo P)"},
     {"fast", "fast (bf16 P, numerics change)"}, {"int8", "int8 q.k (int8 KV, numerics change)"},
@@ -214,6 +216,27 @@ constexpr Setting kEntries[] = {
          "Note: a prompt within 1.25x of the page count gains nothing; a shorter one is read as with `0`. Runs with `XEN_PREFILL_ATTN` auto or "
          "exact, on every KV cache (int8-v4 included). Beside the trained page selection it is the faster way to read long prompts: `256` there, "
          "and the trained prompt reading (`XEN_TRAINED_QSA_PREFILL_XMX`) stays off."},
+    {.key = "XEN_PREFILL_SELECT_MODE", .flag = "--prefill-select-mode", .label = "Page selection: budget mode", .group = Group::numerics, .kind = Kind::choice,
+     .bounds = {.choices = kPrefillSelectModeChoices}, .bind = bind<&serve::Options::prefill_select_mode>(), .value_hint = "fixed|third",
+     .needs = {Capability::page_select}, .moves_memory = true,
+     .brief = "with `XEN_PREFILL_SELECT` above 0, how many pages a prefill attention row block keeps.\n"
+         "\n"
+         "`fixed`  `XEN_PREFILL_SELECT` pages (the original)\n"
+         "`third`  a third of the visible pages: max(4, ceil(P / 3)), at most 4096; the selection starts once P passes that budget\n"
+          "\n"
+          "Gives (third): + prompt speed at every depth: the kept pages scale with the context instead of a fixed floor.\n"
+          "Takes (third): - exactness: the dropped pages are summarized when `XEN_PREFILL_SUMMARY` is `page`, else lost.\n"
+          "Memory: the selected walk reads fewer KV pages; the pool allocation is unchanged."},
+    {.key = "XEN_PREFILL_SUMMARY", .flag = "--prefill-summary", .label = "Page selection: dropped-page summaries", .group = Group::numerics, .kind = Kind::choice,
+     .bounds = {.choices = kPrefillSummaryChoices}, .bind = bind<&serve::Options::prefill_summary>(), .value_hint = "off|page",
+     .needs = {Capability::page_select}, .moves_memory = true,
+     .brief = "with `XEN_PREFILL_SELECT` above 0, whether the pages the selection drops still contribute to the attention.\n"
+         "\n"
+         "`off`  the dropped pages are lost\n"
+         "`page`  one int8 K / V summary per dropped page (the page mean) is attended as a synthetic token\n"
+         "\n"
+         "Gives (page): + quality: the dropped pages keep their mass in the softmax.\n"
+         "Takes (page): - a little VRAM: one summary per physical KV page (gqa_summary_page_bytes per page)."},
     {.key = "XEN_DECODE_W4", .flag = "--decode-w4", .label = "Decode int4 GEMMs", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kDecodeW4Choices}, .bind = bind<&serve::Options::decode_w4>(), .value_hint = "exact|a8",
      .needs = {Capability::decode_numerics}, .output = Output::numerics,

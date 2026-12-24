@@ -495,6 +495,87 @@ void run_muse(Ctx &cx, bool sliding, int m, int pos0) {
   cx.clear();
 }
 
+// A full-layer Muse call past the page budget: the selector keeps the sink,
+// the last local pages and the best-scoring remaining pages. Check the emitted
+// sets as well as the selected FA walk (the dense body itself is checked above).
+void run_muse_select(Ctx &cx) {
+  constexpr int cap = 8192, m = 700, pos0 = 4000, budget = 32;
+  Rig r = make_rig(cx, k::QsaKv::i8, cap, false, 0, 9917, false, true);
+  const int H = r.s.hidden, hq = r.s.hq(), D = 128, hkv = r.s.hkv();
+  std::mt19937 rng(9918);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  std::vector<bf16> xh(static_cast<size_t>(m) * H);
+  for (auto &v : xh) v = bf16(nd(rng));
+  auto *x = cx.alloc<bf16>(xh.size());
+  cx.q.memcpy(x, xh.data(), xh.size() * 2).wait();
+  std::vector<int32_t> p4((m + 3) / 4);
+  for (size_t i = 0; i < p4.size(); ++i) p4[i] = pos0 + 4 * static_cast<int>(i);
+  auto *dp4 = cx.alloc<int32_t>(p4.size());
+  cx.q.memcpy(dp4, p4.data(), p4.size() * 4).wait();
+
+  k::GqaRowsScratch sc;
+  sc.y = cx.alloc<float>(static_cast<size_t>(m) * r.s.qkv_n());
+  sc.q = cx.alloc<bf16>(static_cast<size_t>(m) * hq * D);
+  sc.part = cx.alloc<float>(k::gqa_part_floats(r.s, k::kGqaRowsBatch));
+  sc.attn = cx.alloc<bf16>(static_cast<size_t>(m) * r.s.o_k());
+  sc.partial = cx.alloc<float>(static_cast<size_t>(m) * H);
+  auto *out = cx.alloc<bf16>(static_cast<size_t>(m) * H);
+  const int block_rows = k::gqa_attn_fa_rows(r.s, 0);
+  auto *set_mem = cx.alloc<uint8_t>(k::gqa_page_sets_bytes(r.s, m, block_rows, cap));
+  k::gqa_page_sets_bind(r.s, m, block_rows, cap, set_mem, sc.sel);
+  const size_t bound_elements = static_cast<size_t>(cap / 64) * hkv * D;
+  r.c.kmin = cx.alloc<bf16>(bound_elements);
+  r.c.kmax = cx.alloc<bf16>(bound_elements);
+  r.c.slot_pages = 0;  // the model's one-sequence kv_view
+  k::gqa_bounds_range(cx.q, r.s, r.c, 0, cap).wait();
+
+  auto run = [&](int pages, std::vector<uint16_t> &a) {
+    k::GqaRowsSelect select{.pages = pages, .dense_last_block = false};
+    k::gqa_rows(cx.q, r.s, m, x, r.w, r.c, r.rope, dp4, pos0, sc, nullptr, 0, out,
+                k::kGqaAttnFa, 0, false, 1, select);
+    cx.q.wait_and_throw();
+    a.resize(static_cast<size_t>(m) * r.s.o_k());
+    cx.q.memcpy(a.data(), sc.attn, a.size() * 2).wait();
+  };
+  std::vector<uint16_t> dense, selected, again;
+  run(0, dense);
+  run(budget, selected);
+  run(budget, again);
+  expect(selected == again, "Muse full-layer selected prefill is run-to-run bit-identical");
+  expect(selected != dense, "Muse full-layer selected prefill engages the lossy page walk");
+  size_t nonfinite = 0;
+  for (const uint16_t v : selected) nonfinite += !std::isfinite(k::bf16_value(v));
+  expect(nonfinite == 0, "Muse full-layer selected prefill has no non-finite attention outputs");
+
+  const int blocks = (m + block_rows - 1) / block_rows;
+  std::vector<int32_t> counts(static_cast<size_t>(blocks) * hkv);
+  std::vector<int32_t> pages(static_cast<size_t>(blocks) * hkv * k::kGqaSelMax);
+  cx.q.memcpy(counts.data(), sc.sel.counts, counts.size() * sizeof(int32_t));
+  cx.q.memcpy(pages.data(), sc.sel.pages, pages.size() * sizeof(int32_t)).wait();
+  bool layout = true;
+  int selected_units = 0;
+  for (int b = 0; b < blocks; ++b) {
+    const int row0 = b * block_rows, rows_here = std::min(block_rows, m - row0);
+    const int np = (pos0 + row0 + rows_here - 1) / 64 + 1;
+    for (int h = 0; h < hkv; ++h) {
+      const int count = counts[static_cast<size_t>(b) * hkv + h];
+      if (np <= budget) {
+        layout &= count == 0;
+        continue;
+      }
+      ++selected_units;
+      layout &= count == budget;
+      if (count != budget) continue;
+      const int32_t *sp = pages.data() + (static_cast<size_t>(b) * hkv + h) * k::kGqaSelMax;
+      layout &= sp[0] == 0;
+      for (int i = 1; i < count; ++i) layout &= sp[i - 1] < sp[i];
+      for (int i = 0; i < k::kGqaSelLocal; ++i) layout &= sp[count - k::kGqaSelLocal + i] == np - k::kGqaSelLocal + i;
+    }
+  }
+  expect(layout && selected_units > 0, "Muse selector emits ascending sink/local/top-score page sets only past the budget");
+  cx.clear();
+}
+
 }  // namespace
 
 int main() {
@@ -506,6 +587,7 @@ int main() {
     }
     xenithium::Device dev = xenithium::Device::open(loader, 0);
     Ctx cx{dev, dev.compute(), {}};
+    run_muse_select(cx);
     for (const bool sl : {true, false})
       for (const auto &[m, pos0] : std::vector<std::pair<int, int>>{{300, 0}, {300, 1000}, {700, 300}}) run_muse(cx, sl, m, pos0);
     for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16})

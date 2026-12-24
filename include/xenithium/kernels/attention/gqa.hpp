@@ -42,6 +42,7 @@
 #include "xenithium/kernels/gemm/lora.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
+#include "xenithium/kernels/attention/gqa_summary_types.hpp"
 
 namespace xenithium::kernels {
 
@@ -173,9 +174,13 @@ struct GqaCache {
   // page (p / 64) % ring_pages; the page table then needs ring_pages entries per slot). It must hold a window plus the
   // rows of a step / chunk: ring_pages >= (window + rows - 2) / 64 + 2 (checked; window 513 at 8 rows: 10 pages).
   int ring_pages = 0;
-  // Per physical page and kv head the elementwise min / max of its written keys, bf16 [pages][hkv][256]
+  // Per physical page and kv head the elementwise min / max of its written keys, bf16 [pages][hkv][head_dim]
   // (null: no bounds; then GqaStep::select must be 0). A prefill's K write (gqa_rows, gqa_kv_rows) keeps them; a decode step's pages get theirs from gqa_bounds_page.
   gqa_bf16 *kmin = nullptr, *kmax = nullptr;
+  // The page summaries (gqa_summary.hpp): one int8 mean K / V per physical page and kv head, beside the bounds (a
+  // shared page or a COW fork inherits them; gqa_summary_page_bufs adds them to kv_page_bufs). ok() = false: no
+  // summaries (the selected walk runs without them). The selected prefill (gqa_rows select) keeps them current.
+  GqaSummaryCache sum{};
 };
 size_t gqa_page_bound_bytes(const GqaShape &s);  // kmin + kmax bytes of one page (all hkv heads)
 size_t gqa_page_kv_bytes(const GqaShape &s);      // K bytes of one page (all hkv heads; V too unless int8-v4)
@@ -285,7 +290,11 @@ sycl::event gqa_bounds_range(sycl::queue &q, const GqaShape &s, const GqaCache &
 sycl::event gqa_select(sycl::queue &q, const GqaShape &s, int rows, const GqaCache &c, const int32_t *rec, int stride, int seg_rows, const gqa_bf16 *qb,
                        int budget, int pos_bound, const GqaScratch &sc, const int32_t *slot_heads = nullptr);
 // host reference of a page's score for one q head (tests): q . mid + spread x |q| . rad on the device's bf16 operands
-float gqa_page_score_ref(const float *q, const float *kmin, const float *kmax);
+float gqa_page_score_ref(const float *q, const float *kmin, const float *kmax, int head_dim);
+float gqa_page_score_ref(const GqaShape &s, const float *q, const float *kmin, const float *kmax);
+inline float gqa_page_score_ref(const float *q, const float *kmin, const float *kmax) {
+  return gqa_page_score_ref(q, kmin, kmax, kQsaDim);
+}
 
 // x bf16 [8][hidden] (rows < `rows` live, the rest finite); out bf16 [rows][hidden]. rope: device bf16
 // [>= cache.max_tokens][64]. wire: null with one card. Every row computes what a step of its own
@@ -328,12 +337,23 @@ struct GqaTrainedPrefill {
   int pitch = 0, rows_per_group = 0;
   const uint32_t *subtiles = nullptr; // low 4 group bits, then 4 per bundle of eight rows; indexed by union walk
 };
+inline constexpr int kGqaSelFixed = 0, kGqaSelThird = 1;  // GqaRowsSelect::budget_mode
 struct GqaRowsSelect {
   int pages = 0;  // pages per (row block, kv head) once the call's context passes that many; 0 = dense
   // The block holding the call's last row keeps every page. For the call that ends a prompt: its last rows produce the
   // first reply token, and a shared page set is weakest where one row needs one far page (an exact repeat of an earlier
   // span is copied by one head from one page).
   bool dense_last_block = false;
+  // The per-call forced pages (defaults: the decode constants, kGqaSelSink / kGqaSelLocal): the first sink pages of
+  // the visible range, the last local pages, and the best pages of the rest; the block's rows all attend to them.
+  // pages must be sink + local + 1 or more (kGqaSelMax at most).
+  int sink = kGqaSelSink, local = kGqaSelLocal;
+  // The row blocks whose index lies in [protect_lo, protect_hi) keep every page (the budget policy's protected pages:
+  // a ring layer's window-boundary blocks or the call's first / last block).
+  int protect_lo = 0, protect_hi = 0;
+  // The budget mode: kGqaSelFixed = pages is the budget (the fixed mode); kGqaSelThird = a third of the call's visible
+  // pages: max(4, ceil(P / 3)) capped at kGqaSelMax, activation once P passes that budget. pages > 0 enables selection.
+  int budget_mode = kGqaSelFixed;
 };
 struct GqaPageSets {
   uint32_t *keys = nullptr;   // scratch: the pages' score keys, [blocks][hkv][key_stride]
@@ -341,7 +361,19 @@ struct GqaPageSets {
   int32_t *counts = nullptr;  // [blocks][hkv]: the pages selected; 0 = every page (the dense walk)
   int key_stride = 0;         // score keys per (block, kv head): the cache's pages rounded up to 16
   int blocks = 0;             // row blocks the buffers hold
+  // The selected walk with page summaries (gqa_summary.hpp): per (row block, kv head) the selected pages (dense
+  // tiles, ascending) followed by the summaries of the pages the selection dropped (one synthetic token each, in
+  // ascending logical page order), and per (row block, kv head, row) the 16-bit mask of the summary entries the
+  // row may read (bit j = the entry is causal and inside the row's window; a summary page is whole). summaries =
+  // 0: no summary walk (the plain selected walk). The summary entries' index j counts from the walk's first
+  // summary entry (the selected page count of the block), so the walk reads entries [counts .. counts + n_sum).
+  int32_t *sum_pages = nullptr;  // [blocks][hkv][kGqaSelMax]: the dropped pages (ascending), the summaries of the walk
+  int32_t *sum_counts = nullptr; // [blocks][hkv]: how many summary entries (0 = none)
+  uint16_t *masks = nullptr;     // [blocks][hkv][rows_per_block]: the summary mask per row (bit j = summary entry j)
+  int rows_per_block = 0;        // rows per block the mask holds
+  int summaries = 0;             // 1 = the summary walk is active (the buffers above hold)
   bool valid() const { return keys && pages && counts && key_stride > 0 && blocks > 0; }
+  bool has_summaries() const { return summaries && sum_pages && sum_counts && masks && rows_per_block > 0; }
 };
 // The buffers' bytes for calls of up to rows_max rows in blocks of block_rows on a cache of max_tokens (layout: the
 // stride and block count they give); bind carves them from `base`.
@@ -479,3 +511,7 @@ void gqa_sdpa_exec(sycl::queue &q, int m, int S, int grp, int hq, const sycl::ha
                    sycl::half *o16);
 
 }  // namespace xenithium::kernels
+
+// The summary API is included after the namespace closes: gqa_summary.hpp includes this file for GqaShape/GqaCache,
+// while the cache's GqaSummaryCache member comes from gqa_summary_types.hpp above.
+#include "xenithium/kernels/attention/gqa_summary.hpp"

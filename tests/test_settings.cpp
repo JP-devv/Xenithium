@@ -319,6 +319,12 @@ void test_unsupported() {
   const st::Report seventeen = check_on("muse_glimmer", {{"XEN_SLOTS", "17"}});
   const st::Finding *past = finding_on(seventeen, "XEN_SLOTS");
   expect(past && past->message == "between 1 and 16", "muse_glimmer's slots stop at 16");
+  expect(unused_on("muse_glimmer", "XEN_PREFILL_SELECT", {{"XEN_PREFILL_SELECT", "64"}}).empty(),
+         "muse_glimmer reads page-selected prefill");
+  expect(!finding_on(check_on("muse_glimmer", {{"XEN_PREFILL_SELECT", "64"}}), "XEN_PREFILL_SELECT"),
+         "muse_glimmer accepts page-selected prefill");
+  expect(finding(check_on("muse_glimmer", {{"XEN_ATTN_SELECT", "64"}}), "decode-select.dense-muse"),
+         "muse_glimmer keeps decode page selection refused");
   const st::Report zero = check_on("llama", {{"XEN_SLOTS", "0"}});
   const st::Finding *slots0 = finding_on(zero, "XEN_SLOTS");
   expect(slots0 && slots0->message == "between 1 and 8", "a value off the catalog's range shows the arch's range");

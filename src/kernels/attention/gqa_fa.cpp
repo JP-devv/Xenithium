@@ -105,11 +105,13 @@ struct FaTail {
 template <QsaKv KV, int G, int QB, bool LO, int QK = 0, int D = 256, bool FL = false, bool SEL = false, bool TRAINED = false, bool SKIP = false>
 sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const float *y, int ldy, const bf16 *qb,
                     bf16 *attn, const bf16 *sinks = nullptr, FaTail tp = {}, const GqaPageSets *sets = nullptr,
-                    GqaTrainedPrefill trained = {}) {
+                    GqaTrainedPrefill trained = {}, const GqaSummaryCache *sum = nullptr) {
   static_assert(!SKIP || (TRAINED && QK==1 && QB==40));
   static_assert(!TRAINED || (KV == QsaKv::i8v4 && !FL && !SEL && D == 256 && G == 6));
   static_assert(D == 256 || D == 128, "head_dim 256 (gated) or 128");
-  static_assert(!SEL || (D == 256 && !FL), "page sets: head_dim 256, no window / ring");
+  // page sets: the dense 27B (D 256, grp 6, paged) or Muse (D 128, grp 16, window / ring with the protected pages)
+  static_assert(!SEL || ((D == 256 && G == 6) || (D == 128 && G == 16)), "page sets: head_dim 256 group 6 or head_dim 128 group 16");
+  static_assert(!SEL || !TRAINED, "page sets and the trained plan are separate walks");
   constexpr int kD = D;
   constexpr bool kGate = D == 256 || G == 16;         // qwen35's gate (256); Muse's gate at head_dim 128 (G 16)
   constexpr int kDc = kD / 16;                        // 16-dim chunks per head
@@ -140,9 +142,20 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
   const int32_t *pages0 = c.pages, *slot_w = g_fa_dec.slot_word, *tree_rec = g_fa_dec.tree_rec;
   const int slot_pg = g_fa_dec.slot_pages;
   const int win = FL ? s.window : 0, ring = FL ? c.ring_pages : 0;
-  const int W = blocks * hkv, tail = FL ? 0 : tp.tail, split = tail ? tp.split : 1, whole = W - tail;
-  float *tbuf = tp.buf;
   const int32_t *sel_pages = SEL ? sets->pages : nullptr, *sel_counts = SEL ? sets->counts : nullptr;  // [block][kv head]..., as g below
+  // The summary walk (gqa_summary.hpp): the dropped pages' summaries after the selected dense pages. SEL only; null
+  // when no summaries are bound or the caller's sets hold none. The tail split stays off with it (the summary entries
+  // are walked by the whole work-group).
+  const bool sum_walk = SEL && sum && sum->ok() && sets->has_summaries();
+  const int W = blocks * hkv, tail = (FL || (SEL && sum_walk)) ? 0 : tp.tail, split = tail ? tp.split : 1, whole = W - tail;
+  float *tbuf = tp.buf;
+  const int32_t *sum_pages = sum_walk ? sets->sum_pages : nullptr, *sum_counts = sum_walk ? sets->sum_counts : nullptr;
+  const uint16_t *sum_masks = sum_walk ? sets->masks : nullptr;
+  const int sum_row_stride = sum_walk ? sets->rows_per_block : 0;
+  const int8_t *sum_k = sum_walk ? sum->k : nullptr, *sum_v = sum_walk ? sum->v : nullptr;
+  const float *sum_ks = sum_walk ? sum->ks : nullptr, *sum_vs = sum_walk ? sum->vs : nullptr;
+  const uint32_t *sum_cnt = sum_walk ? sum->count : nullptr;
+  const int sum_stride = sum_walk ? sum->page_stride : 0, sum_hkv = sum_walk ? sum->hkv : 0;
   constexpr int kPart = 8 * kD + 16;  // floats per item's partial: o [dc][row][16], m [8], l [8]
   return q.parallel_for<GqaAttnFaK<KV, G, QB, LO, QK, D, FL, SEL, TRAINED, SKIP>>(
       sycl::nd_range<1>(static_cast<size_t>(whole + tail * split) * NI, NI), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
@@ -161,18 +174,29 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
         int tlo = 0;
         if constexpr (FL) tlo = win > 0 && p0 + 1 > win ? (p0 + 1 - win) / kTile : 0;
         // The walk: indexes tlo .. ntiles - 1, index w = tile w - or, SEL with a page set for this (block, kv head), the
-        // set's w-th page (ascending, so the block's own pages come last, as in the dense walk).
+        // set's w-th page (ascending, so the block's own pages come last, as in the dense walk). A selected walk's
+        // entries are already the visible (windowed) logical pages, so it starts at walk index 0, not tlo.
         const int32_t *walk = nullptr;
+        int n_sum = 0, sel_n = 0;  // the summary entries after the selected pages
+        const int32_t *sum_walk_p = nullptr;
         if constexpr (SEL) {
           const int count = sel_counts[g];
-          if (count > 0) walk = sel_pages + static_cast<size_t>(g) * kGqaSelMax, ntiles = count;
+          if (count > 0) {
+            walk = sel_pages + static_cast<size_t>(g) * kGqaSelMax, ntiles = count, sel_n = count;
+            if (sum_walk) {
+              n_sum = sum_counts[g];
+              sum_walk_p = sum_pages + static_cast<size_t>(g) * kGqaSelMax;
+              ntiles = count + n_sum;  // the selected pages, then the summaries of the dropped pages
+            }
+          }
         }
         if constexpr (TRAINED) {
           // Share physical K/V staging, never share a query's selected masks.
           walk = trained.pages + static_cast<size_t>(blk) * trained.pitch;
           ntiles = trained.counts[blk];
         }
-        if (part) {  // this unit's contiguous share of the block's walk
+        if (walk) tlo = 0;  // a selected walk is windowed already (starts at walk index 0)
+        if (part) {  // this unit's contiguous share of the block's walk (the summary entries stay with the whole unit)
           const int nt_all = ntiles;
           tlo = nt_all * sp / split;
           ntiles = nt_all * (sp + 1) / split;
@@ -184,6 +208,11 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
           return w;
         };
         auto page_of = [&](int t) SYCL_ESIMD_FUNCTION { return FL && ring > 0 ? pages[t % ring] : pages[t]; };
+        // The summary walk's token for the dropped page `sum_walk_p[js]` (js < n_sum): its int8 K / V codes and scales
+        // (physical page sum_hkv, per-page stride sum_stride) and count. The entries are walked as one synthetic token
+        // each after the selected pages: the causal and window masks of the synthetic token use its count and the
+        // row's summary mask (bit js: the page is whole for that row).
+        const int sum_base = sel_n;  // the walk index of the first summary entry (the selected page count)
         const int rg = i / G, h = i % G;
         // q of the item's 8 rows as A operands [dc][row][16 dims] (QK > 0: s8 codes [call][row][32 dims], scales [row]); a
         // dead row repeats the block's first row
@@ -246,6 +275,58 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
         const esimd::simd<int32_t, kOp> rowi = esimd::simd<int32_t, kOp>(0, 1) >> 4;
 #pragma unroll 1
         for (int w = tlo; w < ntiles; ++w) {
+          if (sum_walk && w >= sum_base) {
+            // ---- summary entry js = w - sum_base: one synthetic token, K = kbar, V = vbar, count = count ----
+            const int js = w - sum_base;
+            const int phys = page_of(sum_walk_p[js]);
+            const size_t ce = static_cast<size_t>(phys) * sum_hkv + kvh;  // code entry (page * hkv + kvh)
+            const size_t se = static_cast<size_t>(phys) * sum_stride + kvh;
+            const uint32_t cnt = sum_cnt[se];
+            const float sk = sum_ks[se], sv = sum_vs[se];
+            const esimd::simd<int8_t, kD> kb = esimd::block_load<int8_t, kD>(sum_k + ce * kD);
+            const esimd::simd<float, kD> kf = esimd::simd<float, kD>(kb) * sk;
+            const esimd::simd<int8_t, kD> vb = esimd::block_load<int8_t, kD>(sum_v + ce * kD);
+            esimd::simd<float, kD> vf = esimd::simd<float, kD>(vb) * sv;
+            esimd::simd<float, 8> sv_row(-INFINITY);
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+              const int row_local = rg * 8 + r < nrows ? rg * 8 + r : 0;
+              const uint32_t bits = sum_masks[static_cast<size_t>(g) * sum_row_stride + row_local];
+              if (js >= 16 || ((bits >> js) & 1u) == 0u || cnt == 0) continue;
+              const esimd::simd<bf16, kD> qrow = esimd::block_load<bf16, kD>(qb + (static_cast<size_t>(r0 + row_local) * hq + kvh * G + h) * kD);
+              const esimd::simd<float, kD> qf = qrow;
+              sv_row[r] = esimd::reduce<float>(qf * kf, std::plus<>()) * kmul + sycl::log(static_cast<float>(cnt));
+            }
+            // online softmax of the 8 rows on this one synthetic token (the dense tile's per-row update: the running
+            // max stays -inf where neither the row's earlier tiles nor this entry are live)
+            const esimd::simd<float, 8> mo = m_run;
+            const esimd::simd<float, 8> mn = esimd::max(mo, sv_row);
+            esimd::simd<float, 8> mne = mn;
+            mne.merge(esimd::simd<float, 8>(0.f), mne == -INFINITY);  // exp(-inf) = 0, no NaN in the subtraction
+            const esimd::simd<float, 8> al = esimd::exp(mo - mne);
+            esimd::simd<float, 8> pe = esimd::exp(sv_row - mne);
+            pe.merge(esimd::simd<float, 8>(0.f), sv_row == -INFINITY);
+            l_run = l_run * al + pe;
+            m_run = mn;
+            if ((al != 1.f).any()) {
+              esimd::simd<float, 128> ar;
+#pragma unroll
+              for (int r = 0; r < 8; ++r) ar.template select<16, 1>(r * 16) = esimd::simd<float, 16>(al[r]);
+#pragma unroll
+              for (int dc = 0; dc < kDc; ++dc) oa.template select<128, 1>(dc * 128) *= ar;
+            }
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+              const float pr = pe[r];
+#pragma unroll
+              for (int dc = 0; dc < kDc; ++dc) {
+                esimd::simd<float, 16> o16 = oa.template select<16, 1>(dc * 128 + r * 16);
+                o16 += vf.template select<16, 1>(dc * 16) * pr;
+                oa.template select<16, 1>(dc * 128 + r * 16) = o16;
+              }
+            }
+            continue;
+          }
           const uint32_t work=SKIP?trained.subtiles[size_t(blk)*trained.pitch+w]:0xffffffffu;
           const uint32_t active=(work>>(4+4*rg))&15u;
           const int tile = tile_at(w);
@@ -320,7 +401,7 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
             }
           }
           esimd::barrier();  // the tile is staged
-          if (w + 1 < ntiles) {  // the next tile's units into the caches while this one computes
+          if (w + 1 < ntiles && !(sum_walk && w + 1 >= sum_base)) {  // the next tile's units into the caches while this one computes
             const size_t nslot = (static_cast<size_t>(page_of(tile_at(w + 1))) * hkv + kvh) * kPage;
             constexpr auto pfp = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>};
 #pragma unroll 1
@@ -705,31 +786,50 @@ sycl::event fa_muse(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
               : attn_fa<QsaKv::bf16, 16, QB, false, 0, 128, true>(q, s, m, c, pos_word, y, ldy, qb, attn, nullptr);
 }
 
+// arch muse_glimmer (grp 16, D 128, FL): the page-selected instances. The Muse gate (s.muse) and the FL window / ring
+// walk; the window / ring run the protected-page policy (the selector keeps the boundary pages dense). The numerics page
+// selection is built for: exact on the int8 / bf16 KV and int8-fast (int8 q.k, P hi only) on the int8 KV.
+template <int QB>
+sycl::event fa_muse_selected(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const float *y, int ldy,
+                             const bf16 *qb, bf16 *attn, bool p_lo, int qk, FaTail tp, const GqaPageSets &sets, const GqaSummaryCache *sum) {
+  const bool exact = qk == 0 && p_lo, int8_fast = qk == 1 && !p_lo;
+  if (s.kv == QsaKv::i8 && exact)
+    return attn_fa<QsaKv::i8, 16, QB, true, 0, 128, true, true>(q, s, m, c, pos_word, y, ldy, qb, attn, nullptr, tp, &sets, {}, sum);
+  if (s.kv == QsaKv::i8 && int8_fast)
+    return attn_fa<QsaKv::i8, 16, QB, false, 1, 128, true, true>(q, s, m, c, pos_word, y, ldy, qb, attn, nullptr, tp, &sets, {}, sum);
+  if (s.kv == QsaKv::bf16 && exact)
+    return attn_fa<QsaKv::bf16, 16, QB, true, 0, 128, true, true>(q, s, m, c, pos_word, y, ldy, qb, attn, nullptr, tp, &sets, {}, sum);
+  if (s.kv == QsaKv::bf16 && !p_lo && qk == 0)
+    return attn_fa<QsaKv::bf16, 16, QB, false, 0, 128, true, true>(q, s, m, c, pos_word, y, ldy, qb, attn, nullptr, tp, &sets, {}, sum);
+  throw std::invalid_argument("gqa_attn_fa: Muse page sets run the exact numerics (qk 0, P hi + lo) on the int8 or bf16 KV, int8 q.k with P hi only "
+                              "(qk 1, p_lo false) on the int8 KV, or P hi only on the bf16 KV");
+}
+
 // The page-selected instances, in the numerics page selection is built for: exact (bf16 q.k, P hi + lo) on
 // either KV, int8-fast (int8 q.k, P hi only) on the int8 and int8-v4 KV and P hi only on the bf16 KV: XEN_PREFILL_ATTN's
 // exact and what its auto resolves to. On int8-v4 the walk over the selected pages is the same; only the V loads differ.
 template <int QB>
 sycl::event fa_selected(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const float *y, int ldy, const bf16 *qb,
-                        bf16 *attn, bool p_lo, int qk, FaTail tp, const GqaPageSets &sets) {
+                        bf16 *attn, bool p_lo, int qk, FaTail tp, const GqaPageSets &sets, const GqaSummaryCache *sum) {
   const bool exact = qk == 0 && p_lo, hi_only = qk == 0 && !p_lo, int8_fast = qk == 1 && !p_lo;
-  if (s.kv == QsaKv::i8 && exact) return attn_fa<QsaKv::i8, 6, QB, true, 0, 256, false, true>(q, s, m, c, pos_word, y, ldy, qb, attn, nullptr, tp, &sets);
-  if (s.kv == QsaKv::i8 && int8_fast) return attn_fa<QsaKv::i8, 6, QB, false, 1, 256, false, true>(q, s, m, c, pos_word, y, ldy, qb, attn, nullptr, tp, &sets);
-  if (s.kv == QsaKv::i8v4 && exact) return attn_fa<QsaKv::i8v4, 6, QB, true, 0, 256, false, true>(q, s, m, c, pos_word, y, ldy, qb, attn, nullptr, tp, &sets);
-  if (s.kv == QsaKv::i8v4 && int8_fast) return attn_fa<QsaKv::i8v4, 6, QB, false, 1, 256, false, true>(q, s, m, c, pos_word, y, ldy, qb, attn, nullptr, tp, &sets);
-  if (s.kv == QsaKv::bf16 && exact) return attn_fa<QsaKv::bf16, 6, QB, true, 0, 256, false, true>(q, s, m, c, pos_word, y, ldy, qb, attn, nullptr, tp, &sets);
-  if (s.kv == QsaKv::bf16 && hi_only) return attn_fa<QsaKv::bf16, 6, QB, false, 0, 256, false, true>(q, s, m, c, pos_word, y, ldy, qb, attn, nullptr, tp, &sets);
+  if (s.kv == QsaKv::i8 && exact) return attn_fa<QsaKv::i8, 6, QB, true, 0, 256, false, true>(q, s, m, c, pos_word, y, ldy, qb, attn, nullptr, tp, &sets, {}, sum);
+  if (s.kv == QsaKv::i8 && int8_fast) return attn_fa<QsaKv::i8, 6, QB, false, 1, 256, false, true>(q, s, m, c, pos_word, y, ldy, qb, attn, nullptr, tp, &sets, {}, sum);
+  if (s.kv == QsaKv::i8v4 && exact) return attn_fa<QsaKv::i8v4, 6, QB, true, 0, 256, false, true>(q, s, m, c, pos_word, y, ldy, qb, attn, nullptr, tp, &sets, {}, sum);
+  if (s.kv == QsaKv::i8v4 && int8_fast) return attn_fa<QsaKv::i8v4, 6, QB, false, 1, 256, false, true>(q, s, m, c, pos_word, y, ldy, qb, attn, nullptr, tp, &sets, {}, sum);
+  if (s.kv == QsaKv::bf16 && exact) return attn_fa<QsaKv::bf16, 6, QB, true, 0, 256, false, true>(q, s, m, c, pos_word, y, ldy, qb, attn, nullptr, tp, &sets, {}, sum);
+  if (s.kv == QsaKv::bf16 && hi_only) return attn_fa<QsaKv::bf16, 6, QB, false, 0, 256, false, true>(q, s, m, c, pos_word, y, ldy, qb, attn, nullptr, tp, &sets, {}, sum);
   throw std::invalid_argument("gqa_attn_fa: page sets run the exact numerics (qk 0, P hi + lo) on the int8 or bf16 KV, int8 q.k with P hi only (qk 1, "
                               "p_lo false) on the int8 / int8-v4 KV, or P hi only on the bf16 KV");
 }
 
 template <int G, int QB, int D = 256>
 sycl::event fa_kv(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const float *y, int ldy, const bf16 *qb,
-                  bf16 *attn, bool p_lo, int qk, const GqaPageSets *sets = nullptr) {
+                  bf16 *attn, bool p_lo, int qk, const GqaPageSets *sets = nullptr, const GqaSummaryCache *sum = nullptr) {
   constexpr int NI = (QB / 8) * G;
   const FaTail tp = fa_tail_plan<NI>(q, (m + QB - 1) / QB * s.hkv());
   auto body = [&]() -> sycl::event {
     if constexpr (D == 256 && G == 6) {
-      if (sets) return fa_selected<QB>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk, tp, *sets);
+      if (sets) return fa_selected<QB>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk, tp, *sets, sum);
     }
     if constexpr (D == 256) {
       if (s.kv == QsaKv::i8v4) {
@@ -809,9 +909,13 @@ int gqa_attn_fa_rows(const GqaShape &s, int rows_per_group) {
 sycl::event gqa_attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const float *y, int ldy,
                         const gqa_bf16 *qb, gqa_bf16 *attn, int rows_per_group, bool p_lo, int qk, const gqa_bf16 *sinks, const GqaPageSets *page_sets) {
   if (c.slot_pages) throw std::invalid_argument("gqa_attn_fa: one slot (page table without slot stride)");
+  const bool muse_shape = s.head_dim == 128 && s.grp() == 16 && s.muse;
   if (page_sets) {
-    if (s.head_dim != 256 || s.grp() != 6 || s.window > 0 || sinks || c.ring_pages > 0)
-      throw std::invalid_argument("gqa_attn_fa: page sets are built for 6 q heads per kv head at head_dim 256 (no window / ring / sinks)");
+    if (sinks) throw std::invalid_argument("gqa_attn_fa: page sets run without sinks");
+    if (!(s.head_dim == 256 && s.grp() == 6) && !muse_shape)
+      throw std::invalid_argument("gqa_attn_fa: page sets are built for 6 q heads per kv head at head_dim 256 or the Muse shape (16 q heads per kv head at head_dim 128)");
+    if (!muse_shape && (s.window > 0 || c.ring_pages > 0))
+      throw std::invalid_argument("gqa_attn_fa: page sets at head_dim 256 are built without window / ring");
     const int blocks = (m + gqa_attn_fa_rows(s, rows_per_group) - 1) / gqa_attn_fa_rows(s, rows_per_group);
     if (!page_sets->valid() || blocks > page_sets->blocks) throw std::invalid_argument("gqa_attn_fa: the page sets hold fewer row blocks than the call has");
   }
@@ -833,6 +937,21 @@ sycl::event gqa_attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache
     if (qk && !qsa_kv_scaled(s.kv)) throw std::invalid_argument("gqa_attn_fa: int8 q.k needs the int8 KV");
     if (c.ring_pages > 0 && (s.window <= 0 || c.ring_pages < (s.window + m - 2) / kTile + 2))
       throw std::invalid_argument("gqa_attn_fa: the KV ring must hold the window and the call's rows");
+    if (page_sets) {  // the page-selected Muse instances (window / ring walk with the protected pages)
+      if (rows_per_group == 8) {
+        const FaTail tp = fa_tail_plan<16>(q, (m + 7) / 8 * s.hkv());
+        auto e = fa_muse_selected<8>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk, tp, *page_sets, &c.sum);
+        if (tp.tail) e = attn_fa_merge<16, 8, 128>(q, s, m, pos_word, y, ldy, attn, tp);
+        return e;
+      }
+      if (rows_per_group == 0 || rows_per_group == 16) {
+        const FaTail tp = fa_tail_plan<32>(q, (m + 15) / 16 * s.hkv());
+        auto e = fa_muse_selected<16>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk, tp, *page_sets, &c.sum);
+        if (tp.tail) e = attn_fa_merge<16, 16, 128>(q, s, m, pos_word, y, ldy, attn, tp);
+        return e;
+      }
+      throw std::invalid_argument("gqa_attn_fa: grp 16 runs 8 / 16 rows per group");
+    }
     if (rows_per_group == 0 || rows_per_group == 16) return fa_muse<16>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk);
     if (rows_per_group == 8) return fa_muse<8>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk);
     throw std::invalid_argument("gqa_attn_fa: grp 16 runs 8 / 16 rows per group");
@@ -849,9 +968,9 @@ sycl::event gqa_attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache
     throw std::invalid_argument("gqa_attn_fa: head_dim 128 runs 16 / 24 / 32 rows per group");
   }
   if (s.grp() == 6) {
-    if (rows_per_group == 0 || rows_per_group == 40) return fa_kv<6, 40>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk, page_sets);
-    if (rows_per_group == 32) return fa_kv<6, 32>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk, page_sets);
-    if (rows_per_group == 16) return fa_kv<6, 16>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk, page_sets);
+    if (rows_per_group == 0 || rows_per_group == 40) return fa_kv<6, 40>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk, page_sets, &c.sum);
+    if (rows_per_group == 32) return fa_kv<6, 32>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk, page_sets, &c.sum);
+    if (rows_per_group == 16) return fa_kv<6, 16>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk, page_sets, &c.sum);
   }
   if (s.grp() == 12) {
     if (rows_per_group == 0 || rows_per_group == 16) return fa_kv<12, 16>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk);

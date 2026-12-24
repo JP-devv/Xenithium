@@ -239,6 +239,8 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.attn_select = o.attn_select;
   if (o.attn_select > 0 && !flint && o.select_heads == "auto") mo.select_self = kSelectSelfSteps;
   mo.prefill_select = o.prefill_select;
+  mo.prefill_select_mode = o.prefill_select_mode == "third" ? 1 : 0;
+  mo.prefill_summary = o.prefill_summary == "page" ? 1 : 0;
   if (o.drafter != 0 && !o.drafter_model.empty()) {
     if (!DFlashConfig::is_dflash(o.drafter_model)) throw serve::OptionError(backend_rule(BackendRule::drafter_not_block),
                                "--drafter-model " + o.drafter_model + ": config.json names no block drafter (" + block_drafter_arch_names() + ")");
@@ -330,6 +332,11 @@ memory::Demand demand_of(const serve::Options &opt, const model::ModelConfig &cf
   }
   const bool page_bounds = o.attn_select > 0 || o.prefill_select > 0;
   if (page_bounds) kvb += 32.0 * c.full_layers() * half;  // the pages' key bounds
+  if (o.prefill_select > 0 && o.prefill_summary == "page") {  // the page summaries: one per physical page, every layer
+    const AttnSet as = AttnSet::layout(c, C, o.kv == "bf16" ? kernels::QsaKv::bf16 : kernels::QsaKv::i8);
+    const kernels::GqaShape as0 = as.shape_of(0);
+    kvb += static_cast<double>(kernels::gqa_summary_page_bytes(as0)) / kernels::kQsaPage * static_cast<double>(c.full_layers());
+  }
   // the weights as the load reads them: the dense store's plan sized from the checkpoint's tensors (each card its own:
   // they follow its MLP columns), and arch flint's MoE blobs (every routed expert resident)
   const ModelOptions mo = model_options(o, cfg, c, arch_id);
@@ -605,8 +612,11 @@ class Backend final : public serve::Backend {
       std::fprintf(stderr, "server: page-selected decode attention: %d pages (%d tokens) per sequence and kv head past that context%s\n", o_.attn_select, o_.attn_select * 64,
                    m.options().select_self > 0 ? "; each sequence measures its heads' counts on its first selected steps" : "");
     if (o_.prefill_select > 0)
-      std::fprintf(stderr, "server: page-selected prefill attention: %d pages (%d tokens) per attention row block and kv head past that context; the prompt's KV "
-                           "past it is built on the selection\n", o_.prefill_select, o_.prefill_select * 64);
+      std::fprintf(stderr, "server: page-selected prefill attention: %d pages (%d tokens) per attention row block and kv head past that context%s; the prompt's KV "
+                           "past it is built on the selection\n", o_.prefill_select, o_.prefill_select * 64,
+                   o_.prefill_select_mode == "third" ? " (or a third of the visible pages in third mode)" : "");
+    if (o_.prefill_select > 0 && o_.prefill_summary == "page")
+      std::fprintf(stderr, "server: page-selected prefill: the dropped pages contribute one int8 K / V summary each\n");
     std::fprintf(stderr, "server: KV %s: %lld tokens (%s); one request up to %lld tokens (max_model_len); VRAM free %.2f GiB before the KV, %.2f after the load\n",
                  m.kv_shared() ? "pool shared by the slots" : "fixed per slot", static_cast<long long>(m.kv_pool_tokens()), gib_per_card().c_str(),
                  static_cast<long long>(m.capacity()), m.vram_free_before_kv(), serve::vram_free_gib(*loader_, *fab_));
