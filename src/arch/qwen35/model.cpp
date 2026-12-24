@@ -509,8 +509,10 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
     throw std::invalid_argument("qwen35 model: arch flint has no MTP layer (its drafter is a DFlash 2 checkpoint, mtp_from 0)");
   if (muse && loads_mtp(opt))
     throw std::invalid_argument("qwen35 model: arch muse_glimmer has no MTP layer (its drafter is a DFlash 2 checkpoint, mtp_from 0)");
-  // flint's tree verify needs a KV move the rings lack; Muse's group-16 heads are outside the tree kernel's groups
-  if (flint && opt.dflash_tree > 0)
+  // flint and Muse draft chains: the segment attention's tree rows (gqa_seg.hpp: the side rows' split and tile walk
+  // from the tree's first tile) are not window-aware, and both run sliding-window layers (a tree step there attends
+  // the wrong tiles: Muse's greedy replies at one stream lost and repeated tokens)
+  if ((flint || muse) && opt.dflash_tree > 0)
     throw std::invalid_argument("qwen35 model: arch " + std::string(arch->id()) + " drafts chains (draft trees: dflash_tree 0)");
   apply_arch_options(llama, flint);
   const int C = static_cast<int>(fab.size());

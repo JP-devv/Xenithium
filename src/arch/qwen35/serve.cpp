@@ -51,11 +51,12 @@ int cards_of(const serve::Options &o) { return o.tp == 1 ? 1 : 2; }
 serve::Options resolve(serve::Options o, std::string_view arch_id) {
   const bool llama = arch_id == "llama", flint = arch_id == "flint", muse = arch_id == "muse_glimmer";
   o.ple_read_ahead = false;  // (qwen38's n-gram table: these archs have none to read)
-  // Muse has no MTP layer: its block drafter runs alone, drafts chains (the tree verify is built for
-  // the dense 27B's heads, not group 16) over the whole lm_head. Without a drafter checkpoint it serves without drafts.
+  // Muse has no MTP layer: its block drafter runs alone, drafts chains (the tree verify's side rows are not
+  // window-aware, and 3 of 4 Muse layers slide: see the model's refusal) over the whole lm_head. Without a drafter
+  // checkpoint it serves without drafts.
   if (muse && o.drafter_model.empty()) o.drafter = 0;
   if (muse && o.drafter != 0 && !o.drafter_model.empty())
-    o.drafter_tree_seqs = 1, o.drafter_tree_noise = "off", o.drafter_wide = 0,
+    o.drafter_tree = 0, o.drafter_tree_seqs = 1, o.drafter_tree_noise = "off", o.drafter_wide = 0,
     o.drafter_mtp_from = 0, o.draft_vocab = 0;
   const bool kv8 = o.kv != "bf16";  // int8 K codes (int8 or int8-v4)
   const bool pf_attn_auto = o.prefill_attn == "auto";

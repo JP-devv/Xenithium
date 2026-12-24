@@ -1030,11 +1030,12 @@ GqaEvents gqa_decode(sycl::queue &q, const GqaShape &s, int rows, const bf16 *x,
   // tree segments (records' kSegTree) run on the dense group kernel, with the decode attention numerics too (the
   // chain instances' side-row units read their path's K codes / V rows)
   const bool muse_tree = s.head_dim == 128 && s.grp() == 16 && s.muse;
-  if (step.tree && (step.stride < kSegRec || step.select > 0 || step.attn_rows < 0 ||
-                    (!muse_tree && (s.window > 0 || s.head_dim != kD)) ||
-                    seg_size(rows, step.seg_rows) > kTreeRows))
-    throw std::invalid_argument("gqa_decode: a tree step runs on records, the dense group kernel, <= 16 rows per segment (qwen35: head_dim 256; Muse: group 16 at 128 with its windows)");
+  if (step.tree && (step.stride < kSegRec || step.select > 0 || step.attn_rows < 0 || s.window > 0 ||
+                    (!muse_tree && s.head_dim != kD) || seg_size(rows, step.seg_rows) > kTreeRows))
+    throw std::invalid_argument("gqa_decode: a tree step runs on records, the dense group kernel, no window, <= 16 rows per segment (qwen35: head_dim 256; Muse: group 16 at 128)");
   // grid splits: the most any row can use (positions < pos_bound); idle work-groups return at once. Windowed: one per
+  // (the tree rows' side walk is not window-aware: a windowed layer refuses tree steps; Muse's group-16 instances
+  // run trees on its full layers only, and the model drafts chains)
   // tile slot (gqa_win_splits)
   const int ns = s.window > 0 ? gqa_win_splits(s.window) : std::min(kGqaSplits, (step.pos_bound + kTile - 1) / kTile);
   GqaEvents e;
