@@ -446,7 +446,7 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
   if (!step_opts.empty()) std::printf("model35: step options %s\n", step_opts.c_str());
   const auto &cfg = m.config();
   if (C > 1)
-    std::printf("model35: two-card sums in prefill: %s\n",
+    std::printf("model35: %s sums in prefill: %s\n", C == 4 ? "four-card" : "two-card",
                 pf_split ? ("split over the cards (pair_split_rows) from " + std::to_string(q35::kPfSplitMinRows) + " rows").c_str() : "chunk mailbox");
   else std::printf("model35: TP1 (one card): every matrix whole, no two-card sums\n");
   pf_attn = m.options().prefill_attn;  // as the model runs it (arch llama pins attention 0)

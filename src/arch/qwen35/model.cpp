@@ -2975,7 +2975,7 @@ bool Model::pf_codes_only(int m) const {
 int Model::call_align() const { return k::gqa_attn_fa_tail() == 0 && k::w4a16_pf_onednn() == 0 ? 64 : prefill_chunk(); }
 
 void Model::pf_norm(int c, int m, const bf16 *add, const bf16 *w, uint32_t pend, const std::function<void(int, int)> &proj, bool codes_only, PfNorm mode,
-                    const k::RmsPostNorm &post) {
+                    const k::RmsPostNorm &post, PfPhase phase) {
   Card &cd = *cards_[static_cast<size_t>(c)];
   auto &q = fab_.compute(static_cast<size_t>(c));
   const int H = cfg_.hidden;
@@ -2983,8 +2983,9 @@ void Model::pf_norm(int c, int m, const bf16 *add, const bf16 *w, uint32_t pend,
   // with W4A8 on, the norm also writes xn's codes and hands them to the W4A8 GEMMs that read xn
   const bool q8 = k::w4a16_pf_a8();
   codes_only = codes_only && q8;
-  if (mode != PfNorm::both && (!pend || !add || cards() != 2 || (mode == PfNorm::owner && !codes_only)))
-    throw std::logic_error("qwen35 model: pf_norm on the owner's rows without a pending two-card sum, or owner without codes only");
+  if (mode != PfNorm::both && (!pend || !add || (cards() != 2 && cards() != k::kWireCardsMax) || (mode == PfNorm::owner && !codes_only)))
+    throw std::logic_error("qwen35 model: pf_norm on the owner's rows without a pending split sum (two or four cards), or owner without codes only");
+  if (phase != PfPhase::all && mode == PfNorm::both) throw std::logic_error("qwen35 model: pf_norm in phases without an owner's-rows mode");
   const size_t H_ = static_cast<size_t>(H);
   auto norm = [&](int r0, int r1, const bf16 *ad) {
     const k::RmsPostNorm pn = ad ? post : k::RmsPostNorm{};  // (restore: the peer's residual rows hold their normed add)
@@ -2993,24 +2994,29 @@ void Model::pf_norm(int c, int m, const bf16 *add, const bf16 *w, uint32_t pend,
                             k::RmsNormQ8{cd.pf_xq + r0 * H_, cd.pf_xs + r0, cd.pf_xq_ld, cd.pf_xs_rows + r0 * (H_ / 128), codes_only}, plain_norm(), pn);
     return k::rms_norm(q, r1 - r0, H, cd.pf_res + r0 * H_, ad ? ad + r0 * H_ : nullptr, nullptr, w, eps, cd.pf_xn + r0 * H_, plain_norm(), pn);
   };
-  if (q8) k::w4a16_pf_a8_input(q, cd.pf_xn, H, m, H, cd.pf_xq, cd.pf_xs, cd.pf_xq_ld, cd.pf_xs_rows, codes_only);
-  else k::w4a16_pf_a8_input_clear(q);
+  if (phase != PfPhase::rest) {  // (per card: kernels::w4a16_pf_a8_input keeps one input per device)
+    if (q8) k::w4a16_pf_a8_input(q, cd.pf_xn, H, m, H, cd.pf_xq, cd.pf_xs, cd.pf_xq_ld, cd.pf_xs_rows, codes_only);
+    else k::w4a16_pf_a8_input_clear(q);
+  }
   if (!pend || !add) {
     norm(0, m, add);
     return;
   }
-  // add's own rows are this card's sum (in order on q); the peer's arrive by its back copy (pair_split_wait), or with
-  // the sum kept by its owner (owner / restore) the peer shares its normed rows' codes or its residual rows
+  // add's own rows are this card's sum (in order on q); the other cards' arrive by their back copies (pair_split_wait),
+  // or with the sum kept by its owners (owner / restore) each card shares its normed rows' codes or its residual rows
   const k::RowRange own_rows = k::pair_split_owner_rows(cd.pf_split, c, m);
   const int lo = own_rows.lo, hi = own_rows.hi;
-  sycl::event own;
-  if (hi > lo) own = norm(lo, hi, add);
-  if (mode != PfNorm::both) {
-    Card &c0 = *cards_[0], &c1 = *cards_[1];
-    void *const xq[2] = {c0.pf_xq, c1.pf_xq}, *const xs[2] = {c0.pf_xs_rows, c1.pf_xs_rows}, *const res[2] = {c0.pf_res, c1.pf_res};
-    const k::SplitShare codes[2] = {{xq, H_}, {xs, H_ / 128 * 4}}, rows[1] = {{res, H_ * 2}};
-    const std::span<const k::SplitShare> sets = mode == PfNorm::owner ? std::span<const k::SplitShare>(codes) : std::span<const k::SplitShare>(rows);
-    k::pair_split_share(q, cd.side ? &*cd.side : nullptr, c, m, sets, cd.pf_split, pend, hi > lo ? &own : nullptr);
+  if (phase != PfPhase::rest) {
+    sycl::event own;
+    if (hi > lo) own = norm(lo, hi, add);
+    if (mode != PfNorm::both) {
+      void *xq[k::kWireCardsMax] = {}, *xs[k::kWireCardsMax] = {}, *res[k::kWireCardsMax] = {};  // [card]
+      for (size_t d = 0; d < cards_.size(); ++d) xq[d] = cards_[d]->pf_xq, xs[d] = cards_[d]->pf_xs_rows, res[d] = cards_[d]->pf_res;
+      const k::SplitShare codes[2] = {{xq, H_}, {xs, H_ / 128 * 4}}, rows[1] = {{res, H_ * 2}};
+      const std::span<const k::SplitShare> sets = mode == PfNorm::owner ? std::span<const k::SplitShare>(codes) : std::span<const k::SplitShare>(rows);
+      k::pair_split_share(q, cd.side ? &*cd.side : nullptr, c, m, sets, cd.pf_split, pend, hi > lo ? &own : nullptr);
+    }
+    if (phase == PfPhase::own) return;
   }
   if (proj && hi > lo) proj(lo, hi);
   k::pair_split_wait(q, cd.pf_split, pend);
@@ -3487,7 +3493,7 @@ bool Model::pf_step(int layers) {
     }
   };
   // the producers send the peer's rows on the side queue; the consumer (norm + its first GEMM) takes the peer's
-  // rows late. Both from kSendMinRows.
+  // rows late. Both from kSendMinRows, on two cards and on four.
   constexpr int kSendMinRows = 512;
   // (a segment is under kSendMinRows: its own call sends nothing; an adapter's deltas land after a send). Four cards: the
   // producers' and consumers' calls on a card's quarter of the rows start at a multiple of 4 (W4A8 codes).
@@ -3561,7 +3567,8 @@ bool Model::pf_step(int layers) {
   // on each card's own rows and the cards swap the codes (half the norm work, half the bytes of the bf16 sum's back
   // copy); the residual's peer rows then go stale, and the next norm that needs them (a GDN input, a DFlash feature
   // layer, the call's last norms) restores them from their owners. Not under profiling (its waits need the back copy).
-  const bool own_ok = defer && !pr && C == 2;
+  // Four cards: each card's quarter, the codes to the three others (the back copy's bytes on the shared switch uplinks).
+  const bool own_ok = defer && !pr && (C == 2 || C == k::kWireCardsMax);
   auto in_owner = [&](int l) {  // layer l's input norm on the owner's rows (l > 0: a pending MLP sum)
     return own_ok && l > l0 && cfg_.full_attention[l] && rows_mode && !opt_.prefill_attn_slices && pf_codes_only(m) &&
            !(dflash_ && feat_of_[static_cast<size_t>(l - 1)] >= 0) && !qsa_xn(l);
@@ -3582,6 +3589,19 @@ bool Model::pf_step(int layers) {
     const PfNorm in_mode = pend_in ? mode_of(in_owner(l), stale) : PfNorm::both;
     if (!pend_in && stale) throw std::logic_error("qwen35 model: a stale residual without a pending sum to restore it");
     const bool pre_in = pend_in != 0 && rows_mode && (!full || !opt_.prefill_attn_slices);
+    auto in_norm = [&](size_t c, const std::function<void(int, int)> &proj, PfPhase phase) {
+      Card &cd = *cards_[c];
+      // an attention layer's xn feeds only its q|k|v GEMM (the GDN's a / b dots read the bf16 xn)
+      pf_norm(static_cast<int>(c), m, l > 0 ? cd.pf_mlp : nullptr, cd.in_norm[l], pend_in, proj,
+              full && rows_mode && !opt_.prefill_attn_slices && pf_codes_only(m) && !qsa_xn(l) && !lora_qkv(l), in_mode,
+              l > l0 ? post_of(cd.post_ff_norm, l - 1) : k::RmsPostNorm{}, phase);  // (a part's first add: normed at the end of the last part)
+    };
+    // Owner / restore: every card's own rows and their share go first, so no card's wait for the others' rows is on
+    // its queue before the host has submitted theirs (a host stall between them, such as a GEMM's first call, would
+    // otherwise run the wait out to its limit: a timeout on four cards' first prompt).
+    const bool in_phases = in_mode != PfNorm::both;
+    if (in_phases)
+      for (size_t c = 0; c < C; ++c) in_norm(c, {}, PfPhase::own);
     for (size_t c = 0; c < C; ++c) {
       Card &cd = *cards_[c];
       auto &q = fab_.compute(c);
@@ -3601,10 +3621,7 @@ bool Model::pf_step(int layers) {
           k::gdn_lora_qkv(q, hi - lo, cd.pf_xn + static_cast<size_t>(lo) * H, w, cd.pf_gdn.yq + static_cast<size_t>(lo) * w.qkvz.n);
         };
       }
-      // an attention layer's xn feeds only its q|k|v GEMM (the GDN's a / b dots read the bf16 xn)
-      pf_norm(static_cast<int>(c), m, l > 0 ? cd.pf_mlp : nullptr, cd.in_norm[l], pend_in, proj,
-              full && rows_mode && !opt_.prefill_attn_slices && pf_codes_only(m) && !qsa_xn(l) && !lora_qkv(l), in_mode,
-              l > l0 ? post_of(cd.post_ff_norm, l - 1) : k::RmsPostNorm{});  // (a part's first add: normed at the end of the last part)
+      in_norm(c, proj, in_phases ? PfPhase::rest : PfPhase::all);
       if (trained_qsa3_ && trained_qsa_layer_[l]>=0) {
         if(multi) {
           for(const auto &sg:pf_.segs) if(qsa_covered_[sg.slot]>=0 && !(full && use_merged_plan(sg)))
@@ -3823,14 +3840,20 @@ bool Model::pf_step(int layers) {
     const uint32_t pend_mid = pend_seq_;
     const bool moe_l = moe_ && moe_->has(l);  // arch flint: the MoE block
     const bool pre_mid = pend_mid != 0 && !opt_.prefill_slices && opt_.prefill_fused_swiglu && !moe_l;
+    const PfNorm mid_mode = pend_mid ? post_mode : PfNorm::both;
+    auto mid_norm = [&](size_t c, const std::function<void(int, int)> &proj, PfPhase phase) {
+      // the dense MLP's xn feeds only its gate|up GEMM
+      pf_norm(static_cast<int>(c), m, cards_[c]->pf_mix, cards_[c]->post_norm[l], pend_mid, proj,
+              !moe_l && mlp_ && !opt_.prefill_slices && pf_codes_only(m) && !lora_gu(l), mid_mode, post_of(cards_[c]->post_att_norm, l), phase);
+    };
+    const bool mid_phases = mid_mode != PfNorm::both;  // (as the input norm's)
+    if (mid_phases)
+      for (size_t c = 0; c < C; ++c) mid_norm(c, {}, PfPhase::own);
     for (size_t c = 0; c < C; ++c) {
       if (!moe_l) mw[c] = mlp_weights(static_cast<int>(c), l);
       std::function<void(int, int)> proj;
       if (pre_mid) proj = [&, c](int lo, int hi) { mlp_->gate_up_rows(static_cast<int>(c), lo, hi - lo, cards_[c]->pf_xn, mw[c]); };
-      // the dense MLP's xn feeds only its gate|up GEMM
-      pf_norm(static_cast<int>(c), m, cards_[c]->pf_mix, cards_[c]->post_norm[l], pend_mid, proj,
-              !moe_l && mlp_ && !opt_.prefill_slices && pf_codes_only(m) && !lora_gu(l), pend_mid ? post_mode : PfNorm::both,
-              post_of(cards_[c]->post_att_norm, l));
+      mid_norm(c, proj, mid_phases ? PfPhase::rest : PfPhase::all);
     }
     if (!pend_mid && post_mode != PfNorm::both) throw std::logic_error("qwen35 model: an owner's-rows norm without its pending sum");
     stale = post_mode == PfNorm::owner;
@@ -3895,7 +3918,7 @@ bool Model::pf_step(int layers) {
       for (size_t c = 0; c < C; ++c) {
         Card &cd = *cards_[c];
         auto &q = fab_.compute(c);
-        const bool shared = last_owner && pend_seq_ != 0;  // two cards: each owner norms its rows and shares them
+        const bool shared = last_owner && pend_seq_ != 0;  // each owner norms its rows and shares them
         // else the norm takes every row: a deferred sum's other rows (four cards: SplitRows::deferred) land first
         if (!shared && pend_seq_ != 0) k::pair_split_wait(q, cd.pf_split, pend_seq_);
         const k::RowRange r = shared ? k::pair_split_owner_rows(cd.pf_split, static_cast<int>(c), m) : k::RowRange{0, m};
@@ -3903,7 +3926,8 @@ bool Model::pf_step(int layers) {
         sycl::event e;
         if (r.rows() > 0) e = k::rms_norm(q, r.rows(), H, y, nullptr, nullptr, cd.post_ff_norm[l], eps_post, y, plain_norm());
         if (!shared) continue;
-        void *const mlp[2] = {cards_[0]->pf_mlp, cards_[1]->pf_mlp};
+        void *mlp[k::kWireCardsMax] = {};  // [card]
+        for (size_t d = 0; d < C; ++d) mlp[d] = cards_[d]->pf_mlp;
         const k::SplitShare rows[1] = {{mlp, static_cast<size_t>(H) * sizeof(bf16)}};
         k::pair_split_share(q, cd.side ? &*cd.side : nullptr, static_cast<int>(c), m, rows, cd.pf_split, pend_seq_, r.rows() > 0 ? &e : nullptr);
       }

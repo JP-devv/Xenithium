@@ -912,16 +912,20 @@ class Model {
   // proj(lo, hi) of them (the consumer's first GEMM in row parts), the wait for the peer's rows, then the rest likewise
   //. Without pend proj is not called (the consumer projects every row itself).
   // codes_only: xn's only readers are W4A8 GEMMs (the norm writes its codes, not its bf16 values; pf_codes_only)
-  // mode (with pend; the sum finished as SplitRows::owner, nothing copied back): owner = the card norms its own rows only
-  // and shares their codes (the peer's arrive the same way; needs codes_only), so the residual's peer rows go stale on
-  // this card; restore = the card norms its own rows, shares their residual, then norms the peer's rows from theirs.
+  // mode (with pend; the sum finished as SplitRows::owner, nothing copied back; two or four cards): owner = the card
+  // norms its own rows only and shares their codes (the other cards' arrive the same way; needs codes_only), so the
+  // residual's other rows go stale on this card; restore = the card norms its own rows, shares their residual, then
+  // norms the other rows from theirs.
   enum class PfNorm : uint8_t { both, owner, restore };
+  // phase (owner / restore): own = the card's own rows and their share only, rest = everything after them (the caller
+  // runs own on every card first: a card's wait for the others' shares never waits on the host submitting them).
+  enum class PfPhase : uint8_t { all, own, rest };
   // post: the add's own norm (arch muse_glimmer), run with the add on whichever rows it is final (after pend for the peer's)
   void pf_norm(int c, int m, const bf16 *add, const bf16 *w, uint32_t pend, const std::function<void(int, int)> &proj = {}, bool codes_only = false,
-               PfNorm mode = PfNorm::both, const kernels::RmsPostNorm &post = {});
+               PfNorm mode = PfNorm::both, const kernels::RmsPostNorm &post = {}, PfPhase phase = PfPhase::all);
   bool pf_codes_only(int m) const;
-  void pf_wait_pending();  // both cards wait for a pending split sum's peer rows
-  void pf_ready_peer_targets();  // the prefill's peer copy targets mapped on the other card (two cards)
+  void pf_wait_pending();  // every card waits for a pending split sum's other rows
+  void pf_ready_peer_targets();  // the prefill's peer copy targets mapped on every other card
 
   Fabric &fab_;
   Config cfg_;
