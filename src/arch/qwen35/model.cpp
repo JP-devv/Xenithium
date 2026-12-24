@@ -362,7 +362,7 @@ ModelStepBytes model_step_bytes(const Config &cfg, const ModelOptions &opt, cons
           .self_counts = bytes_if(self_select, [&] { return attn_layers * NS * hkv * 4; }),
           .mix = R * H * 2,
           .rope = static_cast<size_t>(rope_table_rows(cfg, opt)) * static_cast<size_t>(as.rot) * 2,
-          .wire_inbox = bytes_if(dims.cards > 1, [&] { return k::pair_wire_words(cfg.hidden) * 4; }),  // TP1: no wire
+          .wire_inbox = bytes_if(dims.cards > 1, [&] { return k::pair_wire_words(cfg.hidden, dims.cards) * 4; }),  // TP1: no wire
           .wire_error = kStatusWordsBytes};
 }
 
@@ -412,18 +412,20 @@ ModelPrefillBytes model_prefill_bytes(const Config &cfg, const ModelOptions &opt
   const auto many_rows = [&] {  // the many-row path's own buffers
     const int R = opt.prefill_chunk, cap = static_cast<int>(dims.capacity);
     const k::GqaShape as = attn.shape_of(card);
-    const bool split = dims.cards > 1;  // the two-card sums: split sum (recv, its bf16 stage, flags, sequence table) and the chunk mailbox
+    // the many-row sums: split sum (recv, its bf16 stage, flags, sequence table) and the chunk mailbox, on two cards or
+    // four (arch muse_glimmer TP4: a recv slot per source card, every row of the partial in the stage)
+    const bool split = dims.cards == 2 || dims.cards == k::kWireCardsMax, wire = dims.cards > 1;
     return ModelRowsPathBytes{
         .arena = pf_arena_bytes(cfg, gdn, attn, opt.mlp_columns, card, R).total(),
         .partial = static_cast<size_t>(R) * H * 4,
         .q = static_cast<size_t>(R) * static_cast<size_t>(as.hq()) * k::kQsaDim * 2,
         .sdpa = bytes_if(opt.prefill_attn == k::kGqaAttnSdpa, [&] { return k::gqa_sdpa_scratch_bytes(as, R, cap); }),  // oneDNN's attention
         .page_sets = bytes_if(opt.prefill_select > 0, [&] { return k::gqa_page_sets_bytes(as, R, kPfSelectBlockRows, cap); }),  // the smallest row block's
-        .split_recv = bytes_if(split, [&] { return k::pair_split_recv_elems(R, cfg.hidden, 2, 0, pf_pair_rows(cfg)) * 4; }),
-        .split_stage = bytes_if(split, [&] { return k::pair_split_recv_elems(R, cfg.hidden, 2, 0, pf_pair_rows(cfg)) * 2; }),
+        .split_recv = bytes_if(split, [&] { return k::pair_split_recv_elems(R, cfg.hidden, dims.cards, 0, pf_pair_rows(cfg)) * 4; }),
+        .split_stage = bytes_if(split, [&] { return k::pair_split_recv_elems(R, cfg.hidden, dims.cards, 0, pf_pair_rows(cfg)) * 2; }),
         .split_seq_tab = bytes_if(split, [] { return k::kPairSplitSeqTabBytes; }),
         .split_flags = bytes_if(split, [] { return k::kPairSplitFlagBytes; }),
-        .wire_inbox = bytes_if(split, [&] { return k::pair_rows_wire_words(R, cfg.hidden) * 4; })};
+        .wire_inbox = bytes_if(wire, [&] { return k::pair_rows_wire_words(R, cfg.hidden, dims.cards) * 4; })};
   };
   return {.rows = rows * H * 2,
           .codes = rows * H,
@@ -516,7 +518,10 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
     throw std::invalid_argument("qwen35 model: arch " + std::string(arch->id()) + " drafts chains (draft trees: dflash_tree 0)");
   apply_arch_options(llama, flint);
   const int C = static_cast<int>(fab.size());
-  if (C < 1 || C > 2) throw std::runtime_error("qwen35 model: runs on one card (TP1) or two (TP2)");
+  // arch muse_glimmer also on four (TP4: each pair of cards holds one of its 2 kv heads whole; the sums on the four-card
+  // wires, (p0 + p1) + (p2 + p3))
+  if (C < 1 || (C > 2 && !(C == k::kWireCardsMax && muse)))
+    throw std::runtime_error("qwen35 model: runs on one card (TP1) or two (TP2); arch muse_glimmer on four too (TP4)");
   // the MLP's columns per card, fixed here for the whole load: the store's plan, Mlp, the adapter and every size below
   // read opt_.mlp_columns (a load given no table runs the equal split)
   opt_.mlp_columns = mlp_columns_of(cfg_, opt.mlp_columns, C);
@@ -813,7 +818,7 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
           k::gqa_sdpa_scratch_bind(as, R, static_cast<int>(cap_), dev(*pr.sdpa), a);
         if (pr.page_sets)  // the row blocks' page sets, sized for the smallest row block
           k::gqa_page_sets_bind(as, R, kPfSelectBlockRows, static_cast<int>(cap_), dev(*pr.page_sets), a.sel);
-        if (pr.split_recv) {  // the two-card sums: split sum (recv, flags, side queue) and the chunk mailbox
+        if (pr.split_recv) {  // the many-row sums: split sum (recv, flags, side queue) and the chunk mailbox
           // pf_split.rows stays the halves on every pair of cards (pf_pair_rows): a GEMM's route goes by the rows of its call (the
           // short-call and oneDNN row thresholds), and the producers and consumers run a card's own rows as one call,
           // so here the boundary is part of the numerics.
@@ -826,6 +831,7 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
           q.memset(cd->pf_split.flags, 0, *pr.split_flags);
           cd->pf_split.rows_max = R;
           cd->pf_split.n_max = H;
+          if (C == k::kWireCardsMax) cd->pf_split.cards = C, cd->pf_split.card = c;  // every card's recv and flags: below
           {
             auto *tab = static_cast<uint32_t *>(dev(*pr.split_seq_tab));
             k::pair_split_seq_tab_init(q, tab);
@@ -833,6 +839,8 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
           }
           cd->side.emplace(fab.card_context(static_cast<size_t>(c)), fab.device(static_cast<size_t>(c)),
                            Fabric::queue_props(fab.profiling()));
+        }
+        if (pr.wire_inbox) {  // the chunk mailbox (two or four cards)
           cd->pf_wire.rows_max = R;
           cd->pf_wire.bf16 = opt_.prefill_wire_bf16;
           cd->pf_wire.n_max = H;
@@ -852,7 +860,27 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
     q.wait();
     cards_.push_back(std::move(cd));
   }
-  for (int c = 0; c < C && C > 1; ++c) {
+  if (C == k::kWireCardsMax) {  // four cards: every card's inbox in each wire, by the host (recursive doubling)
+    k::WireQuad dq, rq;
+    for (int c = 0; c < C; ++c) dq.inbox[c] = cards_[c]->wire.inbox, rq.inbox[c] = cards_[c]->pf_wire.inbox;
+    for (int c = 0; c < C; ++c) {
+      Card &cd = *cards_[c];
+      cd.wire.quad = dq;
+      cd.wire.quad.card = c;
+      k::pair_wire_init(fab.compute(static_cast<size_t>(c)), H, cd.wire.inbox, C).wait();
+      if (cd.pf_wire.inbox) {
+        cd.pf_wire.quad = rq;
+        cd.pf_wire.quad.card = c;
+        cd.pf_wire.error = cd.wire.error;
+        k::pair_rows_wire_init(fab.compute(static_cast<size_t>(c)), opt.prefill_chunk, H, cd.pf_wire.inbox, C).wait();
+      }
+      if (cd.pf_split.recv) {  // the split sums: every card's recv slots and flag lines (PairSplit::cards 4)
+        for (int d = 0; d < C; ++d) cd.pf_split.recv_of[d] = cards_[d]->pf_split.recv, cd.pf_split.flags_of[d] = cards_[d]->pf_split.flags;
+        cd.pf_split.error = cd.wire.error;
+      }
+    }
+  }
+  for (int c = 0; c < C && C == 2; ++c) {
     cards_[c]->wire.peer_inbox = cards_[1 - c]->wire.inbox;
     k::pair_wire_init(fab.compute(static_cast<size_t>(c)), H, cards_[c]->wire.inbox).wait();
     if (cards_[c]->pf_wire.inbox) {
@@ -877,7 +905,8 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
   }
   if (!opt.dflash_dir.empty()) {  // the DFlash 2 drafter (own store, context rings, scratch; the target's embedding, lm_head)
     if (opt.prefill_slices) throw std::invalid_argument("qwen35 model: the drafter needs the many-row prefill (prefill_slices false)");
-    const DFlashOptions dop = dflash_options_of(opt, llama || flint);
+    DFlashOptions dop = dflash_options_of(opt, llama || flint);
+    dop.step_graphs = !flint && step_graphs_wanted(cfg_, C);  // the drafter's pass graphs share the step graphs' VRAM
     DFlashTarget tg;  // the shared drafter takes the target's sizes, embedding tables and lm_head rows
     tg.hidden = cfg_.hidden, tg.layers = cfg_.layers, tg.vocab = cfg_.vocab, tg.eos = cfg_.eos;
     for (int c = 0; c < static_cast<int>(fab.size()); ++c) tg.embed.push_back(head_->embed_table(c)), tg.lm.push_back(head_->lm_weights(c));
@@ -2099,15 +2128,17 @@ struct Model::Graphs {
 bool Model::graph_step() const {
   if (!sopt_.graphs || opt_.profile) return false;
   if (cfg_.flint) return true;
-  // arch qwen35 decode step graphs (opt-in); never with a host hook or a diagnostic that reads / checks on the host
-  static const bool on = [] {
-    if (!util::env_starts_with_one("XEN_STEP_GRAPHS")) return false;
+  // arch qwen35 decode step graphs (opt-in; arch muse_glimmer on four cards: on unless XEN_STEP_GRAPHS=0); never with
+  // a host hook or a diagnostic that reads / checks on the host
+  static const bool on = [want = step_graphs_wanted(cfg_, static_cast<int>(cards_.size()))] {
+    if (!want) return false;
     for (const char *v : {"XEN_QSA_SCORE_CHECK", "XEN_QSA_PACK_CHECK"})
       if (util::env_set(v)) {
         std::fprintf(stderr, "qwen35: XEN_STEP_GRAPHS ignored: %s is set (the step runs eagerly)\n", v);
         return false;
       }
-    std::fprintf(stderr, "qwen35: decode step graphs on (XEN_STEP_GRAPHS=1)\n");
+    std::fprintf(stderr, "qwen35: decode step graphs on (%s)\n",
+                 util::env_set("XEN_STEP_GRAPHS") ? "XEN_STEP_GRAPHS=1" : "muse_glimmer on four cards; XEN_STEP_GRAPHS=0 launches eagerly");
     return true;
   }();
   if (!on || attn_q_fn_) return false;
@@ -2122,6 +2153,14 @@ bool Model::graph_step() const {
 }
 
 int Model::graphs_recorded() const { return graphs_ ? static_cast<int>(graphs_->map.size()) : 0; }
+
+// XEN_STEP_GRAPHS when set; else on for arch muse_glimmer on four cards: an eager four-card step waits on the host's
+// launches (four cards x ~1,000 kernels a step; measured 82 -> 117 tok/s at one stream without a drafter on four B70s,
+// while two cards gain ~2 %)
+bool Model::step_graphs_wanted(const Config &cfg, int cards) {
+  if (util::env_set("XEN_STEP_GRAPHS")) return util::env_starts_with_one("XEN_STEP_GRAPHS");
+  return cfg.muse && cards == k::kWireCardsMax;
+}
 
 void Model::run_graph(int rows, int seg_rows, int pb) {
   namespace sx = sycl::ext::oneapi::experimental;
@@ -3032,8 +3071,12 @@ MlpWeights Model::mlp_weights(int c, int l) const {
 }
 
 bool Model::pf_codes_only(int m) const {
-  const int cut = cards() == 2 ? k::pair_split_owner_rows(cards_[0]->pf_split, 0, m).hi : m / 2;  // where a split GEMM's second part starts
-  return k::w4a16_pf_a8() && opt_.prefill_a8_keep.empty() && m / 2 > std::max(opt_.prefill_short, 0) + 4 && (cards() == 1 || cut % 4 == 0);
+  // a split GEMM's parts: the two cards' halves or the four cards' quarters; each must start at a multiple of 4 and run
+  // past the short-call rows
+  const bool split_cards = cards() == 2 || cards() == k::kWireCardsMax;
+  const int part = cards() == k::kWireCardsMax ? m / 4 : m / 2;
+  return k::w4a16_pf_a8() && opt_.prefill_a8_keep.empty() && part > std::max(opt_.prefill_short, 0) + 4 &&
+         (!split_cards || k::pair_split_aligned(cards_[0]->pf_split, m, 4));
 }
 
 int Model::call_align() const { return k::gqa_attn_fa_tail() == 0 && k::w4a16_pf_onednn() == 0 ? 64 : prefill_chunk(); }
@@ -3532,7 +3575,7 @@ bool Model::pf_step(int layers) {
   std::vector<const bf16 *> xs(C);
   k::GqaEvents ae;
   k::GdnEvents ge;
-  const bool split = rows_mode && opt_.prefill_split && C == 2 && m >= kPfSplitMinRows;
+  const bool split = rows_mode && opt_.prefill_split && (C == 2 || C == k::kWireCardsMax) && m >= kPfSplitMinRows;
   // diagnostics (lhash_on): a summed [m][H] bf16 buffer's rows that are valid on card c (its own rows when split), and
   // a norm's outputs (xn unless the norm wrote only its W4A8 codes; the codes and row-major scales with W4A8 on)
   const int lh = lh_.level;
@@ -3553,18 +3596,26 @@ bool Model::pf_step(int layers) {
   // the producers send the peer's rows on the side queue; the consumer (norm + its first GEMM) takes the peer's
   // rows late. Both from kSendMinRows.
   constexpr int kSendMinRows = 512;
-  const bool send = split && opt_.prefill_send && m >= kSendMinRows && !multi && !lora_;  // (a segment is under kSendMinRows: its own call sends nothing; an adapter's deltas land after a send)
+  // (a segment is under kSendMinRows: its own call sends nothing; an adapter's deltas land after a send). Four cards: the
+  // producers' and consumers' calls on a card's quarter of the rows start at a multiple of 4 (W4A8 codes).
+  const bool send = split && opt_.prefill_send && m >= kSendMinRows && !multi && !lora_ && (C == 2 || k::pair_split_aligned(cards_[0]->pf_split, m, 4));
   const bool defer = send && opt_.prefill_defer;
   double split_ms = 0;
-  // the split two-card sum of a many-row producer's fp32 partials (both cards' partial on their queues); sent: the
-  // producers already sent the peer's rows (pair_split_send). With defer the sum's peer rows stay pending (pend_seq_);
-  // owner: its consumer norms each card's own rows (PfNorm owner / restore) and nothing is copied back.
+  // the split sum (two or four cards) of a many-row producer's fp32 partials (every card's partial on its queue); sent:
+  // the producers already sent the other cards' rows (pair_split_send). With defer the sum's other rows stay pending
+  // (pend_seq_); owner (two cards): its consumer norms each card's own rows (PfNorm owner / restore) and nothing is
+  // copied back.
   auto split_sum = [&](auto part_of, bf16 *Card::*out, bool sent, bool owner = false) {
-    sycl::queue *qq[2] = {&fab_.compute(0), &fab_.compute(1)};
-    sycl::queue *side[2] = {&*cards_[0]->side, &*cards_[1]->side};
-    const float *part[2] = {part_of(0), part_of(1)};
-    bf16 *o[2] = {cards_[0].get()->*out, cards_[1].get()->*out};
-    k::PairSplit sp[2] = {cards_[0]->pf_split, cards_[1]->pf_split};
+    sycl::queue *qq[k::kWireCardsMax] = {}, *side[k::kWireCardsMax] = {};
+    const float *part[k::kWireCardsMax] = {};
+    bf16 *o[k::kWireCardsMax] = {};
+    k::PairSplit sp[k::kWireCardsMax] = {};
+    for (size_t c = 0; c < C; ++c) {
+      qq[c] = &fab_.compute(c), side[c] = &*cards_[c]->side;
+      part[c] = part_of(static_cast<int>(c));
+      o[c] = cards_[c].get()->*out;
+      sp[c] = cards_[c]->pf_split;
+    }
     pf_seq_ = k::pair_split_next_seq(pf_seq_);
     if (pr)
       for (size_t c = 0; c < C; ++c) fab_.compute(c).wait();  // the producers done: time the sum alone
@@ -3632,7 +3683,7 @@ bool Model::pf_step(int layers) {
   bool stale = false;  // the residual's peer rows are stale on each card (the last norm ran on the owner's rows only)
   for (int l = l0; l < l1; ++l) {
     const bool full = cfg_.full_attention[l];
-    std::array<k::GqaTrainedPrefill,2> pf_plan{};
+    std::array<k::GqaTrainedPrefill, k::kWireCardsMax> pf_plan{};  // [card]
     // with the last MLP sum pending, the mixer's first GEMM runs on the card's own rows before the wait
     const uint32_t pend_in = l > 0 ? pend_seq_ : 0;
     const PfNorm in_mode = pend_in ? mode_of(in_owner(l), stale) : PfNorm::both;
@@ -3924,7 +3975,7 @@ bool Model::pf_step(int layers) {
     } else if (!opt_.prefill_slices) {
       std::vector<bf16 *> outs(C);
       for (size_t c = 0; c < C; ++c) xs[c] = cards_[c]->pf_xn, outs[c] = cards_[c]->pf_mlp;
-      const k::PairSplitSend *snd[2] = {nullptr, nullptr};
+      const k::PairSplitSend *snd[k::kWireCardsMax] = {};  // [card]
       if (send)
         for (size_t c = 0; c < C; ++c) snd[c] = send_of(c);
       mlp_->run_rows(m, xs, mw, outs, !split, opt_.prefill_fused_swiglu, send ? snd : nullptr, pre_mid, pf_parity_);
@@ -3951,7 +4002,9 @@ bool Model::pf_step(int layers) {
       for (size_t c = 0; c < C; ++c) {
         Card &cd = *cards_[c];
         auto &q = fab_.compute(c);
-        const bool shared = last_owner && pend_seq_ != 0;  // else every row is here already
+        const bool shared = last_owner && pend_seq_ != 0;  // two cards: each owner norms its rows and shares them
+        // else the norm takes every row: a deferred sum's other rows (four cards: SplitRows::deferred) land first
+        if (!shared && pend_seq_ != 0) k::pair_split_wait(q, cd.pf_split, pend_seq_);
         const k::RowRange r = shared ? k::pair_split_owner_rows(cd.pf_split, static_cast<int>(c), m) : k::RowRange{0, m};
         bf16 *y = cd.pf_mlp + static_cast<size_t>(r.lo) * H;
         sycl::event e;

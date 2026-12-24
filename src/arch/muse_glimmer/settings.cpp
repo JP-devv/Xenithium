@@ -51,6 +51,8 @@ st::Profile settings_profile(const model::ModelConfig *) {
            C::decode_numerics, C::int4_prefill_gemm, C::int4_prefill_numerics, C::onednn_prefill, C::page_select};
   p.reads.push_back("XEN_DRAFTER_INT4");  // the DFlash matrices run int4 on the W4A16 decode GEMMs
   qwen35::refuse_dense27_features(p);
+  // one, two or four cards (TP4: each pair of cards holds one of the 2 kv heads whole)
+  std::erase_if(p.narrow, [](const auto &n) { return n.key == "XEN_TP"; });
   // 32-row steps hold 16 streams, as on the 27B (llama and flint stop at 8: their steps hold 8 rows)
   std::erase_if(p.narrow, [](const auto &n) { return n.key == "XEN_SLOTS"; });
   p.narrow.push_back({.key = "XEN_SLOTS", .lo = 1, .hi = 16});

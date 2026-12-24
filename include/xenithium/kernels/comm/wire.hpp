@@ -274,6 +274,14 @@ PairSplitEvents pair_split_rows(sycl::queue *const q[2], int m, int n, const flo
 // the fabric's cards differ), four the quarters [m c / 4, m (c + 1) / 4). The one place a split's rows come from: the
 // sends, the sums, the shares and every producer and consumer that orders its work by owner read it.
 [[nodiscard]] RowRange pair_split_owner_rows(const PairSplit &sp, int card, int m);
+// Every card's first row of an m-row split sum is a multiple of `step`: the two cards' cut, on four m / 4, m / 2 and
+// 3 m / 4. A W4A8 GEMM finds its input's codes only from a row that is a multiple of 4, so a producer or consumer that
+// runs a card's rows as their own calls on codes needs it (step 4).
+[[nodiscard]] inline bool pair_split_aligned(const PairSplit &sp, int m, int step) {
+  for (int d = 1; d < sp.cards; ++d)
+    if (pair_split_owner_rows(sp, d, m).lo % step) return false;
+  return true;
+}
 // A producer that sends (gdn_rows, qsa_rows out projection; moe_rows combine): it finishes the peer's
 // rows of its partial first, calls pair_split_send, then its own rows while the copy runs; the caller
 // then calls pair_split_finish.
