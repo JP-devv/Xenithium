@@ -967,10 +967,11 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
       // Bounded: each pass graph holds ~10 MiB of device memory per card, and mixed concurrency with adaptive draft depths
       // keeps producing new keys (unbounded, multi-agent traffic filled 24 GB cards in 15-25 min). Every pass ends with
       // both cards drained (below), so an evicted graph is never in flight.
-      static const size_t cap = [] {
+      static const size_t cap = [sg = opt_.step_graphs] {
         if (const auto n = util::env_int("XEN_DRAFT_GRAPHS")) return static_cast<size_t>(std::max<long long>(4, *n));
-        // qwen35 decode step graphs (XEN_STEP_GRAPHS=1) share the same ~1 GiB per card: 72 pass graphs + 32 step graphs
-        return util::env_starts_with_one("XEN_STEP_GRAPHS") ? size_t{72} : size_t{96};
+        // qwen35 decode step graphs (XEN_STEP_GRAPHS=1, or Muse's four-card default) share the same ~1 GiB per card: 72
+        // pass graphs + 32 step graphs
+        return sg || util::env_starts_with_one("XEN_STEP_GRAPHS") ? size_t{72} : size_t{96};
       }();
       while (graphs_.size() >= cap) {
         auto lru = graphs_.begin();

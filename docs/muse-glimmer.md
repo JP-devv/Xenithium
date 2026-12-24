@@ -67,6 +67,45 @@ The server accepts top-level `enable_thinking` and `thinking.type` as well as
 the answer to the user at once. With tools the prompt already holds an empty message to itself, so the
 model goes straight to a tool call, a commentary or the answer.
 
+## Four cards (TP4)
+
+`XEN_TP=4` runs Muse on cards 0-3. With 2 kv heads the cards cannot each hold kv heads of their own, so each pair of
+cards holds one kv head whole and takes half of its 16 q heads:
+- Cards 2h and 2h + 1 hold kv head h (`DenseSpec::append_heads_each` for k | v).
+- The gate columns split with the q heads.
+- Each card attends at group 8: `fa_muse<8, ...>` in the prompt's attention, the group-8 decode instances in steps.
+- The vocabulary splits four ways, and the pick wire joins the pairs in two hops.
+
+Two kinds of sums run on four cards:
+- Each decode step sums on the four-card recursive-doubling mailbox, (p0 + p1) + (p2 + p3).
+- A prompt's many-row sums run on the four-card split sum: each card adds its quarter of the rows in the same order,
+  then copies the quarter back. As at TP2, the producers send the other cards' rows first, and the consumers norm
+  their own rows before the rest arrive (`send` / `defer`).
+
+Decode step graphs (`XEN_STEP_GRAPHS`) are on by default at TP4, because an eager four-card step waits on the host's
+launches. Draft trees stay off at every card count, since the tree verify's side rows are not window-aware. The DFlash 2
+chain runs as at TP2.
+
+```bash
+XEN_TP=4 XEN_MODEL_ENV=muse-glimmer-30b XEN_MODEL=/path/to/muse-glimmer-1.5-30B-gptq-int4-g128 \
+XEN_DRAFTER_MODEL=/path/to/muse-glimmer-1.5-30B-assistant scripts/start-server.sh
+```
+
+`xenithium-bench --suite standard` on Arc Pro B70 cards, with the shipped preset (16 slots, DFlash 2 chains, vision on):
+
+| Metric | 2 cards (TP2) | 4 cards (TP4) |
+|---|---:|---:|
+| Single-stream decode (benchmark mix) | 266 tok/s | 363 tok/s |
+| Agentic mix | 244 tok/s | 312 tok/s |
+| Total tok/s at 1 / 2 / 4 / 8 / 16 streams | 198 / 343 / 505 / 659 / 826 | 262 / 426 / 597 / 784 / 994 |
+| Prefill at 2K / 8K / 32K | 5,543 / 5,732 / 5,364 tok/s | 5,281 / 5,832 / 5,838 tok/s |
+| Prefill at 64K / 128K | 4,879 / 3,991 tok/s | 5,557 / 4,963 tok/s |
+| Decode at 32K / 109K of context | 143 / 130 tok/s | 201 / 173 tok/s |
+| Quality (34 answers) | 97.1 % | 97.1 % |
+
+At TP4 the prompt speed is bound by the split sums. On this host the four cards share PCIe switch uplinks, and a
+4,096-row chunk moves about 82 MB per card for each sum, so a chunk's sums take about as long as its compute.
+
 ## Images
 
 An image over `XEN_VISION_MAX_PIXELS` is scaled down to fit it. Images are encoded in parts between the

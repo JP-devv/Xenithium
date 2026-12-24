@@ -861,6 +861,8 @@ class Model {
   bool graph_step() const;
   void run_graph(int rows, int seg_rows, int pb = -1);  // pb = the step's attention bound (bucketed); -1 = cap
   int graphs_recorded() const;
+  // decode step graphs wanted: XEN_STEP_GRAPHS when set, else on for arch muse_glimmer on four cards
+  static bool step_graphs_wanted(const Config &cfg, int cards);
   // one sequence's host state; pos_ .. pf_last_row_ below mirror the current slot's (save_seq / load_seq)
   struct Seq {
     int64_t pos = 0;
@@ -978,7 +980,7 @@ class Model {
   std::unique_ptr<load::DenseStore> dense_;
   std::unique_ptr<trained_qsa::Device> trained_qsa3_;  // optional trained index bank
   int trained_qsa_prefill_min_ = 0;
-  std::array<uint64_t,2> trained_prefill_reported_{};
+  std::array<uint64_t, 4> trained_prefill_reported_{};  // [card] (up to four: muse_glimmer TP4)
   std::vector<int> trained_qsa_layer_;  // model layer -> bank index; -1 is stock dispatch
   static constexpr int kTrainedQsaShort=8192;
   std::vector<int64_t> qsa_covered_;  // contiguous logical token count; -1 means disabled/incomplete
