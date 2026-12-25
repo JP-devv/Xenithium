@@ -24,6 +24,7 @@
 #include "xenithium/kernels/residual/rmsnorm.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/config.hpp"
+#include "xenithium/rt/l0.hpp"
 #include "xenithium/util/env.hpp"
 
 namespace xenithium::arch {
@@ -973,6 +974,27 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
         // pass graphs + 32 step graphs
         return sg || util::env_starts_with_one("XEN_STEP_GRAPHS") ? size_t{72} : size_t{96};
       }();
+      auto drop_lru = [&] {
+        auto lru = graphs_.begin();
+        for (auto g = graphs_.begin(); g != graphs_.end(); ++g)
+          if (g->second.used < lru->second.used) lru = g;
+        graphs_.erase(lru);
+        ++graphs_evicted_;
+      };
+      if (opt_.loader && !graphs_.empty()) {  // the step graphs' VRAM floor (qwen35 Model's step graphs: the same room)
+        static const double room = util::env_real_or("XEN_GRAPH_ROOM_MIB", 128.0);
+        double lo = 1e30;
+        for (size_t c = 0; c < C; ++c) {
+          const auto v = l0::vram_state(opt_.loader->info(fab_.rank_index(c)));
+          if (v.ok) lo = std::min(lo, static_cast<double>(v.free) / 1048576.0);
+        }
+        if (lo < room) {
+          static int warned = 0;
+          if (warned++ == 0)
+            std::fprintf(stderr, "dflash: pass graphs: %.0f MiB free on the tighter card (< %.0f, XEN_GRAPH_ROOM_MIB): each new graph drops 4 old ones\n", lo, room);
+          for (int i = 0; i < 4 && !graphs_.empty(); ++i) drop_lru();
+        }
+      }
       while (graphs_.size() >= cap) {
         auto lru = graphs_.begin();
         for (auto g = graphs_.begin(); g != graphs_.end(); ++g)

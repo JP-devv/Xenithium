@@ -234,6 +234,7 @@ bool pf_key(const std::string &key, const std::string &val, q35::ModelOptions &o
   else if (key == "tier") o.rope_tier_reset = v;  // The YaRN tier reset starts sequences in (-1 = the last)
   else if (key == "send") o.prefill_send = v != 0;
   else if (key == "defer") o.prefill_defer = v != 0;
+  else if (key == "lanes") o.prefill_lanes = v != 0;
   else if (key == "fuse") o.prefill_fused_swiglu = v != 0;
   else if (key == "embed") o.prefill_embed_chunk = v != 0;
   else if (key == "chunk") o.prefill_chunk_run = v;

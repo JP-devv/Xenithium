@@ -83,6 +83,10 @@ Two kinds of sums run on four cards:
 - From 512 rows, as at TP2, the producers send the other cards' rows first. Each card then norms only its own quarter
   and shares that quarter's W4A8 codes in place of the summed rows, which halves the bytes copied back.
   The quarters' cuts are rounded to multiples of 4, so every card's rows start on whole codes.
+- From 4,096 rows a prompt call runs as lanes (`prefill_lanes`): up to four, each at least 2,048 rows and each a call of
+  its own rows. Each layer runs every lane's sum and own-rows norm before any lane's attention, then the same for the
+  MLP. So one lane's partials and codes are on the links while the cards compute the other lanes. Each lane past the
+  first has its own split sum buffers; the probe's A/B reads the same logits with lanes as without.
 
 Decode step graphs (`XEN_STEP_GRAPHS`) are on by default at TP4, because an eager four-card step waits on the host's
 launches. Draft trees stay off at every card count, since the tree verify's side rows are not window-aware. The DFlash 2
@@ -93,20 +97,28 @@ XEN_TP=4 XEN_MODEL_ENV=muse-glimmer-30b XEN_MODEL=/path/to/muse-glimmer-1.5-30B-
 XEN_DRAFTER_MODEL=/path/to/muse-glimmer-1.5-30B-assistant scripts/start-server.sh
 ```
 
-`xenithium-bench --suite standard` on Arc Pro B70 cards, with the shipped preset (16 slots, DFlash 2 chains, vision on):
+At `XEN_TP=4`, `models/presets/muse-glimmer-30b.tp4.env` sets these over the two-card preset:
+- 16,384-token prefill chunks, so a long prompt's chunks run as four lanes of 4,096 rows.
+- The KV pool held at 3,145,728 tokens (twelve slots at the full context). The larger chunk's scratch and its
+  sliding-window rings would otherwise leave the decode graphs too little VRAM.
+- 256 step graphs and 384 drafter pass graphs kept, since four cards' steps and drafts take more shapes than two.
+
+`xenithium-bench --suite standard` on Arc Pro B70 cards, with the shipped presets (16 slots, DFlash 2 chains, vision on):
 
 | Metric | 2 cards (TP2) | 4 cards (TP4) |
 |---|---:|---:|
-| Single-stream decode (benchmark mix) | 266 tok/s | 361 tok/s |
-| Agentic mix | 244 tok/s | 319 tok/s |
-| Total tok/s at 1 / 2 / 4 / 8 / 16 streams | 198 / 343 / 505 / 659 / 826 | 264 / 418 / 608 / 789 / 998 |
-| Prefill at 2K / 8K / 32K | 5,543 / 5,732 / 5,364 tok/s | 6,136 / 6,652 / 6,406 tok/s |
-| Prefill at 64K / 128K | 4,879 / 3,991 tok/s | 6,063 / 5,352 tok/s |
-| Decode at 32K / 109K of context | 143 / 130 tok/s | 220 / 176 tok/s |
+| Single-stream decode (benchmark mix) | 266 tok/s | 397 tok/s |
+| Agentic mix | 244 tok/s | 370 tok/s |
+| Total tok/s at 1 / 2 / 4 / 8 / 16 streams | 198 / 343 / 505 / 659 / 826 | 284 / 437 / 607 / 776 / 982 |
+| Prefill at 2K / 8K / 32K | 5,543 / 5,732 / 5,364 tok/s | 6,180 / 8,212 / 8,289 tok/s |
+| Prefill at 64K / 128K | 4,879 / 3,991 tok/s | 7,658 / 6,622 tok/s |
+| Decode at 32K / 109K of context | 143 / 130 tok/s | 214 / 186 tok/s |
 | Quality (34 answers) | 97.1 % | 97.1 % |
 
-At TP4 the prompt speed is bound by the split sums. On this host the four cards share PCIe switch uplinks, and the
-sums of a 4,096-row chunk take about as long as its compute.
+The split sums still bound the prompt speed at TP4. On this host the four cards share PCIe switch uplinks, about
+25 GB/s per card for the sums' pattern. Without lanes each sum ran after the compute it summed: an 8,192-row chunk took
+about 45 % longer than its compute alone (the probe with the sums' waits skipped). With four lanes of a 16,384-row chunk
+that is about 11 %. The 2K prompt is one call under two lanes' rows, so it runs whole.
 
 ## Images
 
