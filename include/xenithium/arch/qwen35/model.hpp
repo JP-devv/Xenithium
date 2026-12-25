@@ -148,6 +148,11 @@ struct ModelOptions {
   // ... and the consumer (the norm, then the mixer's qkvz / qkv or the MLP's gate|up GEMM) runs the card's own rows before
   // it waits for the peer's
   bool prefill_defer = true;
+  // Arch muse_glimmer on four cards, a call of 2 x kPfLaneRows+ rows: its rows as up to four lanes (as many as
+  // prefill_chunk holds), every lane's sum and norm, then every lane's mixer or MLP, on each card's queue, so the links
+  // carry one lane's partials and codes while the cards compute the others (needs prefill_defer; KV and scratch per
+  // card: the other lanes' split sum buffers)
+  bool prefill_lanes = true;
   bool prefill_fused_swiglu = true;  // MLP gate|up with swiglu in its epilogue (w4a16_gemm_pf_swiglu)
   bool prefill_embed_chunk = true;   // one embedding gather over the chunk (false: per 4-row slice through the head)
   int prefill_chunk_run = 0;         // rows per chunk at run time (multiple of 4, <= prefill_chunk; 0 = prefill_chunk)
@@ -432,6 +437,7 @@ struct ModelRowsPathBytes {
   std::optional<size_t> sdpa, page_sets;  // the oneDNN attention's scratch, a page-selected prefill's page sets
   std::optional<size_t> split_recv, split_stage, split_seq_tab;  // TP2: the split sum
   std::optional<size_t> split_flags, wire_inbox;                 // TP2: the split's flags and the chunk sum, mailboxes
+  std::optional<size_t> lane_recv, lane_stage, lane_flags;       // the other prefill lanes' split sums, together (ModelOptions::prefill_lanes)
 };
 // Model's prefill chunk buffers on one card (bytes before the card_alloc_bytes floor).
 struct ModelPrefillBytes {
@@ -979,6 +985,7 @@ class Model {
   void close_pages(std::span<const int64_t> pos_before);
   bool pf_committed_ = false;
   uint32_t pf_seq_ = 0;   // pair_split_rows sequence numbers
+  std::array<uint32_t, 3> pf_seq_lane_{};  // the other prefill lanes' (their own flag lines: Card::pf_split_lane)
   uint32_t pend_seq_ = 0; // a split sum whose peer rows the consumer has not waited for yet (0: none)
   double load_s_ = 0;
   std::unique_ptr<load::DenseStore> dense_;

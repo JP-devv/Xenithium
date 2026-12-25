@@ -20,6 +20,13 @@ st::Profile settings_profile(const model::ModelConfig *) {
   qwen35::refuse_dense27_features(p);
   // one, two or four cards (TP4: each pair of cards holds one of the 2 kv heads whole)
   std::erase_if(p.narrow, [](const auto &n) { return n.key == "XEN_TP"; });
+  // four cards replay the decode step graphs unless XEN_STEP_GRAPHS is 0 (qwen35 Model::step_graphs_wanted): their cap
+  // and room apply there with it unset too
+  for (st::Rule &r : p.rules)
+    if (r.id == "step-graphs.needs-switch") {
+      r.when = st::any_of({st::is("XEN_STEP_GRAPHS", "1"), st::is("XEN_GRAPHS", "0"), st::all_of({st::empty("XEN_STEP_GRAPHS"), st::is("XEN_TP", "4")})});
+      r.why = "needs XEN_STEP_GRAPHS 1 (four cards: unless 0)";
+    }
   // 32-row steps hold 16 streams, as on the 27B (llama and flint stop at 8: their steps hold 8 rows)
   std::erase_if(p.narrow, [](const auto &n) { return n.key == "XEN_SLOTS"; });
   p.narrow.push_back({.key = "XEN_SLOTS", .lo = 1, .hi = 16});

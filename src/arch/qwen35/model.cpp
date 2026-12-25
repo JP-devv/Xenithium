@@ -49,6 +49,10 @@ namespace xenithium::arch::qwen35 {
 
 namespace k = kernels;
 
+namespace {
+constexpr int kPfLanesMax = 4;  // pf_step's prefill lanes (ModelOptions::prefill_lanes)
+}  // namespace
+
 struct Model::Card {
   std::vector<const bf16 *> in_norm, post_norm;  // [layer]
   std::vector<const bf16 *> post_att_norm, post_ff_norm;  // Muse: the sandwich's two eps-1e-8 norms [layer]
@@ -82,6 +86,9 @@ struct Model::Card {
   uint8_t *pf_arena = nullptr;  // pf_gdn's / pf_gqa's (not q) / the MLP's h chunk scratch, shared
   k::PairRowsWire pf_wire;   // the many-row mixers' two-card sum
   k::PairSplit pf_split;     // the split sum: recv + flags on this card
+  // the other prefill lanes' (ModelOptions::prefill_lanes): their own recv, stage and flag lines (every lane's copies
+  // share the side queue)
+  std::array<k::PairSplit, kPfLanesMax - 1> pf_split_lane{};
   std::optional<sycl::queue> side;  // the split's copies beside the compute queue (beta)
   int32_t *pf_ids = nullptr;        // the chunk's token ids for one embedding gather (pinned host)
   int32_t *ring_table = nullptr;    // arch flint: the sliding layers' ring pages, [slots][ring pages] identity
@@ -95,6 +102,13 @@ constexpr int kMtpPasses = Model::kMtpDepthMax + 1;  // pass 1 + up to kMtpDepth
 constexpr int kRingSnapPages = 10;
 // A prefill chunk buffer holds 4 rows past the chunk: the decode kernels of a short last slice read and write 4 rows.
 constexpr int kPfPadRows = 4;
+// pf_step's lanes (ModelOptions::prefill_lanes): the fewest rows a lane takes (a call of twice this many runs as two),
+// and the rows its cuts round to
+constexpr int kPfLaneRows = 2048, kPfLaneCut = 256;
+// the lanes a prefill chunk of R rows has buffers for, and the most rows lane j > 0 takes of a call of up to R rows (a
+// lane of n holds about the call's rows / n; its cuts round up to kPfLaneCut, the last lane takes the rest)
+int pf_lanes_for(int R) { return std::clamp(R / kPfLaneRows, 1, kPfLanesMax); }
+int pf_lane_rows_cap(int R, int j) { return (R / (j + 1) + 2 * kPfLaneCut - 1) / kPfLaneCut * kPfLaneCut; }
 // A chunk's own rope rows are allocated with one page past them.
 constexpr size_t kChunkRopePadBytes = 4096;
 
@@ -128,6 +142,16 @@ double ev_us(const sycl::event &e) {
 // How a prompt call's rows divide between two cards: the halves; arch muse_glimmer rounds the boundary to 4 rows, so the
 // norms hand over codes only and run on the owner's rows at every call length (the other archs keep m / 2, their numerics).
 rt::PairRows pf_pair_rows(const Config &cfg) { return cfg.muse ? rt::PairRows{.step = 4} : rt::PairRows{}; }
+// lane j's split sum recv (fp32) and its bf16 stage, each from a 4 KiB boundary of the lanes' buffers
+size_t pf_lane_bytes(const Config &cfg, int cards, int R, int j, int elem_bytes) {
+  const size_t b = k::pair_split_recv_elems(pf_lane_rows_cap(R, j), cfg.hidden, cards, 0, pf_pair_rows(cfg)) * static_cast<size_t>(elem_bytes);
+  return (b + 4095) / 4096 * 4096;
+}
+size_t pf_lanes_bytes(const Config &cfg, int cards, int R, int elem_bytes) {
+  size_t b = 0;
+  for (int j = 1; j < pf_lanes_for(R); ++j) b += pf_lane_bytes(cfg, cards, R, j, elem_bytes);
+  return b;
+}
 
 }  // namespace
 
@@ -399,7 +423,8 @@ size_t ModelPrefillBytes::scratch() const {
   if (many_rows) {
     const ModelRowsPathBytes &p = *many_rows;
     b += card_alloc_bytes(p.arena) + card_alloc_bytes(p.partial) + card_alloc_bytes(p.q) + card_alloc_bytes(p.split_recv) + card_alloc_bytes(p.split_stage) +
-         card_alloc_bytes(p.split_seq_tab) + p.split_flags.value_or(0) + p.wire_inbox.value_or(0);
+         card_alloc_bytes(p.split_seq_tab) + p.split_flags.value_or(0) + p.wire_inbox.value_or(0) + card_alloc_bytes(p.lane_recv) +
+         card_alloc_bytes(p.lane_stage) + p.lane_flags.value_or(0);
   }
   return b;
 }
@@ -415,6 +440,7 @@ ModelPrefillBytes model_prefill_bytes(const Config &cfg, const ModelOptions &opt
     // the many-row sums: split sum (recv, its bf16 stage, flags, sequence table) and the chunk mailbox, on two cards or
     // four (arch muse_glimmer TP4: a recv slot per source card, every row of the partial in the stage)
     const bool split = dims.cards == 2 || dims.cards == k::kWireCardsMax, wire = dims.cards > 1;
+    const bool lanes = cfg.muse && dims.cards == k::kWireCardsMax && opt.prefill_lanes && opt.prefill_defer && pf_lanes_for(R) > 1;  // (pf_step's)
     return ModelRowsPathBytes{
         .arena = pf_arena_bytes(cfg, gdn, attn, opt.mlp_columns, card, R).total(),
         .partial = static_cast<size_t>(R) * H * 4,
@@ -425,7 +451,10 @@ ModelPrefillBytes model_prefill_bytes(const Config &cfg, const ModelOptions &opt
         .split_stage = bytes_if(split, [&] { return k::pair_split_recv_elems(R, cfg.hidden, dims.cards, 0, pf_pair_rows(cfg)) * 2; }),
         .split_seq_tab = bytes_if(split, [] { return k::kPairSplitSeqTabBytes; }),
         .split_flags = bytes_if(split, [] { return k::kPairSplitFlagBytes; }),
-        .wire_inbox = bytes_if(wire, [&] { return k::pair_rows_wire_words(R, cfg.hidden, dims.cards) * 4; })};
+        .wire_inbox = bytes_if(wire, [&] { return k::pair_rows_wire_words(R, cfg.hidden, dims.cards) * 4; }),
+        .lane_recv = bytes_if(lanes, [&] { return pf_lanes_bytes(cfg, dims.cards, R, 4); }),
+        .lane_stage = bytes_if(lanes, [&] { return pf_lanes_bytes(cfg, dims.cards, R, 2); }),
+        .lane_flags = bytes_if(lanes, [&] { return static_cast<size_t>(pf_lanes_for(R) - 1) * k::kPairSplitFlagBytes; })};
   };
   return {.rows = rows * H * 2,
           .codes = rows * H,
@@ -837,6 +866,19 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
             k::pair_split_seq_tab_init(q, tab);
             cd->pf_split.seq_tab = tab;
           }
+          if (pr.lane_recv) {  // the other prefill lanes' split sums: the same setup, each its own recv, stage and flag lines
+            auto *recv = static_cast<uint8_t *>(dev(*pr.lane_recv)), *stage = static_cast<uint8_t *>(dev(*pr.lane_stage));
+            auto *flags = static_cast<uint8_t *>(fab.alloc_mailbox(static_cast<size_t>(c), *pr.lane_flags));
+            cd->mem.push_back(flags);
+            q.memset(flags, 0, *pr.lane_flags);
+            for (int j = 1; j < pf_lanes_for(R); ++j) {
+              k::PairSplit &sp = cd->pf_split_lane[static_cast<size_t>(j - 1)];
+              sp = cd->pf_split;
+              sp.rows_max = pf_lane_rows_cap(R, j);
+              sp.recv = reinterpret_cast<float *>(recv), sp.stage = reinterpret_cast<bf16 *>(stage), sp.flags = reinterpret_cast<uint32_t *>(flags);
+              recv += pf_lane_bytes(cfg_, C, R, j, 4), stage += pf_lane_bytes(cfg_, C, R, j, 2), flags += k::kPairSplitFlagBytes;
+            }
+          }
           cd->side.emplace(fab.card_context(static_cast<size_t>(c)), fab.device(static_cast<size_t>(c)),
                            Fabric::queue_props(fab.profiling()));
         }
@@ -878,6 +920,12 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
         for (int d = 0; d < C; ++d) cd.pf_split.recv_of[d] = cards_[d]->pf_split.recv, cd.pf_split.flags_of[d] = cards_[d]->pf_split.flags;
         cd.pf_split.error = cd.wire.error;
       }
+      for (size_t i = 0; i < cd.pf_split_lane.size(); ++i) {  // the other lanes': every card's
+        k::PairSplit &sp = cd.pf_split_lane[i];
+        if (!sp.recv) continue;
+        for (int d = 0; d < C; ++d) sp.recv_of[d] = cards_[d]->pf_split_lane[i].recv, sp.flags_of[d] = cards_[d]->pf_split_lane[i].flags;
+        sp.error = cd.wire.error;
+      }
     }
   }
   for (int c = 0; c < C && C == 2; ++c) {
@@ -907,6 +955,7 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
     if (opt.prefill_slices) throw std::invalid_argument("qwen35 model: the drafter needs the many-row prefill (prefill_slices false)");
     DFlashOptions dop = dflash_options_of(opt, llama || flint);
     dop.step_graphs = !flint && step_graphs_wanted(cfg_, C);  // the drafter's pass graphs share the step graphs' VRAM
+    dop.loader = opt.loader;
     DFlashTarget tg;  // the shared drafter takes the target's sizes, embedding tables and lm_head rows
     tg.hidden = cfg_.hidden, tg.layers = cfg_.layers, tg.vocab = cfg_.vocab, tg.eos = cfg_.eos;
     for (int c = 0; c < static_cast<int>(fab.size()); ++c) tg.embed.push_back(head_->embed_table(c)), tg.lm.push_back(head_->lm_weights(c));
@@ -2917,9 +2966,13 @@ void Model::set_prefill_options(const ModelOptions &o) {
   opt_.prefill_split = o.prefill_split;
   opt_.prefill_wire_bf16 = o.prefill_wire_bf16;
   opt_.rope_tier_reset = o.rope_tier_reset;  // the next reset()'s YaRN tier
-  for (auto &cd : cards_) cd->pf_split.bf16 = cd->pf_wire.bf16 = o.prefill_wire_bf16;
+  for (auto &cd : cards_) {
+    cd->pf_split.bf16 = cd->pf_wire.bf16 = o.prefill_wire_bf16;
+    for (k::PairSplit &sp : cd->pf_split_lane) sp.bf16 = o.prefill_wire_bf16;
+  }
   opt_.prefill_send = o.prefill_send;
   opt_.prefill_defer = o.prefill_defer;
+  opt_.prefill_lanes = o.prefill_lanes;  // (its buffers are the load's: off at load stays off)
   opt_.prefill_fused_swiglu = o.prefill_fused_swiglu;
   opt_.prefill_embed_chunk = o.prefill_embed_chunk;
   opt_.prefill_chunk_run = o.prefill_chunk_run;
@@ -2994,10 +3047,10 @@ void Model::pf_norm(int c, int m, const bf16 *add, const bf16 *w, uint32_t pend,
                             k::RmsNormQ8{cd.pf_xq + r0 * H_, cd.pf_xs + r0, cd.pf_xq_ld, cd.pf_xs_rows + r0 * (H_ / 128), codes_only}, plain_norm(), pn);
     return k::rms_norm(q, r1 - r0, H, cd.pf_res + r0 * H_, ad ? ad + r0 * H_ : nullptr, nullptr, w, eps, cd.pf_xn + r0 * H_, plain_norm(), pn);
   };
-  if (phase != PfPhase::rest) {  // (per card: kernels::w4a16_pf_a8_input keeps one input per device)
-    if (q8) k::w4a16_pf_a8_input(q, cd.pf_xn, H, m, H, cd.pf_xq, cd.pf_xs, cd.pf_xq_ld, cd.pf_xs_rows, codes_only);
-    else k::w4a16_pf_a8_input_clear(q);
-  }
+  // (per card: kernels::w4a16_pf_a8_input keeps one input per device; W4A8 in every phase: with prefill lanes a lane's
+  // rest runs after the other lanes' own phases registered theirs)
+  if (q8) k::w4a16_pf_a8_input(q, cd.pf_xn, H, m, H, cd.pf_xq, cd.pf_xs, cd.pf_xq_ld, cd.pf_xs_rows, codes_only);
+  else if (phase != PfPhase::rest) k::w4a16_pf_a8_input_clear(q);
   if (!pend || !add) {
     norm(0, m, add);
     return;
@@ -3050,6 +3103,7 @@ void Model::pf_ready_peer_targets() {
     const Card &cd = *cards_[c];
     // the split sum's receive buffer, its back copies' outputs (pf_mix, pf_mlp) and the owner rows pf_norm shares
     std::vector<void *> targets{cd.pf_split.recv, cd.pf_mix, cd.pf_mlp, cd.pf_res, cd.pf_xq, cd.pf_xs_rows};
+    for (const k::PairSplit &sp : cd.pf_split_lane) targets.push_back(sp.recv);
     std::erase(targets, nullptr);  // the buffers of a path this setup does not run
     fab_.ready_for_peer_copies(c, targets);
   }
@@ -3373,7 +3427,8 @@ bool Model::pf_step(int layers) {
   if (!pf_.active) throw std::logic_error("qwen35 model: no prefill chunk started");
   if (slot_ != pf_.slot) use_slot(pf_.slot);  // the engine may have switched slots (begin of another) between parts
   const int32_t *ids = pf_.ids.data();
-  const int m = pf_.m;
+  int m = pf_.m;  // (lanes: a lane's rows while its blocks are submitted; the call's again after the layers)
+  const int m_call = m;
   const bool head_all = pf_.head_all, last = pf_.last;
   const int32_t next_tok = pf_.next;
   const bool ends_prompt = last && next_tok < 0;  // no prompt token follows this call: its last rows produce the first reply token
@@ -3581,7 +3636,90 @@ bool Model::pf_step(int layers) {
   // them, which already takes a pending sum's rows in the order they arrive
   auto post_of = [&](const std::vector<const bf16 *> &w, int l) { return cfg_.muse ? k::RmsPostNorm{w[static_cast<size_t>(l)], eps_post} : k::RmsPostNorm{}; };
   bool stale = false;  // the residual's peer rows are stale on each card (the last norm ran on the owner's rows only)
-  for (int l = l0; l < l1; ++l) {
+  PfNorm post_mode = PfNorm::both;  // the MLP input norm's mode (the mixer's block sets it)
+  // Lanes (ModelOptions::prefill_lanes; arch muse_glimmer on four cards, a call of 2 x kPfLaneRows+ rows): the call's
+  // rows as up to kPfLanesMax lanes, each a call of its own rows (a lane continues the one before it as a next call
+  // would). Each half-layer runs every lane's sum and own-rows norm (part 0: its codes go on the link), then every lane's
+  // other rows and its mixer or MLP (part 1); a producer's split sum is submitted at its lane's next part 0 (lane_sum).
+  // So while one lane's partials and codes are on the links, the cards compute the other lanes. A lane past the first
+  // takes its own split sum (Card::pf_split_lane: recv, stage and flag lines; pf_seq_lane_) and the chunk buffers' rows
+  // from its first row (lane_view).
+  int nl = 1;
+  std::array<int, kPfLanesMax + 1> cuts{};  // lane j: rows [cuts[j], cuts[j + 1])
+  int lanes_have = 1;                       // the lanes this load has split sums for
+  for (const k::PairSplit &sp : cards_[0]->pf_split_lane) lanes_have += sp.recv != nullptr;
+  if (opt_.prefill_lanes && cfg_.muse && C == k::kWireCardsMax && lanes_have > 1 && own_ok && rows_mode && !multi && !lora_ && !trained_qsa3_ &&
+      !opt_.prefill_attn_slices && opt_.prefill_select == 0 && !pf_.rope_rows && !moe_ && mlp_ && !lh && gdn_.layers.empty() && m >= 2 * kPfLaneRows) {
+    for (int n = std::min(lanes_have, m / kPfLaneRows); n > 1 && nl == 1; --n) {
+      bool ok = true;
+      cuts[0] = 0, cuts[static_cast<size_t>(n)] = m;
+      for (int j = 1; j < n; ++j) cuts[static_cast<size_t>(j)] = (m * j / n + kPfLaneCut - 1) / kPfLaneCut * kPfLaneCut;
+      for (int j = 0; j < n && ok; ++j) {
+        const int rows = cuts[static_cast<size_t>(j) + 1] - cuts[static_cast<size_t>(j)];
+        const int cap = j == 0 ? cards_[0]->pf_split.rows_max : cards_[0]->pf_split_lane[static_cast<size_t>(j) - 1].rows_max;
+        ok = rows >= kPfLaneCut && rows <= cap && pf_codes_only(rows);
+      }
+      if (ok) nl = n;
+    }
+  }
+  struct PfLane {
+    int r0 = 0, m = 0;
+    bool stale = false;
+    PfNorm post_mode = PfNorm::both;
+    uint32_t pend = 0, seq = 0;
+    std::function<void()> sum;
+  };
+  std::array<PfLane, kPfLanesMax> lanes{};
+  std::function<void()> lane_sum;  // the current lane's last producer's split sum (lanes: submitted at its next block)
+  int lane_r0 = 0;                 // the current lane's first row (0 without lanes)
+  for (int j = 0; j < nl && nl > 1; ++j) {
+    PfLane &ln = lanes[static_cast<size_t>(j)];
+    ln.r0 = cuts[static_cast<size_t>(j)], ln.m = cuts[static_cast<size_t>(j) + 1] - ln.r0;
+    ln.seq = j == 0 ? pf_seq_ : pf_seq_lane_[static_cast<size_t>(j) - 1];
+  }
+  // the cards' chunk buffers (and the slot's position) from lane j's first row (sign 1) or back (-1); a lane past the
+  // first swaps in its split sum
+  auto lane_view = [&](int j, ptrdiff_t sign) {
+    const ptrdiff_t r = sign * lanes[static_cast<size_t>(j)].r0, Hs = H;
+    for (size_t c = 0; c < C; ++c) {
+      Card &cd = *cards_[c];
+      cd.pf_res += r * Hs, cd.pf_xn += r * Hs, cd.pf_mix += r * Hs, cd.pf_mlp += r * Hs, cd.pf_xq += r * Hs;
+      cd.pf_xs += r, cd.pf_xs_rows += r * (Hs / 128), cd.pf_gqa.partial += r * Hs, cd.pf_pos += r / 4;
+      if (j > 0) std::swap(cd.pf_split, cd.pf_split_lane[static_cast<size_t>(j) - 1]);
+    }
+    pos_ += r;
+  };
+  auto lane_run = [&](int j, const std::function<void()> &block) {
+    PfLane &ln = lanes[static_cast<size_t>(j)];
+    lane_view(j, 1);
+    mlp_->set_rows_offset(ln.r0);
+    m = ln.m, lane_r0 = ln.r0, stale = ln.stale, post_mode = ln.post_mode, pend_seq_ = ln.pend, pf_seq_ = ln.seq;
+    // the call's own view again on the way out, also when the block throws (and the lanes' sequence numbers stay those
+    // their flag lines last saw)
+    const auto back = [&] {
+      ln.seq = pf_seq_;
+      if (j > 0) pf_seq_lane_[static_cast<size_t>(j) - 1] = pf_seq_;
+      pf_seq_ = lanes[0].seq;
+      mlp_->set_rows_offset(0);
+      lane_view(j, -1);
+      m = m_call, lane_r0 = 0, stale = false, post_mode = PfNorm::both, pend_seq_ = 0;
+    };
+    struct Back {
+      const decltype(back) &f;
+      ~Back() { f(); }
+    } const guard{back};
+    if (ln.sum) {  // the lane's last producer's split sum, behind the other lanes' blocks
+      const std::function<void()> f = std::move(ln.sum);
+      ln.sum = {};
+      f();
+    }
+    block();
+    ln.stale = stale, ln.post_mode = post_mode, ln.pend = pend_seq_, ln.sum = std::move(lane_sum);
+    lane_sum = {};
+  };
+  // part 0: the block's own-rows norm and its share only (lanes: every lane's, then every lane's part 1); 1: the rest;
+  // -1: the whole block
+  auto attn_block = [&](int l, int part) {
     const bool full = cfg_.full_attention[l];
     std::array<k::GqaTrainedPrefill, k::kWireCardsMax> pf_plan{};  // [card]
     // with the last MLP sum pending, the mixer's first GEMM runs on the card's own rows before the wait
@@ -3600,8 +3738,9 @@ bool Model::pf_step(int layers) {
     // its queue before the host has submitted theirs (a host stall between them, such as a GEMM's first call, would
     // otherwise run the wait out to its limit: a timeout on four cards' first prompt).
     const bool in_phases = in_mode != PfNorm::both;
-    if (in_phases)
+    if (in_phases && part != 1)
       for (size_t c = 0; c < C; ++c) in_norm(c, {}, PfPhase::own);
+    if (part == 0) return;
     for (size_t c = 0; c < C; ++c) {
       Card &cd = *cards_[c];
       auto &q = fab_.compute(c);
@@ -3639,13 +3778,14 @@ bool Model::pf_step(int layers) {
         if (lh == 1) lh_norm(c, l, false, full && rows_mode && !opt_.prefill_attn_slices && pf_codes_only(m) && !qsa_xn(l));
       }
     stale = in_mode == PfNorm::owner;
-    const PfNorm post_mode = mode_of(post_owner(l), stale);
+    post_mode = mode_of(post_owner(l), stale);
     pend_seq_ = 0;
     mark(pf_prof_.norms);
     // pf_res holds layer l - 1's output of every row: the DFlash features of the chunk
     if (dflash_ && rows_mode && l > 0 && feat_of_[static_cast<size_t>(l - 1)] >= 0)
       for (size_t c = 0; c < C; ++c)
-        dflash_->capture(static_cast<int>(c), fab_.compute(c), feat_of_[static_cast<size_t>(l - 1)], cards_[c]->pf_res, m, dflash_->prefill_features(static_cast<int>(c)));
+        dflash_->capture(static_cast<int>(c), fab_.compute(c), feat_of_[static_cast<size_t>(l - 1)], cards_[c]->pf_res, m,
+                         dflash_->prefill_features(static_cast<int>(c)) + static_cast<size_t>(lane_r0) * static_cast<size_t>(dflash_->feat_cols()));
     if (full && rows_mode && !opt_.prefill_attn_slices) {
       for (size_t c = 0; c < C; ++c) {
         Card &cd = *cards_[c];
@@ -3703,7 +3843,12 @@ bool Model::pf_step(int layers) {
         }
         if (c == 0) ae = e;
       }
-      if (split) split_sum([&](int c) { return static_cast<const float *>(cards_[c]->pf_gqa.partial); }, &Card::pf_mix, send, post_mode != PfNorm::both);
+      if (split) {
+        const bool owner = post_mode != PfNorm::both;
+        auto sum = [&, owner] { split_sum([&](int c) { return static_cast<const float *>(cards_[c]->pf_gqa.partial); }, &Card::pf_mix, send, owner); };
+        if (nl > 1) lane_sum = sum;  // (at the lane's MLP block)
+        else sum();
+      }
       if (lh)
         for (size_t c = 0; c < C; ++c) {
           Card &cd = *cards_[c];
@@ -3836,6 +3981,8 @@ bool Model::pf_step(int layers) {
       pf_parity_ ^= 1;
     }
     mark(full ? pf_prof_.attn : pf_prof_.gdn);
+  };
+  auto mlp_block = [&](int l, int part) {
     // with the mixer sum pending, the MLP's gate|up runs on the card's own rows before the wait
     const uint32_t pend_mid = pend_seq_;
     const bool moe_l = moe_ && moe_->has(l);  // arch flint: the MoE block
@@ -3847,8 +3994,9 @@ bool Model::pf_step(int layers) {
               !moe_l && mlp_ && !opt_.prefill_slices && pf_codes_only(m) && !lora_gu(l), mid_mode, post_of(cards_[c]->post_att_norm, l), phase);
     };
     const bool mid_phases = mid_mode != PfNorm::both;  // (as the input norm's)
-    if (mid_phases)
+    if (mid_phases && part != 1)
       for (size_t c = 0; c < C; ++c) mid_norm(c, {}, PfPhase::own);
+    if (part == 0) return;
     for (size_t c = 0; c < C; ++c) {
       if (!moe_l) mw[c] = mlp_weights(static_cast<int>(c), l);
       std::function<void(int, int)> proj;
@@ -3903,7 +4051,12 @@ bool Model::pf_step(int layers) {
         for (int i = 0; i < (split ? 3 : 4); ++i) pf_prof_.mlp_parts[i] += ev_us(ev[i]) / 1e3;
         if (opt_.prefill_fused_swiglu) pf_prof_.mlp_parts[1] = 0;  // gate|up carries it
       }
-      if (split) split_sum([&](int c) { return mlp_->rows_part(c); }, &Card::pf_mlp, send, next_own || last_owner);
+      if (split) {
+        const bool owner = next_own || last_owner;
+        auto sum = [&, owner] { split_sum([&](int c) { return mlp_->rows_part(c); }, &Card::pf_mlp, send, owner); };
+        if (nl > 1 && l + 1 < l1) lane_sum = sum;  // (at the lane's next mixer block; the call's last: now, its norm below)
+        else sum();
+      }
     } else {
       for (int s = 0; s < S; ++s) {
         for (size_t c = 0; c < C; ++c) xs[c] = cards_[c]->pf_xn + s * sl;
@@ -3939,7 +4092,20 @@ bool Model::pf_step(int layers) {
         lh_rows(c, l, "mlp.out", cards_[c]->pf_mlp);
       }
     mark(pf_prof_.mlp);
+  };
+  for (int l = l0; l < l1; ++l) {
+    if (nl == 1) {
+      attn_block(l, -1);
+      mlp_block(l, -1);
+      continue;
+    }
+    for (int part = 0; part < 2; ++part)
+      for (int j = 0; j < nl; ++j) lane_run(j, [&] { attn_block(l, part); });
+    for (int part = 0; part < 2; ++part)
+      for (int j = 0; j < nl; ++j) lane_run(j, [&] { mlp_block(l, part); });
   }
+  if (nl > 1)  // every lane's last sum landed before the call's end (the head, the next call's first norm)
+    for (int j = 0; j < nl; ++j) lane_run(j, [&] { pf_wait_pending(); });
   pf_.l = l1;
   if (l1 < cfg_.layers) {  // a part: drain (the host words above, the split sums) before other slots' steps
     pf_wait_pending();

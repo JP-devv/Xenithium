@@ -204,7 +204,7 @@ void Mlp::gate_up_rows(int c, int lo, int rows, const bf16 *x, const MlpWeights 
 void Mlp::run_rows(int m, const std::vector<const bf16 *> &x, const std::vector<MlpWeights> &w, const std::vector<bf16 *> &out, bool reduce, bool fused,
                    const kernels::PairSplitSend *const *send, bool gu_ready, int parity) {
   const size_t C = cards_.size();
-  if (m < 1 || m > rows_max_) throw std::invalid_argument("qwen35 mlp: run_rows past reserve_rows");
+  if (m < 1 || rows_off_ + m > rows_max_) throw std::invalid_argument("qwen35 mlp: run_rows past reserve_rows");
   if (x.size() != C || w.size() != C || out.size() != C) throw std::invalid_argument("qwen35 mlp: one input, weight set and output per card");
   if (send && (reduce || (C != 2 && C != kernels::kWireCardsMax)))
     throw std::invalid_argument("qwen35 mlp: send is the split sum's (two or four cards, reduce false)");
@@ -231,8 +231,9 @@ void Mlp::run_rows(int m, const std::vector<const bf16 *> &x, const std::vector<
     } else {
       gate_up_unfused(static_cast<int>(c), 0, m, x[c], w[c]);
     }
+    float *const part = r.part + static_cast<size_t>(rows_off_) * hidden_;  // (a prefill lane's rows: set_rows_offset)
     auto down = [&](int lo, int rows) {
-      return kernels::w4a16_gemm_pf(q, rows, r.h + static_cast<size_t>(lo) * ipc, ipc, w[c].down.w, w[c].down.scales, r.part + static_cast<size_t>(lo) * hidden_,
+      return kernels::w4a16_gemm_pf(q, rows, r.h + static_cast<size_t>(lo) * ipc, ipc, w[c].down.w, w[c].down.scales, part + static_cast<size_t>(lo) * hidden_,
                                     hidden_, hidden_, ipc);
     };
     if (send && send[c] && !dn_lora) {  // the other cards' rows first, their copies beside the own rows (a LoRA down: the plain sum)
@@ -241,19 +242,19 @@ void Mlp::run_rows(int m, const std::vector<const bf16 *> &x, const std::vector<
       const kernels::RowRange own = kernels::pair_split_owner_rows(*sd.sp, card, m);
       if (own.lo > 0) down(0, own.lo);  // (two cards: the peer's rows are one of these two parts)
       if (own.hi < m) down(own.hi, m - own.hi);
-      sent_[c] = kernels::pair_split_send(q, sd.side, card, m, hidden_, r.part, *sd.sp, sd.seq);
+      sent_[c] = kernels::pair_split_send(q, sd.side, card, m, hidden_, part, *sd.sp, sd.seq);
       if (own.rows() > 0) ev_[c].down = down(own.lo, own.rows());
     } else {
       ev_[c].down = down(0, m);
     }
-    if (dn_lora) ev_[c].down = kernels::lora_apply(q, m, r.h, lora->down, r.part, hidden_, *lora->scratch);  // the down delta before the sum
+    if (dn_lora) ev_[c].down = kernels::lora_apply(q, m, r.h, lora->down, part, hidden_, *lora->scratch);  // the down delta before the sum
     if (reduce) {
       kernels::PairRowsWire xw{};
       if (wire_ext_ && C > 1) {
         xw = *ext_wire_[c];
         xw.bf16 = false;  // the MLP's prefill sums stay fp32
       }
-      ev_[c].reduce = kernels::pair_reduce_rows(q, m, hidden_, r.part, C > 1 ? (wire_ext_ ? &xw : &r.wire) : nullptr, wire_ext_ ? parity : rows_parity_, out[c]);
+      ev_[c].reduce = kernels::pair_reduce_rows(q, m, hidden_, part, C > 1 ? (wire_ext_ ? &xw : &r.wire) : nullptr, wire_ext_ ? parity : rows_parity_, out[c]);
     }
   }
   if (reduce && !wire_ext_) rows_parity_ ^= 1;
