@@ -3036,12 +3036,15 @@ bool Model::pf_codes_only(int m) const {
 // and more (pf_norm, the producers' sends), so from 4 x the library's row threshold every part takes the library's
 // rounding, as it does in any longer call: the smallest multiple of 64 from there that divides the chunk. A lane of a
 // long call (pf_step) is such a call too: its quarters must reach the threshold as well (a lane takes kPfLaneRows -
-// kPfLaneCut rows or more).
+// kPfLaneCut rows or more). And no finer than kTp4ResumeRows: the library's GEMMs round a row differently in parts of
+// under about 160 rows (Arc Pro B70, four cards, 128-row threshold: resumed calls of 544 to 618 rows differed from a
+// cold read in the last bits, calls of 656 to 1,016 rows and longer matched it).
 int Model::call_align() const {
   if (k::gqa_attn_fa_tail() == 0 && k::w4a16_pf_onednn() == 0) return 64;
+  constexpr int kTp4ResumeRows = 1024;
   if (cfg_.muse && cards() == k::kWireCardsMax && k::w4a16_pf_onednn() == 1 && 4 * k::w4a16_pf_onednn_rows() <= kPfLaneRows - kPfLaneCut) {
     const int ch = prefill_chunk();
-    for (int al = (4 * k::w4a16_pf_onednn_rows() + 63) / 64 * 64; al < ch; al += 64)
+    for (int al = std::max(kTp4ResumeRows, (4 * k::w4a16_pf_onednn_rows() + 63) / 64 * 64); al < ch; al += 64)
       if (ch % al == 0) return al;
   }
   return prefill_chunk();
