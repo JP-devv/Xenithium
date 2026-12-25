@@ -32,6 +32,10 @@ bool muse_select_kv(const st::View &v) {
   const std::string_view sel = v.get("XEN_PREFILL_SELECT");
   return !sel.empty() && sel != "0" && v.get("XEN_KV") != "int8" && v.get("XEN_KV") != "bf16";
 }
+bool muse_select_tp4(const st::View &v) {
+  const std::string_view sel = v.get("XEN_PREFILL_SELECT");
+  return !sel.empty() && sel != "0" && v.get("XEN_TP") == "4";
+}
 bool muse_select_body(const st::View &v) {
   const std::string_view sel = v.get("XEN_PREFILL_SELECT");
   return !sel.empty() && sel != "0" && v.get("XEN_PREFILL_ATTN") == "onednn";
@@ -78,6 +82,8 @@ st::Profile settings_profile(const model::ModelConfig *) {
        .custom = muse_select_off_numerics, .message = muse_select_text},
       {.id = "page-select.muse-kv", .kind = st::RuleKind::refuses, .keys = {"XEN_PREFILL_SELECT", "XEN_KV"}, .custom = muse_select_kv,
        .why = "page-selected prefill on Muse runs the int8 or bf16 KV"},
+      {.id = "page-select.muse-tp4", .kind = st::RuleKind::refuses, .keys = {"XEN_PREFILL_SELECT", "XEN_TP"}, .custom = muse_select_tp4,
+       .why = "page-selected prefill on Muse is built for two cards (group 16 per card); four cards read every page"},
       {.id = "page-select.muse-body", .kind = st::RuleKind::refuses, .keys = {"XEN_PREFILL_SELECT", "XEN_PREFILL_ATTN"},
        .custom = muse_select_body, .why = "page-selected prefill on Muse runs the many-row fa attention body (not oneDNN)"},
       {.id = "page-select.muse-summary", .kind = st::RuleKind::refuses, .keys = {"XEN_PREFILL_SUMMARY", "XEN_KV"}, .custom = muse_select_summary,

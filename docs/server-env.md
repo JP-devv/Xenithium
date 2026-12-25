@@ -640,6 +640,7 @@ environment, it is ignored with one warning line per setting, since one file may
 | `decode-select.dense-muse` | `XEN_ATTN_SELECT` | muse_glimmer | settings | `(XEN_ATTN_SELECT set and XEN_ATTN_SELECT not 0)` | page-selected decode attention is built for head_dim 256; Muse runs dense decode attention |
 | `page-select.muse-numerics` | `XEN_PREFILL_SELECT`, `XEN_PREFILL_ATTN` | muse_glimmer | settings | checked from the values | (with the values) |
 | `page-select.muse-kv` | `XEN_PREFILL_SELECT`, `XEN_KV` | muse_glimmer | settings | checked from the values | page-selected prefill on Muse runs the int8 or bf16 KV |
+| `page-select.muse-tp4` | `XEN_PREFILL_SELECT`, `XEN_TP` | muse_glimmer | settings | checked from the values | page-selected prefill on Muse is built for two cards (group 16 per card); four cards read every page |
 | `page-select.muse-body` | `XEN_PREFILL_SELECT`, `XEN_PREFILL_ATTN` | muse_glimmer | settings | checked from the values | page-selected prefill on Muse runs the many-row fa attention body (not oneDNN) |
 | `page-select.muse-summary` | `XEN_PREFILL_SUMMARY`, `XEN_KV` | muse_glimmer | settings | checked from the values | page summaries run on the int8 KV with page-selected prefill |
 <!-- end of generated: refusals -->
