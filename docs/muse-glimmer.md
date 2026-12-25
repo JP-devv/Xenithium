@@ -127,18 +127,19 @@ Checked against a server with the prefix cache off, by each request's first-toke
 
 | Metric | 2 cards (TP2) | 4 cards (TP4) |
 |---|---:|---:|
-| Single-stream decode (benchmark mix) | 269 tok/s | 403 tok/s |
-| Agentic mix | 245 tok/s | 365 tok/s |
-| Total tok/s at 1 / 2 / 4 / 8 / 16 streams | 198 / 336 / 488 / 661 / 821 | 297 / 401 / 603 / 790 / 1,002 |
-| Prefill at 2K / 8K / 32K | 5,538 / 5,723 / 5,356 tok/s | 6,247 / 8,114 / 8,285 tok/s |
-| Prefill at 64K / 128K | 4,873 / 3,983 tok/s | 7,651 / 6,612 tok/s |
-| Decode at 32K / 109K of context | 133 / 128 tok/s | 217 / 177 tok/s |
-| Chat turn 2, time to first token | 973 ms | 517 ms |
-| Document hit at 32K / 109K, time to first token | 546 / 219 ms | 276 / 409 ms |
+| Single-stream decode (benchmark mix) | 276 tok/s | 398 tok/s |
+| Agentic mix | 259 tok/s | 364 tok/s |
+| Total tok/s at 1 / 2 / 4 / 8 / 16 streams | 192 / 327 / 511 / 637 / 814 | 290 / 414 / 596 / 779 / 1,006 |
+| Prefill at 2K / 8K / 32K | 5,536 / 5,721 / 5,345 tok/s | 6,176 / 7,927 / 8,052 tok/s |
+| Prefill at 64K / 128K | 4,864 / 3,980 tok/s | 7,458 / 6,476 tok/s |
+| Decode at 32K / 109K of context | 156 / 128 tok/s | 218 / 163 tok/s |
+| Chat turn 2, time to first token | 976 ms | 489 ms |
+| Document hit at 32K / 109K, time to first token | 561 / 220 ms | 284 / 413 ms |
 | Quality (34 answers) | 97.1 % | 97.1 % |
 
-The prompt speeds vary by about 3 % between server starts. At 109K a hit reads 1,476 tokens again at TP4 (a resumed
-call keeps 1,024+ rows) where TP2 had a snapshot 452 tokens from the document's end.
+Both servers were started by `scripts/start-server.sh` with only the model, `XEN_TP` and the model paths. Speeds vary
+by about 3 % between server starts (decode at depth by more). At 109K a hit reads 1,485 tokens again at TP4 (a resumed
+call keeps 1,024+ rows) where TP2 had a snapshot 461 tokens from the document's end.
 
 The split sums still bound the prompt speed at TP4. On this host the four cards share PCIe switch uplinks, about
 25 GB/s per card for the sums' pattern. Without lanes each sum ran after the compute it summed: an 8,192-row chunk took
