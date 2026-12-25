@@ -99,28 +99,35 @@ XEN_DRAFTER_MODEL=/path/to/muse-glimmer-1.5-30B-assistant scripts/start-server.s
 
 At `XEN_TP=4`, `models/presets/muse-glimmer-30b.tp4.env` sets these over the two-card preset:
 - 16,384-token prefill chunks, so a long prompt's chunks run as four lanes of 4,096 rows.
+- `XEN_PREFILL_GEMM_ROWS=128`: the library GEMMs from 128 rows, so a card's quarter of a 512-row call takes them, and
+  follow-up turns resume at multiples of 512 tokens (below).
 - `XEN_RESERVE=4`: the auto KV pool leaves 4 GiB per card free after the warm-up (on B70 cards, about 3.1M tokens of
   pool). Without it the larger chunk's scratch and sliding-window rings leave the decode graphs too little VRAM.
 - 256 step graphs and 384 drafter pass graphs kept, since four cards' steps and drafts take more shapes than two.
 
-A prompt resumes from the prefix cache at multiples of 1,024 tokens at TP4, not at multiples of the chunk. With
-`onednn-all`, every GEMM part of a four-card call is a card's quarter of the call or more. So from 4 x
-`XEN_PREFILL_GEMM_ROWS` rows every part takes the library's rounding, as it does inside any longer call. Muse's prompt
-attention never splits over the context. A resumed read then gives the same bits as a cold read
-(`Model::call_align`). Checked over 28 turns of four chats from 1.6K to 32K tokens, against a server with the prefix
-cache off: each turn's first-token top-20 logprobs were equal.
+A prompt resumes from the prefix cache at multiples of 4 x `XEN_PREFILL_GEMM_ROWS` tokens at TP4 (512 with the
+preset), not at multiples of the chunk. With `onednn-all`, every GEMM part of a four-card call is a card's quarter of
+the call or more. So from 4 x `XEN_PREFILL_GEMM_ROWS` rows every part takes the library's rounding, as it does inside
+any longer call. Muse's prompt attention never splits over the context. A resumed read then gives the same bits as a
+cold read (`Model::call_align`). Checked over 28 turns of four chats from 1.6K to 32K tokens, against a server with the
+prefix cache off: each turn's first-token top-20 logprobs were equal, at 256 and at 128 rows.
 
 `xenithium-bench --suite standard` on Arc Pro B70 cards, with the shipped presets (16 slots, DFlash 2 chains, vision on):
 
 | Metric | 2 cards (TP2) | 4 cards (TP4) |
 |---|---:|---:|
-| Single-stream decode (benchmark mix) | 266 tok/s | 397 tok/s |
-| Agentic mix | 244 tok/s | 370 tok/s |
-| Total tok/s at 1 / 2 / 4 / 8 / 16 streams | 198 / 343 / 505 / 659 / 826 | 284 / 437 / 607 / 776 / 982 |
-| Prefill at 2K / 8K / 32K | 5,543 / 5,732 / 5,364 tok/s | 6,180 / 8,212 / 8,289 tok/s |
-| Prefill at 64K / 128K | 4,879 / 3,991 tok/s | 7,658 / 6,622 tok/s |
-| Decode at 32K / 109K of context | 143 / 130 tok/s | 214 / 186 tok/s |
+| Single-stream decode (benchmark mix) | 266 tok/s | 405 tok/s |
+| Agentic mix | 244 tok/s | 382 tok/s |
+| Total tok/s at 1 / 2 / 4 / 8 / 16 streams | 198 / 343 / 505 / 659 / 826 | 288 / 422 / 607 / 800 / 993 |
+| Prefill at 2K / 8K / 32K | 5,543 / 5,732 / 5,364 tok/s | 6,134 / 7,944 / 8,081 tok/s |
+| Prefill at 64K / 128K | 4,879 / 3,991 tok/s | 7,478 / 6,480 tok/s |
+| Decode at 32K / 109K of context | 143 / 130 tok/s | 219 / 168 tok/s |
+| Chat turn 2, time to first token | 945 ms | 323 ms |
+| Document hit at 32K / 109K, time to first token | 558 / 220 ms | 179 / 262 ms |
 | Quality (34 answers) | 97.1 % | 97.1 % |
+
+The prompt speeds vary by about 3 % between server starts (8,143 / 8,295 / 7,680 tok/s at 8K / 32K / 64K in another
+run of the same build).
 
 The split sums still bound the prompt speed at TP4. On this host the four cards share PCIe switch uplinks, about
 25 GB/s per card for the sums' pattern. Without lanes each sum ran after the compute it summed: an 8,192-row chunk took
