@@ -99,6 +99,8 @@ XEN_DRAFTER_MODEL=/path/to/muse-glimmer-1.5-30B-assistant scripts/start-server.s
 
 At `XEN_TP=4`, `models/presets/muse-glimmer-30b.tp4.env` sets these over the two-card preset:
 - 16,384-token prefill chunks, so a long prompt's chunks run as four lanes of 4,096 rows.
+- `XEN_PREFILL_GEMM_ROWS=192`: the library GEMMs from 192 rows, so a follow-up turn resumes at multiples of 1,024
+  tokens with the cold read's bits (below).
 - `XEN_RESERVE=2`: the auto KV pool leaves 2 GiB per card free after the warm-up, for the decode step graphs and the
   drafter's pass graphs (on B70 cards about 3.7M tokens of pool, and no graph is dropped in the standard suite). With
   the default reserve the larger chunk's scratch and sliding-window rings leave the graphs too little VRAM. With 4 GiB,
@@ -107,16 +109,19 @@ At `XEN_TP=4`, `models/presets/muse-glimmer-30b.tp4.env` sets these over the two
 
 A prompt resumes from the prefix cache at multiples of 1,024 tokens at TP4, not at multiples of the chunk
 (`Model::call_align`). With `onednn-all`, every GEMM part of a four-card call is a card's quarter of the call or more,
-and Muse's prompt attention never splits over the context. So a resumed call of 1,024+ rows rounds every row as the
-cold read's longer call did. Not finer: the library's GEMMs round a row differently in parts of under about 160 rows
-(with `XEN_PREFILL_GEMM_ROWS=128`, resumed calls of 544 to 618 rows differed from a cold read, from 656 rows they
-matched).
+and Muse's prompt attention never splits over the context. A quarter can be up to 3 rows short, since the cuts land on
+whole codes of 4 rows. So once every quarter reaches `XEN_PREFILL_GEMM_ROWS`, a resumed call rounds every row as the
+cold read's longer call did. With 192 rows, a resumed call of 1,024+ rows has quarters of 253+ rows.
+- Not finer than 1,024: the library's GEMMs round a row differently in parts of under about 160 rows (with
+  `XEN_PREFILL_GEMM_ROWS=128`, resumed calls of 544 to 618 rows differed from a cold read, from 656 rows they matched).
+- Not with the base 256 rows: resumed calls of 1,026, 1,027 and 1,031 rows have a 254- or 255-row quarter, which the
+  ESIMD GEMMs take, and they differed. `call_align` then keeps 2,048.
 
 Checked against a server with the prefix cache off, by each request's first-token top-20 logprobs, all equal:
 - 28 turns of four linear chats from 1.6K to 32K tokens.
 - Three chats interleaved turn by turn, a fork from an old turn, a rollback, and six concurrent requests on a shared
   5K head (these need the snapshots' sliding-layer windows: without them a fork and the shared-head requests differed).
-- 20 tails of 1.1K to 2K rows resumed after a shared head.
+- 20 tails of 1.1K to 2K rows resumed after a shared head, and resumed calls of every size from 1,024 to 1,043 rows.
 
 `xenithium-bench --suite standard` on Arc Pro B70 cards, with the shipped presets (16 slots, DFlash 2 chains, vision on):
 
