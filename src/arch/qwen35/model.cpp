@@ -3132,7 +3132,21 @@ bool Model::pf_codes_only(int m) const {
          (!split_cards || k::pair_split_aligned(cards_[0]->pf_split, m, 4));
 }
 
-int Model::call_align() const { return k::gqa_attn_fa_tail() == 0 && k::w4a16_pf_onednn() == 0 ? 64 : prefill_chunk(); }
+// The positions a prompt is resumed at (snapshots, prefix-cache hits) so that its rows round as in a cold read: 64 when
+// no call's rows depend on its size, else the prefill chunk (a resumed read then makes the cold read's calls).
+// Arch muse_glimmer on four cards with every int4 GEMM of the prompt on the library (onednn-all, kOneDnnAllMinN 1): its
+// attention never splits over the context (fa_muse takes no tail plan), and a call's GEMM parts are its cards' quarters
+// and more (pf_norm, the producers' sends), so from 4 x the library's row threshold every part takes the library's
+// rounding, as it does in any longer call: the smallest multiple of 64 from there that divides the chunk.
+int Model::call_align() const {
+  if (k::gqa_attn_fa_tail() == 0 && k::w4a16_pf_onednn() == 0) return 64;
+  if (cfg_.muse && cards() == k::kWireCardsMax && k::w4a16_pf_onednn() == 1) {
+    const int ch = prefill_chunk();
+    for (int al = (4 * k::w4a16_pf_onednn_rows() + 63) / 64 * 64; al < ch; al += 64)
+      if (ch % al == 0) return al;
+  }
+  return prefill_chunk();
+}
 
 void Model::pf_norm(int c, int m, const bf16 *add, const bf16 *w, uint32_t pend, const std::function<void(int, int)> &proj, bool codes_only, PfNorm mode,
                     const k::RmsPostNorm &post, PfPhase phase) {

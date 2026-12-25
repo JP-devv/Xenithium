@@ -99,9 +99,16 @@ XEN_DRAFTER_MODEL=/path/to/muse-glimmer-1.5-30B-assistant scripts/start-server.s
 
 At `XEN_TP=4`, `models/presets/muse-glimmer-30b.tp4.env` sets these over the two-card preset:
 - 16,384-token prefill chunks, so a long prompt's chunks run as four lanes of 4,096 rows.
-- The KV pool held at 3,145,728 tokens (twelve slots at the full context). The larger chunk's scratch and its
-  sliding-window rings would otherwise leave the decode graphs too little VRAM.
+- `XEN_RESERVE=4`: the auto KV pool leaves 4 GiB per card free after the warm-up (on B70 cards, about 3.1M tokens of
+  pool). Without it the larger chunk's scratch and sliding-window rings leave the decode graphs too little VRAM.
 - 256 step graphs and 384 drafter pass graphs kept, since four cards' steps and drafts take more shapes than two.
+
+A prompt resumes from the prefix cache at multiples of 1,024 tokens at TP4, not at multiples of the chunk. With
+`onednn-all`, every GEMM part of a four-card call is a card's quarter of the call or more. So from 4 x
+`XEN_PREFILL_GEMM_ROWS` rows every part takes the library's rounding, as it does inside any longer call. Muse's prompt
+attention never splits over the context. A resumed read then gives the same bits as a cold read
+(`Model::call_align`). Checked over 28 turns of four chats from 1.6K to 32K tokens, against a server with the prefix
+cache off: each turn's first-token top-20 logprobs were equal.
 
 `xenithium-bench --suite standard` on Arc Pro B70 cards, with the shipped presets (16 slots, DFlash 2 chains, vision on):
 
